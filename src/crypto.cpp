@@ -1,0 +1,486 @@
+#include "crypto.h"
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "log.h"
+
+namespace pvpn {
+
+namespace {
+
+void ensure_sodium() {
+    static const bool ok = sodium_init() >= 0;
+    if (!ok) throw std::runtime_error("sodium_init failed");
+}
+
+// Ed25519 签名（带域分离前缀）
+void sign(const Ed25519Sk& sk, const char* domain, const std::vector<uint8_t>& msg,
+          Ed25519Sig& sig_out) {
+    std::vector<uint8_t> full;
+    full.reserve(std::strlen(domain) + msg.size());
+    full.insert(full.end(), domain, domain + std::strlen(domain));
+    full.insert(full.end(), msg.begin(), msg.end());
+    crypto_sign_detached(sig_out.data(), nullptr, full.data(), full.size(), sk.data());
+}
+
+bool verify_sig(const Ed25519Pk& pk, const char* domain, const std::vector<uint8_t>& msg,
+                const uint8_t* sig) {
+    std::vector<uint8_t> full;
+    full.reserve(std::strlen(domain) + msg.size());
+    full.insert(full.end(), domain, domain + std::strlen(domain));
+    full.insert(full.end(), msg.begin(), msg.end());
+    return crypto_sign_verify_detached(sig, full.data(), full.size(), pk.data()) == 0;
+}
+
+// HMAC-SHA256（任意长度密钥，用分段接口）
+void hmac_sha256(const uint8_t* key, size_t klen, const uint8_t* data, size_t dlen,
+                 uint8_t out[32]) {
+    crypto_auth_hmacsha256_state st;
+    crypto_auth_hmacsha256_init(&st, key, klen);
+    crypto_auth_hmacsha256_update(&st, data, dlen);
+    crypto_auth_hmacsha256_final(&st, out);
+    sodium_memzero(&st, sizeof(st));
+}
+
+// HKDF-Extract + 单块 Expand（输出恰为 32B，一次迭代即可）
+void hkdf32(const uint8_t* salt, size_t salt_len, const uint8_t ikm[32], const char* info,
+            uint8_t out[32]) {
+    uint8_t prk[32];
+    hmac_sha256(salt, salt_len, ikm, 32, prk);
+    std::vector<uint8_t> t;
+    t.insert(t.end(), info, info + std::strlen(info));
+    t.push_back(0x01);
+    hmac_sha256(prk, sizeof(prk), t.data(), t.size(), out);
+    sodium_memzero(prk, sizeof(prk));
+}
+
+void put_be32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 24));
+    v.push_back(static_cast<uint8_t>(x >> 16));
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x));
+}
+
+void put_be64(std::vector<uint8_t>& v, uint64_t x) {
+    for (int i = 7; i >= 0; i--) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+}
+
+// 12B AEAD nonce：高 4B 为 0，低 8B 为大端 counter
+void aead_nonce(uint64_t counter, uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES]) {
+    std::memset(nonce, 0, 4);
+    for (int i = 0; i < 8; i++) nonce[4 + i] = static_cast<uint8_t>(counter >> (8 * (7 - i)));
+}
+
+void hex_encode(const uint8_t* data, size_t len, std::string& out) {
+    static const char* digits = "0123456789abcdef";
+    out.clear();
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; i++) {
+        out.push_back(digits[data[i] >> 4]);
+        out.push_back(digits[data[i] & 0xf]);
+    }
+}
+
+bool hex_decode(const std::string& hex, uint8_t* out, size_t len) {
+    if (hex.size() != len * 2) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < len; i++) {
+        int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+} // namespace
+
+// ---------- 身份 ----------
+
+NodeId node_id_from_pubkey(const Ed25519Pk& pk) {
+    ensure_sodium();
+    uint8_t hash[crypto_hash_sha256_BYTES];
+    crypto_hash_sha256(hash, pk.data(), pk.size());
+    NodeId id{};
+    std::memcpy(id.data(), hash, id.size());
+    sodium_memzero(hash, sizeof(hash));
+    return id;
+}
+
+void secure_zero(void* p, size_t n) {
+    ensure_sodium();
+    sodium_memzero(p, n);
+}
+
+Identity generate_identity() {
+    ensure_sodium();
+    Identity id;
+    crypto_sign_keypair(id.pk.data(), id.sk.data());
+    id.id = node_id_from_pubkey(id.pk);
+    return id;
+}
+
+Identity load_or_create_identity(const std::string& dir) {
+    ensure_sodium();
+    namespace fs = std::filesystem;
+    fs::create_directories(dir);
+    fs::path path = fs::path(dir) / "identity.key";
+
+    {
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            char buf[256] = {};
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            std::string hex(buf, n > 0 ? static_cast<size_t>(n) : 0);
+            while (!hex.empty() && (hex.back() == '\n' || hex.back() == ' ')) hex.pop_back();
+            Identity id;
+            if (hex_decode(hex, id.sk.data(), id.sk.size())) {
+                // 公钥从私钥派生，与落盘内容天然一致
+                crypto_sign_ed25519_sk_to_pk(id.pk.data(), id.sk.data());
+                id.id = node_id_from_pubkey(id.pk);
+                return id;
+            }
+            log(LogLevel::Warn, "invalid %s, regenerating", path.c_str());
+        }
+    }
+
+    Identity id = generate_identity();
+    std::string hex;
+    hex_encode(id.sk.data(), id.sk.size(), hex);
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, hex.data(), hex.size()) != static_cast<ssize_t>(hex.size()) ||
+        write(fd, "\n", 1) != 1) {
+        if (fd >= 0) close(fd);
+        throw std::runtime_error("cannot write " + path.string());
+    }
+    close(fd);
+    chmod(path.c_str(), 0600);  // 防止已有旧文件权限过宽
+    log(LogLevel::Info, "generated new identity key, saved to %s", path.c_str());
+    return id;
+}
+
+// ---------- 握手 ----------
+
+// 签名消息主体（不含域前缀，域由调用方区分 INIT/RESP）
+namespace {
+std::vector<uint8_t> hs_signed_body(const X25519Pk& eph_pk, const Ed25519Pk& ed_pk,
+                                    const HandshakeNonce& nonce,
+                                    const NodeId& initiator_id, const NodeId& responder_id,
+                                    const uint8_t* extra, size_t extra_len) {
+    std::vector<uint8_t> m;
+    m.insert(m.end(), eph_pk.begin(), eph_pk.end());
+    m.insert(m.end(), ed_pk.begin(), ed_pk.end());
+    m.insert(m.end(), nonce.begin(), nonce.end());
+    if (extra != nullptr) m.insert(m.end(), extra, extra + extra_len);
+    m.insert(m.end(), initiator_id.begin(), initiator_id.end());
+    m.insert(m.end(), responder_id.begin(), responder_id.end());
+    return m;
+}
+} // namespace
+
+std::vector<uint8_t> build_handshake_init(const Identity& self, const NodeId& responder_id,
+                                          X25519Pk& eph_pk_out, X25519Sk& eph_sk_out,
+                                          HandshakeNonce& nonce_out) {
+    ensure_sodium();
+    crypto_box_keypair(eph_pk_out.data(), eph_sk_out.data());
+    randombytes_buf(nonce_out.data(), nonce_out.size());
+
+    auto body = hs_signed_body(eph_pk_out, self.pk, nonce_out, self.id, responder_id, nullptr, 0);
+    Ed25519Sig sig;
+    sign(self.sk, "PVPN-HS-INIT", body, sig);
+
+    std::vector<uint8_t> out;
+    out.reserve(kHandshakeInitLen);
+    out.insert(out.end(), eph_pk_out.begin(), eph_pk_out.end());
+    out.insert(out.end(), self.pk.begin(), self.pk.end());
+    out.insert(out.end(), nonce_out.begin(), nonce_out.end());
+    out.insert(out.end(), sig.begin(), sig.end());
+    return out;
+}
+
+bool verify_handshake_init(const uint8_t* payload, size_t len, const NodeId& src_id,
+                           const NodeId& self_id, HandshakeInitData& out) {
+    ensure_sodium();
+    if (len != kHandshakeInitLen) return false;
+    std::memcpy(out.eph_pk.data(), payload, 32);
+    std::memcpy(out.ed_pk.data(), payload + 32, 32);
+    std::memcpy(out.nonce.data(), payload + 64, kHandshakeNonceLen);
+    const uint8_t* sig = payload + 64 + kHandshakeNonceLen;
+
+    // 完整公钥哈希必须等于外层头部声明的发起方 node_id（防冒名）
+    if (node_id_from_pubkey(out.ed_pk) != src_id) return false;
+
+    auto body = hs_signed_body(out.eph_pk, out.ed_pk, out.nonce, src_id, self_id, nullptr, 0);
+    return verify_sig(out.ed_pk, "PVPN-HS-INIT", body, sig);
+}
+
+std::vector<uint8_t> build_handshake_resp(const Identity& self, const NodeId& initiator_id,
+                                          const X25519Pk& initiator_eph_pk,
+                                          X25519Pk& eph_pk_out, X25519Sk& eph_sk_out,
+                                          HandshakeNonce& nonce_out, uint32_t& session_index_out) {
+    ensure_sodium();
+    crypto_box_keypair(eph_pk_out.data(), eph_sk_out.data());
+    randombytes_buf(nonce_out.data(), nonce_out.size());
+    session_index_out = randombytes_random();
+
+    // 回显发起方临时公钥，把 RESP 绑定到本次 INIT
+    std::vector<uint8_t> extra;
+    put_be32(extra, session_index_out);
+    extra.insert(extra.end(), initiator_eph_pk.begin(), initiator_eph_pk.end());
+
+    auto body = hs_signed_body(eph_pk_out, self.pk, nonce_out, initiator_id, self.id,
+                               extra.data(), extra.size());
+    Ed25519Sig sig;
+    sign(self.sk, "PVPN-HS-RESP", body, sig);
+
+    std::vector<uint8_t> out;
+    out.reserve(kHandshakeRespLen);
+    out.insert(out.end(), eph_pk_out.begin(), eph_pk_out.end());
+    out.insert(out.end(), self.pk.begin(), self.pk.end());
+    out.insert(out.end(), nonce_out.begin(), nonce_out.end());
+    put_be32(out, session_index_out);
+    out.insert(out.end(), initiator_eph_pk.begin(), initiator_eph_pk.end());
+    out.insert(out.end(), sig.begin(), sig.end());
+    return out;
+}
+
+bool verify_handshake_resp(const uint8_t* payload, size_t len, const NodeId& src_id,
+                           const NodeId& self_id, const X25519Pk& expected_initiator_eph_pk,
+                           HandshakeRespData& out) {
+    ensure_sodium();
+    if (len != kHandshakeRespLen) return false;
+    std::memcpy(out.eph_pk.data(), payload, 32);
+    std::memcpy(out.ed_pk.data(), payload + 32, 32);
+    std::memcpy(out.nonce.data(), payload + 64, kHandshakeNonceLen);
+    size_t off = 64 + kHandshakeNonceLen;
+    out.session_index = (static_cast<uint32_t>(payload[off]) << 24) |
+                        (static_cast<uint32_t>(payload[off + 1]) << 16) |
+                        (static_cast<uint32_t>(payload[off + 2]) << 8) | payload[off + 3];
+    X25519Pk echo;
+    std::memcpy(echo.data(), payload + off + 4, 32);
+    const uint8_t* sig = payload + off + 36;
+
+    if (node_id_from_pubkey(out.ed_pk) != src_id) return false;
+    // 回显的必须是本端当前这次握手用的临时公钥，否则是过期/串会话的 RESP
+    if (echo != expected_initiator_eph_pk) return false;
+
+    std::vector<uint8_t> extra;
+    put_be32(extra, out.session_index);
+    extra.insert(extra.end(), echo.begin(), echo.end());
+    auto body = hs_signed_body(out.eph_pk, out.ed_pk, out.nonce, self_id, src_id, extra.data(),
+                               extra.size());
+    return verify_sig(out.ed_pk, "PVPN-HS-RESP", body, sig);
+}
+
+bool derive_session_keys(const X25519Sk& eph_sk, const X25519Pk& peer_eph_pk,
+                         const NodeId& initiator_id, const NodeId& responder_id,
+                         bool i_am_initiator, SessionKey& tx_out, SessionKey& rx_out) {
+    ensure_sodium();
+    uint8_t shared[32];
+    if (crypto_scalarmult(shared, eph_sk.data(), peer_eph_pk.data()) != 0) return false;
+
+    std::vector<uint8_t> salt;
+    salt.insert(salt.end(), initiator_id.begin(), initiator_id.end());
+    salt.insert(salt.end(), responder_id.begin(), responder_id.end());
+    SessionKey i2r, r2i;
+    hkdf32(salt.data(), salt.size(), shared, "pvpn-key-i2r", i2r.data());
+    hkdf32(salt.data(), salt.size(), shared, "pvpn-key-r2i", r2i.data());
+    tx_out = i_am_initiator ? i2r : r2i;
+    rx_out = i_am_initiator ? r2i : i2r;
+    sodium_memzero(shared, sizeof(shared));
+    sodium_memzero(i2r.data(), i2r.size());
+    sodium_memzero(r2i.data(), r2i.size());
+    return true;
+}
+
+// ---------- ROUTE_UPDATE ----------
+
+namespace {
+constexpr size_t kMaxRouteEntries = 64;
+
+// 签名内容：advertiser_id || timestamp(BE) || 0x01 || 路由条目 || 0x02 || 出口条目
+std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint32_t ts,
+                                     const std::vector<RouteEntry>& entries,
+                                     const std::vector<RouteEntry>& exits) {
+    std::vector<uint8_t> m;
+    m.insert(m.end(), advertiser.begin(), advertiser.end());
+    put_be32(m, ts);
+    m.push_back(0x01);
+    for (const auto& e : entries) {
+        m.insert(m.end(), e.dest.begin(), e.dest.end());
+        m.push_back(e.hops);
+    }
+    m.push_back(0x02);
+    for (const auto& e : exits) {
+        m.insert(m.end(), e.dest.begin(), e.dest.end());
+        m.push_back(e.hops);
+    }
+    return m;
+}
+} // namespace
+
+std::vector<uint8_t> build_route_update(const Identity& self, uint32_t ts,
+                                        const std::vector<RouteEntry>& entries,
+                                        const std::vector<RouteEntry>& exit_entries) {
+    ensure_sodium();
+    // 超过上限截断（拷贝后截，入参是 const）
+    std::vector<RouteEntry> es(entries.begin(),
+                               entries.begin() + std::min(entries.size(), kMaxRouteEntries));
+    std::vector<RouteEntry> xs(
+        exit_entries.begin(),
+        exit_entries.begin() + std::min(exit_entries.size(), kMaxRouteEntries));
+    auto body = rtu_signed_body(self.id, ts, es, xs);
+    Ed25519Sig sig;
+    sign(self.sk, "PVPN-RTU", body, sig);
+
+    TlvWriter w;
+    w.put_u32(kTagTimestamp, ts);
+    for (const auto& e : es) {
+        uint8_t tmp[17];
+        std::memcpy(tmp, e.dest.data(), 16);
+        tmp[16] = e.hops;
+        w.put(kTagRouteEntry, tmp, sizeof(tmp));
+    }
+    for (const auto& e : xs) {
+        uint8_t tmp[17];
+        std::memcpy(tmp, e.dest.data(), 16);
+        tmp[16] = e.hops;
+        w.put(kTagExitEntry, tmp, sizeof(tmp));
+    }
+    w.put(kTagSignature, sig.data(), static_cast<uint16_t>(sig.size()));
+    return w.buf();
+}
+
+bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& expected_pk,
+                         const NodeId& advertiser_id, uint32_t last_accepted_ts,
+                         uint32_t& ts_out, std::vector<RouteEntry>& out,
+                         std::vector<RouteEntry>& exits_out) {
+    ensure_sodium();
+    bool got_ts = false, got_sig = false;
+    uint32_t ts = 0;
+    Ed25519Sig sig{};
+    out.clear();
+    exits_out.clear();
+    TlvReader r(payload, len);
+    uint8_t tag;
+    const uint8_t* value;
+    uint16_t vlen;
+    while (r.next(tag, value, vlen)) {
+        if (tag == kTagTimestamp && vlen == 4) {
+            uint32_t be;
+            std::memcpy(&be, value, 4);
+            ts = ntohl(be);
+            got_ts = true;
+        } else if ((tag == kTagRouteEntry || tag == kTagExitEntry) && vlen == 17) {
+            auto& dst_list = tag == kTagRouteEntry ? out : exits_out;
+            if (dst_list.size() >= kMaxRouteEntries) return false;
+            RouteEntry e;
+            std::memcpy(e.dest.data(), value, 16);
+            e.hops = value[16];
+            dst_list.push_back(e);
+        } else if (tag == kTagSignature && vlen == 64) {
+            std::memcpy(sig.data(), value, 64);
+            got_sig = true;
+        }
+        // 未知 tag 跳过
+    }
+    if (!got_ts || !got_sig) return false;
+    if (ts <= last_accepted_ts) return false;  // 旧通告/重放
+
+    auto body = rtu_signed_body(advertiser_id, ts, out, exits_out);
+    if (!verify_sig(expected_pk, "PVPN-RTU", body, sig.data())) return false;
+    ts_out = ts;
+    return true;
+}
+
+// ---------- DATA 加解密 ----------
+
+std::vector<uint8_t> build_data_payload(const SessionKey& tx_key, uint32_t session_index,
+                                        uint64_t counter, const uint8_t* aad, size_t aad_len,
+                                        const uint8_t* plain, size_t plain_len) {
+    ensure_sodium();
+    std::vector<uint8_t> out;
+    out.reserve(kDataPrefixLen + plain_len + kAeadTagLen);
+    put_be32(out, session_index);
+    put_be64(out, counter);
+
+    uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES];
+    aead_nonce(counter, nonce);
+    size_t ct_off = out.size();
+    out.resize(ct_off + plain_len + crypto_aead_chacha20poly1305_IETF_ABYTES);
+    unsigned long long clen = 0;
+    crypto_aead_chacha20poly1305_ietf_encrypt(out.data() + ct_off, &clen, plain, plain_len, aad,
+                                              aad_len, nullptr, nonce, tx_key.data());
+    out.resize(ct_off + clen);
+    return out;
+}
+
+bool parse_data_payload(const uint8_t* payload, size_t len, const SessionKey& rx_key,
+                        uint32_t expect_session_index, const uint8_t* aad, size_t aad_len,
+                        uint64_t& counter_out, std::vector<uint8_t>& plain_out) {
+    ensure_sodium();
+    if (len < kDataPrefixLen + kAeadTagLen) return false;
+    uint32_t si = (static_cast<uint32_t>(payload[0]) << 24) |
+                  (static_cast<uint32_t>(payload[1]) << 16) |
+                  (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
+    if (si != expect_session_index) return false;
+    uint64_t counter = 0;
+    for (size_t i = 0; i < 8; i++)
+        counter = (counter << 8) | payload[kSessionIndexLen + i];
+
+    uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES];
+    aead_nonce(counter, nonce);
+    const uint8_t* ct = payload + kDataPrefixLen;
+    size_t ct_len = len - kDataPrefixLen;
+    plain_out.resize(ct_len - kAeadTagLen);
+    unsigned long long plen = 0;
+    if (crypto_aead_chacha20poly1305_ietf_decrypt(plain_out.data(), &plen, nullptr, ct, ct_len,
+                                                  aad, aad_len, nonce, rx_key.data()) != 0) {
+        plain_out.clear();
+        return false;
+    }
+    plain_out.resize(plen);
+    counter_out = counter;
+    return true;
+}
+
+// ---------- 防重放窗口 ----------
+
+bool ReplayWindow::check_and_update(uint64_t counter) {
+    if (!started_) {
+        started_ = true;
+        highest_ = counter;
+        bitmap_ = 0;
+        return true;
+    }
+    if (counter > highest_) {
+        uint64_t shift = counter - highest_;
+        bitmap_ = shift >= 64 ? 0 : (bitmap_ << shift);
+        if (shift <= 64) bitmap_ |= 1ull << (shift - 1);  // 旧的 highest_ 标记为已收
+        highest_ = counter;
+        return true;
+    }
+    uint64_t diff = highest_ - counter;
+    if (diff > 64) return false;               // 太旧，已滑出窗口
+    if (diff == 0) return false;               // highest_ 本身必已收过
+    uint64_t bit = 1ull << (diff - 1);
+    if (bitmap_ & bit) return false;           // 重复
+    bitmap_ |= bit;
+    return true;
+}
+
+} // namespace pvpn

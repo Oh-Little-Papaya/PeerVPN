@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace pvpn {
+
+enum class Role { Supernode, Edge };
+
+struct Config {
+    Role role;
+
+    // supernode
+    std::string listen = "0.0.0.0:9000";   // UDP 监听地址
+    std::string pool = "10.0.0.0/24";      // 虚拟 IP 地址池
+
+    // edge
+    std::vector<std::string> supernodes;   // supernode 地址列表（可多个，M7 容灾）
+    std::string tun_name = "pvpn0";
+    std::string name;                      // 节点名（仅日志用）
+    bool relay_only = false;               // 强制所有 peer 流量经 supernode 中继（M4 打洞的回退路径）
+    bool exit_node = false;                // 本节点作为出口节点（宣告 0.0.0.0/0，配 ip_forward+MASQUERADE）
+    bool use_exit = false;                 // 非 VPN 网段流量经自动选择的出口节点出访
+    std::string exit_via;                  // 手动指定出口节点虚拟 IP（覆盖自动选择，隐含 use_exit）
+
+    // edge / supernode 共用
+    std::string data_dir = "/var/lib/peervpn";  // 身份密钥（identity.key）持久化目录
+};
+
+// 解析命令行；非法参数抛 std::invalid_argument（消息中含用法说明）
+Config parse_args(int argc, char** argv);
+
+} // namespace pvpn

@@ -1,0 +1,243 @@
+# PeerVPN 设计报告（v0.1 草案）
+
+## 1. 目标与场景
+
+构建一个 P2P VPN，覆盖以下场景：
+
+1. **全互联（mesh）**：多台内网机器 + 一台或多台公网机器，任意两台机器之间可以互相通信（虚拟 IP 互通）。
+2. **出口转发（exit node）**：某台机器访问外网不通时，可以把外网流量转给其他能通外网的节点，由它代为访问。例如 `A(内网) <-> B(公网) -> 外网`。
+3. **多跳出口**：节点之间连通关系不对称/不完整时，支持多跳。例如 A 能到 B，B 能到 C，A/B 都不通外网，C 通外网；A 通过 B 认识 C，并把外网流量经 `A -> B -> C -> 外网` 转发。
+
+约束：
+
+- C++ 实现，CMake 构建。
+- 第一阶段只支持 Linux。
+- 工作在网络层（L3，IP 层），基于 TUN 设备，这样对上层应用透明（任意 TCP/UDP/ICMP 都能走 VPN）。
+
+明确不做（v1 范围外）：子网路由（节点不把内网网段宣告进 overlay，overlay 只覆盖节点自身的虚拟 IP）。
+
+## 2. 总体架构
+
+### 2.1 节点角色
+
+参考 n2n / Tailscale 的思路，分两种角色（同一进程，通过配置区分）：
+
+- **Edge 节点**：普通节点（内网或公网均可）。创建 TUN 设备，持有虚拟 IP，与其他节点建立加密隧道，收发 IP 包。
+- **Supernode（汇聚/介绍节点）**：必须部署在公网可达的机器上。职责：
+  - 注册中心：edge 上线后向其注册（虚拟 IP、公网/内网地址、能力标记）。
+  - 介绍人（rendezvous）：帮助两个 edge 交换地址，完成 NAT 打洞。
+  - 中继（relay）：打洞失败时兜底转发两端流量。
+  - 可以部署多台，edge 配置多个 supernode 做容灾；supernode 之间初期互不通信（各自独立），edge 向所有 supernode 注册即可。
+
+注意 supernode 是"逻辑角色"：公网机器通常同时运行 edge + supernode（自己也是网内一员，且天然适合当出口节点）。
+
+### 2.2 关键设计取舍
+
+| 问题 | 选择 | 理由 |
+|---|---|---|
+| L2 还是 L3 | L3（TUN，纯 IP） | 不需要以太网广播/ARP，协议简单、开销小、路由清晰 |
+| 传输层 | UDP 封装 | 便于 NAT 打洞，避免 TCP-over-TCP 的重传叠加问题 |
+| 拓扑 | 全互联 P2P + supernode 兜底中继 | 打洞成功后流量点对点直连，supernode 不成为瓶颈 |
+| 虚拟 IP 分配 | supernode 统一分配 | 免去逐台手工配置；节点 ID 与 IP 绑定，防止冒用 |
+| 加密 | **端到端**：X25519 握手 + ChaCha20-Poly1305（libsodium） | 中间转发节点和 relay 都看不到明文 |
+| 路由 | 节点间用简化的链路状态/距离矢量交换 | 支持多跳和出口宣告，规模小不需要复杂协议 |
+
+## 3. 网络模型
+
+- 每个节点一个虚拟 IP（如 `10.0.0.x/24`），写入本地 TUN 设备并配置系统路由。
+- 本地进程从 TUN 读到 IP 包 → 查 overlay 路由表 → 找到下一跳 peer → 加密后经 UDP 发往下一跳的真实地址（或经 relay）。
+- 反向：UDP 收到包 → 解密 → 写入 TUN，交给内核协议栈。
+- **多跳转发**：中间节点解密后查路由表发现目的不是自己，则转发给下一跳 peer（overlay 层转发，类似 IP 路由，但发生在用户态）。
+
+### 3.1 Overlay 路由
+
+每个节点维护一张 overlay 转发/路由表，**以节点 ID 为键**（节点 ID 见 §6，即节点公钥指纹）：
+
+```
+目的节点ID (+其宣告的虚拟IP) -> 下一跳节点ID, 跳数, 过期时间
+```
+
+数据平面按外层头部的**目的节点 ID** 查表转发，与虚拟 IP 解耦：虚拟 IP 只在两个端点上有意义（源节点查"目的虚拟 IP -> 节点 ID"映射决定发给谁；目的节点解密后写入本地 TUN）。
+
+路由来源：
+
+1. **直连路由**：与本节点直接建立 UDP 通道的 peer，即一跳可达。
+2. **路由通告**：peer 之间周期性交换"我能到达哪些节点、跳数多少"（距离矢量）。A 从 B 得知 B 能到 C，A 就生成 `C -> 下一跳 B` 的路由。这解决"A 通过 B 认识 C"。
+3. **出口路由（默认路由）**：能通外网的节点宣告自己是 exit node（`0.0.0.0/0` 可用）。其他节点按需把默认路由指向某个 exit node 的虚拟 IP。
+
+路由条目带跳数和超时，用于防环（跳数上限，如 16）和故障收敛（超时删除 + 触发更新）。
+
+## 4. 连接建立流程
+
+### 4.1 注册、地址分配与发现
+
+**虚拟 IP 由 supernode 统一分配**（已确定）：
+
+1. Supernode 配置一个地址池（如 `10.0.0.0/24`），自身占用池内第一个地址。
+2. Edge 首次启动时只持有长期密钥对（节点 ID），向 supernode 发送 `REGISTER`（不含虚拟 IP，或携带"希望续用的旧 IP"）。
+3. Supernode 为节点 ID 分配池内空闲 IP，**持久化 `节点 ID -> 虚拟 IP` 映射**（v1 用本地文件即可），同一节点重启后拿回相同 IP；不同节点不会分到相同 IP。
+4. `REGISTER_ACK` 返回分配结果，edge 拿到后才配置 TUN 并上线。IP 与节点 ID 绑定，其他节点可据此校验"这个虚拟 IP 确实属于这个公钥"，防止冒用。
+5. 多 supernode 场景（**已确定：预划分不重叠地址段**）：部署时给每个 supernode 配置互不重叠的地址池段（如 SN1 用 `10.0.0.0/25`、SN2 用 `10.0.0.128/25`）。每个 edge 指定一个"分配 supernode"（默认 supernode 列表第一个），首次注册向它申请 IP；之后向所有 supernode 注册时都携带已分配的 IP，其余 supernode 只记录、不分配。地址段不重叠从配置上保证不同 supernode 的分配互不冲突，supernode 之间无需任何状态同步协议。
+
+**发现流程**：
+
+1. Edge 向配置的每个 supernode 周期性 `REGISTER`（兼作 keepalive）。
+2. Supernode 回应已知 peer 列表（或按需 `PEER_QUERY` 查询）。
+3. Edge 拿到目标 peer 的候选地址（公网映射地址 + 内网地址）后，尝试直连。
+
+### 4.2 NAT 打洞
+
+1. A 想和 C 直连，从 supernode 处获取 C 的地址集；supernode 同时通知 C "A 想连你"。
+2. 双方同时向对方各候选地址发 UDP 打洞包（PUNCH），穿透 NAT 映射。
+3. 任一方向收到对方打洞包即认为通道可用，随后进行加密握手（见 §6）。
+4. 打洞失败（对称 NAT 等情况）→ 退化为经 supernode **中继**转发。中继通道也要加密，supernode 看不到明文。
+
+### 4.3 会话维持
+
+- 每个 peer 会话有 keepalive（如 25s），超时重打洞或切中继。
+- 网络切换（IP 变化）时重新注册 + 重建会话。
+
+## 5. 出口节点（访问外网）
+
+这是本项目区别于普通 mesh VPN 的核心功能。
+
+1. **能力宣告**：能通外网的节点（管理员配置 `exit-node: true`，可加上自动探测：周期性 ping 公网地址验证）在路由通告中声明 `0.0.0.0/0 via 我`。
+2. **出口选择（已确定：自动选择）**：节点收集所有 exit node 的宣告，按以下优先级自动选出当前出口：
+   - **跳数最少**优先（overlay 路由的跳数）；
+   - 跳数相同则**延迟最低**优先（对各 exit node 周期性发轻量探测包测 RTT，如每 30s 一轮）；
+   - 当前出口失联/超时自动切换到次优节点，出口恢复后不主动切回（避免抖动，除非当前出口失败）。
+   - 保留配置项 `exit-node: <节点ID或虚拟IP>` 作为手动覆盖，调试用。
+   - 实现方式：用 Linux 策略路由 —— 建一张独立路由表，默认路由指向 TUN，避免与节点自身上网的默认路由冲突（否则自己访问 supernode 的流量会被回环进隧道）。
+3. **出口节点转发**：exit node 从 TUN 读到目的地址不在 overlay 网段的 IP 包后：
+   - 做 SNAT/MASQUERADE（netfilter，程序自动配置 iptables/nftables 规则）；
+   - 开启内核 `ip_forward`；
+   - 回包走反向路径写回 TUN。
+4. **多跳出口**：A 的出口是 C，但 A 到 C 不直连 —— 无所谓，overlay 路由表里有 `C via B`，包按多跳转发走到 C，再由 C 出访外网。出口功能与多跳路由自然组合。
+
+## 6. 安全设计
+
+**已确定：端到端加密（E2E）。** 多跳转发路径上的中间节点（包括 supernode relay 和其他 edge）只能看到外层路由元数据（源/目的节点 ID、TTL），看不到 IP 明文。唯一例外是 exit node：出访外网的流量以它为终点，它必须解密后才能转发到外网（与 Tailscale exit node 语义相同，属预期行为，管理员自行选择信任哪个 exit node）。
+
+- **身份**：每个节点一对长期 Ed25519 密钥，**节点 ID = 公钥的 SHA-256 哈希截断至 128 bit（16B，已确定）**。supernode 用节点 ID 做注册认证；节点 ID 同时充当 overlay 转发地址（见 §3.1）。握手时双方交换完整公钥，各自校验公钥哈希与对端节点 ID 一致，截断不构成认证弱化。
+- **会话建立（任意两节点间，含不直连的情况）**：
+  - 握手消息作为控制包，按目的节点 ID 经 overlay 多跳路由送达（此时双方可能还没有会话）。握手的安全性不依赖传输路径，因为消息用双方长期密钥签名认证，中间节点无法伪造。
+  - 握手流程（简化 Noise-IK 思路）：发起方发送临时 X25519 公钥 + 长期 Ed25519 签名；响应方同样回复。双方 ECDH 后经 HKDF 导出双向会话密钥，同时完成双向身份认证；带随机数/时间戳防握手重放。
+- **数据加密**：ChaCha20-Poly1305 AEAD，收发方向各一把密钥；nonce 为单调递增计数器，接收方滑动窗口防重放。外层头部（源/目的节点 ID、TTL 等）作为 AEAD 的 AAD 绑定进认证标签，防止转发节点篡改路由元数据。
+- **rekey**：会话定期（如 2 分钟）或计数器接近上限时重新握手更换密钥，提供前向安全性。
+- **路由通告认证**：ROUTE_UPDATE 由发布节点用长期密钥签名，防止恶意节点伪造路由把流量引向自己。v1 先做签名 + 跳数限制，完整防路由投毒（如路径验证）留作后续增强。
+- **网络级准入**：可选预共享密钥（PSK），supernode 拒绝未授权节点注册。
+- **库选型**：libsodium（提供 X25519/Ed25519/ChaCha20-Poly1305/HKDF，API 简单不易误用）。
+
+## 7. 协议设计（草案）
+
+所有控制/数据消息走同一个 UDP 端口。每个包共享一个**明文外层头部**（转发节点只读它，不触碰 payload）：
+
+```
++---------+----------------+----------------+-----+----------+
+| 1B type | 16B dst nodeID | 16B src nodeID | 1B  | payload  |
+|         |                |                | TTL |          |
++---------+----------------+----------------+-----+----------+
+```
+
+转发规则：中间节点（supernode relay / 多跳 edge）收到包后 TTL-1，按 dst nodeID 查 overlay 路由表发给下一跳；TTL 为 0 丢弃。payload 的机密性由端到端加密保证（握手消息则靠签名认证），转发节点无需也无法解密。
+
+控制消息（payload 用**定长二进制 + TLV**，已确定。TLV 格式：`1B tag | 2B length(网络字节序) | value`，定长字段如节点 ID、虚拟 IP 可省略 length 直接按 tag 隐含长度；编解码集中在 `proto.{h,cpp}`，便于以后替换）：
+
+| 类型 | 方向 | 说明 |
+|---|---|---|
+| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、虚拟 IP、地址集、能力标志（exit node 等），长期密钥签名 |
+| PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址；supernode 也可主动推送 |
+| PUNCH | edge <-> edge | NAT 打洞包 |
+| HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 长期密钥签名） |
+| ROUTE_UPDATE | edge <-> edge | 路由通告（可达节点列表 + 跳数 + 出口标志），周期 + 触发式，发布节点签名 |
+| RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部） |
+
+数据消息：
+
+| 类型 | payload 格式 |
+|---|---|
+| DATA | `4B session index \| 8B counter(nonce) \| AEAD 密文（内含原始 IP 包）`，外层头部作为 AAD |
+
+## 8. 模块划分与代码结构
+
+```
+PeerVPN/
+├── CMakeLists.txt
+├── docs/design.md
+├── src/
+│   ├── main.cpp            # 入口：解析配置、启动各模块（同一代码可跑 edge/supernode）
+│   ├── config.{h,cpp}      # 配置文件解析（v1 用简单 key=value 或命令行）
+│   ├── tun.{h,cpp}         # TUN 设备创建、读写、系统路由/策略路由配置
+│   ├── transport.{h,cpp}   # UDP socket、收发、地址管理（epoll 事件循环）
+│   ├── crypto/
+│   │   ├── keys.{h,cpp}    # 长期密钥加载/生成、节点 ID
+│   │   └── session.{h,cpp} # 握手、AEAD 加解密、防重放、rekey
+│   ├── peer.{h,cpp}        # peer 表：会话状态、地址集、打洞状态机
+│   ├── routing.{h,cpp}     # overlay 路由表、距离矢量交换、出口选择
+│   ├── exitnode.{h,cpp}    # exit node：NAT 规则配置、转发开关
+│   ├── relay.{h,cpp}       # supernode 中继逻辑
+│   ├── supernode.{h,cpp}   # supernode 注册表、查询、介绍
+│   └── proto.{h,cpp}       # 消息编解码
+└── tests/                  # 单元测试（v1 可少量，先保证协议编解码和路由逻辑）
+```
+
+并发模型：单线程 epoll 事件循环（TUN fd + UDP socket + 定时器），够用且无锁；后续性能需要再考虑多线程/io_uring。
+
+## 9. 技术选型
+
+- **C++20**（已确定）。
+- 构建：CMake ≥ 3.16（建议 3.22+，发行版自带即可）。
+- 第三方依赖尽量少：
+  - libsodium（加密）——唯一硬依赖，系统包或 CMake FetchContent。
+  - 事件循环自己写 epoll，不引入 asio/libuv（保持轻量；C++20 协程暂不使用，回调式状态机即可）。
+- 系统交互：`/dev/net/tun`、`ioctl`、`rtnetlink`（或直接调 `ip` 命令，v1 用 `system("ip ...")` 也可以先跑通）。
+- 日志：先 stdout + 级别控制，不引第三方。
+
+## 10. 里程碑（建议）
+
+- **M1 最小骨架**：两个节点 + 一个 supernode，全在同一局域网。TUN 互通 ping。无加密、无打洞、无中继。✅ 已完成
+- **M2 加密**：会话握手 + AEAD，节点身份认证。✅ 已完成
+  - 身份：Ed25519 长期密钥持久化在 `<data-dir>/identity.key`（hex 私钥，0600），node_id = SHA-256(公钥) 前 16B；REGISTER 携带公钥，supernode 校验公钥哈希 == node_id 防冒名。
+  - 握手：HANDSHAKE_INIT（152B：临时 X25519 公钥 32B + Ed25519 公钥 32B + nonce 24B + 签名 64B），HANDSHAKE_RESP 同构并多带 4B session index + 32B 发起方临时公钥回显；ECDH 后 HKDF-HMAC-SHA256 导出双向会话密钥（`pvpn-key-i2r` / `pvpn-key-r2i`）。双向认证，签名覆盖双方 node_id 防重放/防中间人。
+  - DATA：`4B session index | 8B counter | AEAD 密文`（chacha20poly1305-ietf，外层 34B 头部作 AAD），64 位滑动窗口防重放。无"明文模式"，未建会话的 peer 先发握手、期间数据包丢弃。
+- **M3 注册/发现/中继**：跨 NAT 经 supernode 中继互通。✅ 已完成
+  - 中继：不加 RELAY 包装，直接复用外层头部——supernode 收到 dst 不是自己（且非全零控制消息）的包就 ttl-1 后按注册表 node_id→地址转发，只读外层头部（§7 的既定转发规则）；握手消息与 DATA 同样走中继，端到端加密保证 supernode 看不到明文。防环：TTL 耗尽丢弃 + 不发回来源地址。
+  - AAD 修正：TTL 是中继可变字段，DATA 的 AEAD AAD 计算时 TTL 字节置 0（否则经中继的包验签失败）。
+  - 发现：新增 PEER_QUERY / PEER_INFO（0x03/0x04），TUN 有包去往未知 vip 时按需向 supernode 查询（每 vip 限速 2s），不再干等 10s 周期注册刷新；周期全量列表保留作为兜底。
+  - edge 新增 `--relay-only` 强制所有 peer 流量走中继（M4 打洞失败时的回退路径）。
+- **M4 NAT 打洞**：打洞成功走直连，失败回退中继。✅ 已完成
+  - PUNCH（0x13）：仅外层头部、无 payload；只接受 peer 表内节点且 dst 是自己的 PUNCH，防任意 UDP 包冒充打通。
+  - 打洞状态机（per-peer）：Idle -> Punching（500ms 周期 PUNCH，5s 超时）-> Direct / Relayed；Relayed 每 30s 重试打洞；Direct 15s 空闲发 PUNCH 心跳、45s 无确认回退重打洞。有流量才打洞（REGISTER_ACK 只入表），PEER_INFO 推送/查询触发双方同时打洞（supernode 收到 PEER_QUERY 时把查询者推给目标）。
+  - 直连确认：任何来自 peer 真实地址（非 supernode 地址）的合法包（PUNCH / 验签通过的握手 / 解密通过的 DATA）都确认 Direct 并以实测来源地址为准。
+  - Punching 期间 DATA 丢弃、控制消息（握手）走中继，会话建立不依赖打洞结果；打洞只切换下一跳真实地址，会话密钥不受影响。
+  - 注意：Linux netfilter MASQUERADE 是"近似 restricted-cone"——单方先到 NAT 的入向 PUNCH 会占用 conntrack 元组，导致对端出向映射被改判端口形成死锁（靠双方同时打洞 + 中继兜底缓解）；docker 测试场景 A 用入向 DNAT 模拟 full-cone 保证确定性，场景 B 用防火墙规则模拟打洞必失败验证中继回退。
+- **M5 多跳路由**：距离矢量路由交换，A->B->C 三跳 ping 通。✅ 已完成
+  - 路由表（routing.{h,cpp}）：`目的 node_id -> 下一跳 node_id, 跳数, 刷新时间`；同下一跳权威更新、异下一跳只接受更优；跳数上限 16；60s 未刷新过期；下一跳失联级联删除。
+  - ROUTE_UPDATE（0x14）：`TIMESTAMP(4B) + ROUTE_ENTRY(17B: node_id+hops)*n + SIGNATURE(64B)`，签名覆盖通告者 id + 时间戳 + 全部条目；时间戳单调防重放；周期 15s + 变化触发（1s tick）；水平分割（从 X 学到的不回发 X）。
+  - 选路优先级：Direct 直连 > 多跳路由 > supernode 中继。注意 Relayed（经中继可达）不算"1 跳直连"——有多跳路由时照样学，否则回包会错误地走中继。
+  - 转发：edge 收到 dst 不是自己的包 ttl-1 后按优先级发下一跳，payload 不触碰（AAD 不含 TTL，中继/多跳不破坏 AEAD）。E2E 握手消息同样按路由表转发，跨多跳建会话验证通过。
+  - 邻接 proactive 化：新 peer 入表即打洞（多跳路由要求邻接先于用户流量存在）。
+- **M6 出口节点**：exit node 宣告 + 策略路由 + NAT，A 经 B 出访外网；多跳出口（A 经 B 到 C 出访外网）。✅ 已完成
+  - 宣告：`--exit-node` 开启 ip_forward + iptables MASQUERADE（fork/exec，依赖系统 iptables）；ROUTE_UPDATE 增加 EXIT_ENTRY（17B：出口节点 node_id + hops），随距离矢量传播、同一签名覆盖。
+  - 选择（`--use-exit`）：候选出口按跳数最少优先、同跳数比 ECHO（0x15/0x16）RTT；当前出口不失联不切换，失联自动切次优；`--exit-via <vip>` 手动覆盖。
+  - 客户端策略路由：`ip rule fwmark 0x70 -> main`（peervpn 自身 UDP 打 SO_MARK，防回环进隧道）+ `ip rule not to <vpn>/24 -> 表 100` + 表 100 `default dev pvpn0`；rp_filter 置宽松。
+  - 出口转发：解密后内层 IP 目的不在 VPN 网段的包直接写 TUN，内核转发 + MASQUERADE 出访；回包反向。多跳出口由 M5 选路天然支持（DATA dst=出口节点 id，经 route_send 按 Direct>多跳>中继选路）。
+- **M7 加固**：rekey、故障收敛、多 supernode 容灾、配置完善、文档。✅ 已完成
+  - rekey：会话满 120s 或发送计数器接近上限时由 node_id 小的一方重新握手，新会话建立即切换（允许瞬间丢包）。
+  - 故障收敛：出口候选 ECHO 探测周期 5s，连续 3 次无应答判死立即切换（不等 60s 路由过期）。
+  - 多 supernode：`--supernode` 可重复，edge 向全部注册；未分配 IP 时第一个响应的 SN 即分配 SN，之后携带 WANT_IP 注册，非分配 SN 对池外 WANT_IP 只记录不分配（含绑定纠偏）；中继/查询走最近有响应的 SN。
+  - 日志限速：转发/中继逐包日志 1s 窗口最多一条 + 抑制计数汇总。
+  - README.md 补齐（用法/测试/已知限制清单）。
+
+每个里程碑都保持可运行、可演示。
+
+## 11. 待讨论问题
+
+1. ~~逐跳 vs 端到端加密~~ —— **已确定：端到端加密**（见 §6）。
+2. ~~虚拟 IP 分配~~ —— **已确定：supernode 统一分配**（见 §4.1）。
+3. ~~控制消息格式~~ —— **已确定：定长二进制 TLV**（见 §7）。
+4. ~~出口节点选择~~ —— **已确定：自动选择**（跳数优先，同跳数比延迟，故障自动切换，保留手动覆盖；见 §5）。
+5. ~~网络分区/多 supernode~~ —— **已确定：预划分不重叠地址段**（见 §4.1）。supernode 之间不同步状态，各自持有部分视图；edge 向所有 supernode 注册，发现层面天然互补。
+6. ~~C++17 还是 C++20~~ —— **已确定：C++20**；libsodium 保持唯一外部依赖。
+7. ~~子网路由~~ —— **已确定：不做**（节点不宣告内网网段，overlay 只覆盖节点自身的虚拟 IP；后续真有需要再议）。
+8. ~~节点 ID 长度~~ —— **已确定：公钥 SHA-256 哈希截断至 128 bit（16B）**（见 §6）。握手时交换完整公钥并校验哈希，截断不弱化认证。

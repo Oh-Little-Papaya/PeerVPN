@@ -1,0 +1,102 @@
+# PeerVPN
+
+一个教学/实验性质的 P2P VPN（L3，基于 TUN），参考 n2n / Tailscale 架构。
+C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
+
+## 功能特性
+
+- **虚拟 IP 统一分配**：supernode 持有地址池，edge 注册时分配并持久化绑定（节点 ID → IP）。
+- **节点身份**：每个节点一对长期 Ed25519 密钥（持久化在 data-dir），节点 ID = SHA-256(公钥) 前 16 字节；supernode 校验公钥哈希防冒名注册。
+- **端到端加密**：X25519 临时密钥握手 + Ed25519 签名双向认证，HKDF 导出双向会话密钥；DATA 用 ChaCha20-Poly1305 AEAD 加密，外层头部作为 AAD，滑动窗口防重放；定期 rekey（120s）。中间节点（relay / 多跳转发者）看不到明文。
+- **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；打洞失败自动回退 supernode 中继，打通自动切回直连。
+- **多跳路由**：距离矢量路由交换（ROUTE_UPDATE，签名 + 时间戳防重放 + 水平分割），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
+- **出口节点（exit node）**：节点可宣告为出口；其他节点自动选择出口（跳数优先，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
+- **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
+
+## 构建
+
+依赖：CMake ≥ 3.16、g++（C++20）、libsodium 运行库（`libsodium23`）。
+
+```bash
+# 若系统没有 libsodium 开发头文件（/usr/include/sodium.h），先拉取（免 root）：
+bash third_party/fetch_libsodium.sh
+
+cmake -B build && cmake --build build
+ctest --test-dir build   # 单元测试（协议编解码 / 加密握手 / 路由）
+```
+
+## 快速上手
+
+```bash
+# 1. supernode（公网机器）：监听 9000，地址池 10.0.0.0/24
+peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
+
+# 2. 普通节点（可配多个 supernode 容灾）
+peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
+
+# 3. 出口节点（需要能通外网 + 系统有 iptables；容器内需 --sysctl net.ipv4.ip_forward=1）
+peervpn edge --supernode 1.2.3.4:9000 --exit-node
+
+# 4. 使用出口的节点（自动选择最优出口，或手动指定）
+peervpn edge --supernode 1.2.3.4:9000 --use-exit
+peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
+
+# 其他常用开关
+#   --relay-only   强制所有流量经 supernode 中继（打洞失败的兜底/调试用）
+#   --name edge1   节点名（仅日志）
+```
+
+完整参数见 `peervpn`（无参数运行输出 usage）。
+
+## 测试
+
+统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
+
+```bash
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 8 个 docker 场景
+docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
+docker/run_tests.sh m5 m6           # 只跑指定场景
+docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
+docker/run_tests.sh unit            # 只跑构建 + ctest 单元测试
+docker/run_tests.sh --list          # 列出所有测试名
+```
+
+每个测试输出 PASS/FAIL 和耗时，结束打印汇总表，exit code 反映整体成败；
+各场景完整日志在 `build/test-logs/<名字>.log`。示例输出：
+
+```
+----- [unit] running -----
+[unit] PASS (35s)
+...
+==================== 汇总 ====================
+测试           结果   耗时
+unit           PASS   35s
+m1             PASS   41s
+...
+总计: 9  通过: 9  失败: 0
+ALL TESTS PASSED
+```
+
+场景脚本也可单独运行（`bash docker/test_m4.sh` 等），覆盖内容：
+
+| 场景 | 覆盖内容 |
+|---|---|
+| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 |
+| `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP） |
+| `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
+| `m3` | 双网络隔离拓扑，supernode 中继转发 |
+| `m4` | NAT 打洞（full-cone 模拟打通 + 严格防火墙回退中继 + **解除阻断后自动切回直连**） |
+| `m5` | A→B→C 多跳路由转发 |
+| `m6` | 多跳出口：A 经 B 到 C 出访"外网"（TEST-NET-3） |
+| `m7_multisn` | 双 supernode 容灾：不重叠地址段、杀 SN 不影响已有连接 |
+| `m7_failover` | 出口故障快速切换（ECHO 探测判死，<30s 切换恢复） |
+
+## 已知限制
+
+- **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由场景）。
+- 路由协议是基础距离矢量：无毒化逆转，计数到无穷大只靠跳数上限 16 + 60s 过期收敛；出口候选的跳数指标在多路径通告下是近似值（last-writer-wins）。
+- restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包占用 conntrack 元组导致 NAT 改判端口），靠同时打洞 + 中继兜底缓解；无对称 NAT 的端口预测/喷扫。
+- rekey 切换瞬间丢包（新会话建立即切换，不保留旧密钥解密在途包）。
+- REGISTER/REGISTER_ACK 控制面明文（supernode 本就是控制面参与方）；supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）。
+- 出口节点无连通性自测（`--exit-node` 配置即宣告）；节点漫游（IP 变化）靠 45s 心跳超时收敛。
+- 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

@@ -1,0 +1,964 @@
+#include "edge.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "tun.h"
+
+namespace pvpn {
+
+namespace {
+constexpr auto kRegisterInterval = std::chrono::milliseconds(10000);
+constexpr auto kHandshakeRetry = std::chrono::milliseconds(1000);
+// M4 打洞参数
+constexpr auto kPunchTick = std::chrono::milliseconds(200);      // 打洞/保活 tick 周期
+constexpr auto kPunchInterval = std::chrono::milliseconds(500);  // PUNCH 发送间隔
+constexpr auto kPunchTimeout = std::chrono::seconds(5);          // 打洞超时 -> 回退中继
+constexpr auto kDirectKeepalive = std::chrono::seconds(15);      // 直连空闲多久发 PUNCH 心跳
+constexpr auto kDirectTimeout = std::chrono::seconds(45);        // 直连多久无确认判失效
+constexpr auto kRelayRetry = std::chrono::seconds(30);           // 中继状态下打洞重试周期
+// M5 路由参数
+constexpr auto kRouteTick = std::chrono::seconds(1);          // 路由维护 tick 周期
+constexpr auto kRouteAdvertise = std::chrono::seconds(15);    // 周期通告间隔
+constexpr auto kRouteExpire = std::chrono::seconds(60);       // 路由条目过期时间
+// M6 出口参数
+constexpr auto kEchoInterval = std::chrono::seconds(5);       // 出口候选 RTT 探测周期
+constexpr int kExitMaxFail = 3;         // ECHO 连续失败这么多次判出口死亡（M7 快速切换）
+constexpr uint32_t kSelfFwmark = 0x70;  // peervpn 自身 UDP 的 SO_MARK（策略路由例外）
+constexpr int kExitTable = 100;         // use-exit 策略路由表号
+// M7 加固参数
+constexpr auto kRekeyInterval = std::chrono::seconds(120);  // 会话密钥定期更换
+constexpr uint64_t kRekeyCounter = 1ull << 60;              // 计数器接近上限也触发 rekey
+} // namespace
+
+Edge::Edge(const Config& cfg) : cfg_(cfg) {}
+
+void Edge::send_register() {
+    std::optional<uint32_t> want;
+    if (my_vip_ != 0) want = my_vip_;  // 希望续用已分配的 IP（多 SN：非分配 SN 只记录）
+    auto payload = build_register(identity_.id, identity_.pk, want);
+    Header h;
+    h.type = kMsgRegister;
+    h.dst.fill(0);  // 控制消息发往 supernode，dst 全零
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, payload);
+    // 向全部 supernode 注册（M7 容灾）；未分配 IP 时第一个响应的 SN 即分配 SN
+    for (const auto& sn : sn_addrs_) {
+        if (udp_send(udp_fd_, pkt.data(), pkt.size(), sn) < 0)
+            log(LogLevel::Warn, "send REGISTER to %s failed", addr_to_string(sn).c_str());
+    }
+}
+
+void Edge::handle_register_ack(const uint8_t* payload, size_t len, const sockaddr_in& from) {
+    uint32_t vip;
+    std::vector<PeerInfo> peers;
+    if (!parse_register_ack(payload, len, vip, peers)) {
+        log(LogLevel::Warn, "malformed REGISTER_ACK, ignored");
+        return;
+    }
+
+    // 记录响应时间；中继/查询固定走最近有响应的 supernode
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < sn_addrs_.size(); i++) {
+        if (sn_addrs_[i].sin_addr.s_addr == from.sin_addr.s_addr &&
+            sn_addrs_[i].sin_port == from.sin_port) {
+            sn_ack_[i] = now;
+            if (sn_ack_[i] >= sn_ack_[sn_cur_]) sn_cur_ = i;
+        }
+    }
+
+    if (!vip_configured_) {
+        my_vip_ = vip;
+        tun_config_addr(cfg_.tun_name, my_vip_, 24);
+        vip_configured_ = true;
+        log(LogLevel::Info, "registered: vip=%s peers=%zu (via %s)", ip_to_string(my_vip_).c_str(),
+            peers.size(), addr_to_string(from).c_str());
+        // M6：出口/用出口的节点在 TUN 配好后做一次性系统配置
+        if (cfg_.exit_node) setup_exit_node();
+        if (cfg_.use_exit) setup_exit_client();
+    } else if (vip != my_vip_) {
+        // M1 简化：同一会话内 IP 变化只记录，不重新配置（重启后即恢复）
+        log(LogLevel::Warn, "supernode reassigned vip %s -> %s, keeping current",
+            ip_to_string(my_vip_).c_str(), ip_to_string(vip).c_str());
+    }
+
+    // 刷新 peer 表（多个 supernode 的视图天然互补合并）
+    for (const auto& p : peers) learn_peer(p);
+}
+
+// ---------- 发现：按需查询 + 打洞 ----------
+
+Peer* Edge::learn_peer(const PeerInfo& p) {
+    if (p.node_id == identity_.id) return nullptr;
+    auto now = std::chrono::steady_clock::now();
+    sockaddr_in addr = make_addr(p.ip, p.port);
+    Peer* peer = peers_.find_by_id(p.node_id);
+    if (peer == nullptr) {
+        peers_.upsert(p.node_id, p.vip, addr, p.pk);
+        peer = peers_.find_by_id(p.node_id);
+        log(LogLevel::Info, "learned peer %s vip=%s addr=%s", node_id_hex(p.node_id).c_str(),
+            ip_to_string(p.vip).c_str(), addr_to_string(addr).c_str());
+        // 新 peer 立即打洞建立邻接：多跳路由（M5）要求邻接关系先于用户流量存在。
+        // （restricted-cone 双 NAT 下双方开始打洞的时间差过大会触发 NAT 端口改判死锁，
+        //   由中继兜底；mesh 里邻接优先。）
+        start_punch(*peer);
+        return peer;
+    }
+    peer->vip = p.vip;
+    peer->pk = p.pk;
+    peer->last_seen = now;
+    bool addr_changed = peer->addr.sin_addr.s_addr != addr.sin_addr.s_addr ||
+                        peer->addr.sin_port != addr.sin_port;
+    // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同
+    if (addr_changed && peer->path.state != PathState::Direct) {
+        peer->addr = addr;
+        start_punch(*peer);
+    }
+    return peer;
+}
+
+bool Edge::is_sn_addr(const sockaddr_in& a) const {
+    for (const auto& sn : sn_addrs_) {
+        if (a.sin_addr.s_addr == sn.sin_addr.s_addr && a.sin_port == sn.sin_port) return true;
+    }
+    return false;
+}
+
+bool Edge::route_send(const NodeId& dst, const uint8_t* data, size_t len, bool is_data) {
+    if (cfg_.relay_only) {
+        udp_send(udp_fd_, data, len, sn_addr());
+        return true;
+    }
+    Peer* peer = peers_.find_by_id(dst);
+    // 优先级 1：Direct 直连
+    if (peer != nullptr && peer->path.state == PathState::Direct) {
+        udp_send(udp_fd_, data, len, peer->addr);
+        peer->path.last_tx = std::chrono::steady_clock::now();
+        return true;
+    }
+    // 优先级 2：多跳路由（下一跳必须是一跳可达的 peer）
+    const Route* r = routes_.find(dst);
+    if (r != nullptr) {
+        Peer* next = peers_.find_by_id(r->next_hop);
+        if (next != nullptr && (next->path.state == PathState::Direct ||
+                                next->path.state == PathState::Relayed)) {
+            send_via_peer(*next, data, len);
+            return true;
+        }
+    }
+    // Punching：DATA 丢弃等打洞结果（控制消息照常走中继）
+    if (peer != nullptr && peer->path.state == PathState::Punching && is_data) return false;
+    // 优先级 3：supernode 中继
+    udp_send(udp_fd_, data, len, sn_addr());
+    return true;
+}
+
+void Edge::send_via_peer(Peer& next, const uint8_t* data, size_t len) {
+    if (!cfg_.relay_only && next.path.state == PathState::Direct) {
+        udp_send(udp_fd_, data, len, next.addr);
+        next.path.last_tx = std::chrono::steady_clock::now();
+    } else {
+        // 下一跳 Relayed：经 supernode 转给它（supernode 按其注册地址转发）
+        udp_send(udp_fd_, data, len, sn_addr());
+    }
+}
+
+void Edge::forward_packet(uint8_t* buf, size_t n, const Header& h) {
+    if (h.ttl <= 1) {
+        log(LogLevel::Warn, "fwd: ttl exhausted, drop %s -> %s (type=0x%02x)",
+            node_id_hex(h.src).c_str(), node_id_hex(h.dst).c_str(), h.type);
+        return;
+    }
+    buf[kHeaderTtlOffset]--;  // ttl-1，payload 不动（AEAD AAD 不含 TTL）
+    const char* via = "sn";
+    Peer* peer = peers_.find_by_id(h.dst);
+    if (!cfg_.relay_only && peer != nullptr && peer->path.state == PathState::Direct) {
+        udp_send(udp_fd_, buf, n, peer->addr);
+        peer->path.last_tx = std::chrono::steady_clock::now();
+        via = "direct";
+    } else if (!cfg_.relay_only) {
+        const Route* r = routes_.find(h.dst);
+        Peer* next = r != nullptr ? peers_.find_by_id(r->next_hop) : nullptr;
+        if (next != nullptr) {
+            send_via_peer(*next, buf, n);
+            via = "nexthop";
+        } else {
+            udp_send(udp_fd_, buf, n, sn_addr());
+        }
+    } else {
+        udp_send(udp_fd_, buf, n, sn_addr());
+    }
+    // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
+    uint64_t suppressed = 0;
+    if (fwd_log_throttle_.allow(suppressed)) {
+        std::string suffix = suppressed > 0 ? " (+" + std::to_string(suppressed) + " suppressed)" : "";
+        log(LogLevel::Info, "fwd: type=0x%02x %s -> %s (%zu bytes, via %s)%s", h.type,
+            node_id_hex(h.src).c_str(), node_id_hex(h.dst).c_str(), n, via, suffix.c_str());
+    }
+}
+
+void Edge::query_peer(uint32_t vip) {
+    auto now = std::chrono::steady_clock::now();
+    auto it = last_query_.find(vip);
+    if (it != last_query_.end() && now - it->second < std::chrono::seconds(2)) return;
+    last_query_[vip] = now;
+
+    auto payload = build_peer_query(vip);
+    Header h;
+    h.type = kMsgPeerQuery;
+    h.dst.fill(0);  // 控制消息发往 supernode
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, payload);
+    udp_send(udp_fd_, pkt.data(), pkt.size(), sn_addr());
+    log(LogLevel::Info, "querying supernode for vip %s", ip_to_string(vip).c_str());
+}
+
+void Edge::handle_peer_info(const uint8_t* payload, size_t len) {
+    std::vector<PeerInfo> peers;
+    if (!parse_peer_info(payload, len, peers)) return;
+    if (peers.empty()) {
+        log(LogLevel::Info, "PEER_INFO: peer not found / offline");
+        return;
+    }
+    // supernode 协助打洞：收到推送说明对方要来连（或我们查对方，对方也被推送），
+    // 双方同时 PUNCH 穿透 NAT——同时开始是关键，避免单方早发包的入向 conntrack
+    // 占用映射端口导致 NAT 改判源端口（打洞死锁）
+    for (const auto& p : peers) {
+        Peer* peer = learn_peer(p);
+        if (peer != nullptr) start_punch(*peer);
+    }
+}
+
+// ---------- 打洞 ----------
+
+void Edge::start_punch(Peer& peer) {
+    if (cfg_.relay_only) return;  // 强制中继，不打洞
+    // Punching 不重置计时；Direct 不打扰（直连可用就没必要重打洞）
+    if (peer.path.state == PathState::Punching || peer.path.state == PathState::Direct) return;
+    peer.path.state = PathState::Punching;
+    peer.path.punch_started = std::chrono::steady_clock::now();
+    log(LogLevel::Info, "punching peer %s at %s", node_id_hex(peer.id).c_str(),
+        addr_to_string(peer.addr).c_str());
+    send_punch(peer);  // 立即发第一个，不等 tick
+}
+
+void Edge::send_punch(Peer& peer) {
+    Header h;
+    h.type = kMsgPunch;
+    h.dst = peer.id;
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, {});  // PUNCH 无 payload，node_id 在外层头部
+    udp_send(udp_fd_, pkt.data(), pkt.size(), peer.addr);
+    auto now = std::chrono::steady_clock::now();
+    peer.path.last_punch = now;
+    peer.path.last_tx = now;
+}
+
+void Edge::handle_punch(const Header& h, const sockaddr_in& from) {
+    if (h.dst != identity_.id) return;
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr) return;  // 只接受 peer 表内节点，防任意 UDP 包冒充打通
+    note_peer_packet(*peer, from);
+    // 回 PUNCH 让对端也能确认（发送间隔复用 last_punch 限速）
+    auto now = std::chrono::steady_clock::now();
+    if (now - peer->path.last_punch >= kPunchInterval) send_punch(*peer);
+}
+
+void Edge::note_peer_packet(Peer& peer, const sockaddr_in& from) {
+    if (cfg_.relay_only) return;
+    if (is_sn_addr(from)) return;  // 经中继来的包不能证明直连
+    // 来源地址属于另一个已知 peer => 包是经它转发的，不能据此确认与本 peer 直连
+    const Peer* fwd = peers_.find_by_addr(from);
+    if (fwd != nullptr && fwd->id != peer.id) return;
+    peer.addr = from;              // 以实测来源地址为准（NAT 映射地址）
+    peer.path.direct_verified = std::chrono::steady_clock::now();
+    if (peer.path.state != PathState::Direct) {
+        peer.path.state = PathState::Direct;
+        routes_dirty_ = true;  // 可达性变化，触发路由通告
+        log(LogLevel::Info, "path to %s: direct (%s)", node_id_hex(peer.id).c_str(),
+            addr_to_string(from).c_str());
+    }
+}
+
+void Edge::on_punch_tick() {
+    if (cfg_.relay_only) return;
+    auto now = std::chrono::steady_clock::now();
+    peers_.for_each([this, now](Peer& p) {
+        auto& path = p.path;
+        if (path.state == PathState::Punching) {
+            if (now - path.punch_started > kPunchTimeout) {
+                path.state = PathState::Relayed;
+                path.relay_retry = now + kRelayRetry;
+                routes_dirty_ = true;  // 变为中继可达，触发路由通告
+                log(LogLevel::Info, "path to %s: relayed (punch timeout)",
+                    node_id_hex(p.id).c_str());
+            } else if (now - path.last_punch >= kPunchInterval) {
+                send_punch(p);
+            }
+        } else if (path.state == PathState::Direct) {
+            if (now - path.direct_verified > kDirectTimeout) {
+                log(LogLevel::Info, "path to %s: direct timeout, re-punching",
+                    node_id_hex(p.id).c_str());
+                path.state = PathState::Punching;
+                path.punch_started = now;
+                routes_dirty_ = true;  // 直连失效，触发路由通告
+                send_punch(p);
+            } else if (now - path.last_tx > kDirectKeepalive) {
+                send_punch(p);  // PUNCH 兼作直连 keepalive，维持 NAT 映射
+            }
+        } else if (path.state == PathState::Relayed) {
+            if (now >= path.relay_retry) {
+                log(LogLevel::Info, "retry punching %s", node_id_hex(p.id).c_str());
+                path.state = PathState::Punching;
+                path.punch_started = now;
+                send_punch(p);
+            }
+        }
+    });
+}
+
+// ---------- 握手 ----------
+
+void Edge::maybe_initiate_handshake(Peer& peer) {
+    auto now = std::chrono::steady_clock::now();
+    if (peer.session.state == SessionState::Handshaking &&
+        now - peer.session.hs_started < kHandshakeRetry)
+        return;  // 握手在途，等 RESP（M2 简化：期间数据包直接丢弃）
+
+    auto& sess = peer.session;
+    HandshakeNonce nonce;
+    auto payload =
+        build_handshake_init(identity_, peer.id, sess.eph_pk, sess.eph_sk, nonce);
+    sess.state = SessionState::Handshaking;
+    sess.hs_started = now;
+
+    Header h;
+    h.type = kMsgHandshakeInit;
+    h.dst = peer.id;
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, payload);
+    route_send(peer.id, pkt.data(), pkt.size(), false);  // 握手控制消息可走中继/多跳
+    log(LogLevel::Info, "handshake initiated with %s", node_id_hex(peer.id).c_str());
+}
+
+void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t len,
+                                 const sockaddr_in& from) {
+    HandshakeInitData d;
+    if (!verify_handshake_init(payload, len, h.src, identity_.id, d)) {
+        log(LogLevel::Warn, "bad HANDSHAKE_INIT from %s (src=%s), ignored",
+            addr_to_string(from).c_str(), node_id_hex(h.src).c_str());
+        return;
+    }
+
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr) {
+        // 只接受 supernode 下发过的 peer（防任意节点蹭网；发现走 REGISTER_ACK）
+        log(LogLevel::Warn, "HANDSHAKE_INIT from unknown peer %s, ignored",
+            node_id_hex(h.src).c_str());
+        return;
+    }
+    note_peer_packet(*peer, from);  // 合法握手包来自直连地址则确认直连
+    peer->last_seen = std::chrono::steady_clock::now();
+    peer->pk = d.ed_pk;
+    auto& sess = peer->session;
+
+    // 同时发起握手的冲突消解：node_id 小的一方保持发起方角色，忽略对方 INIT；
+    // 大的一方放弃自己的握手、转为响应方，双方最终收敛到同一条会话。
+    if (sess.state == SessionState::Handshaking && identity_.id < h.src) return;
+
+    // 相同 INIT 重传：直接重放上次的 RESP，不重建会话（防握手重放打乱已建会话）
+    std::vector<uint8_t> init_raw(payload, payload + len);
+    if (sess.state == SessionState::Established && init_raw == sess.last_init) {
+        Header rh;
+        rh.type = kMsgHandshakeResp;
+        rh.dst = h.src;
+        rh.src = identity_.id;
+        auto pkt = encode_packet(rh, sess.last_resp);
+        route_send(h.src, pkt.data(), pkt.size(), false);
+        return;
+    }
+
+    X25519Pk eph_pk;
+    X25519Sk eph_sk;
+    HandshakeNonce nonce;
+    uint32_t session_index;
+    auto resp = build_handshake_resp(identity_, h.src, d.eph_pk, eph_pk, eph_sk, nonce,
+                                     session_index);
+    SessionKey tx, rx;
+    if (!derive_session_keys(eph_sk, d.eph_pk, h.src, identity_.id, false, tx, rx)) {
+        log(LogLevel::Warn, "handshake with %s failed: bad ephemeral key",
+            node_id_hex(h.src).c_str());
+        secure_zero(eph_sk.data(), eph_sk.size());
+        return;
+    }
+    secure_zero(eph_sk.data(), eph_sk.size());
+
+    sess = PeerSession{};  // 重置旧会话（计数器/窗口清零）
+    sess.state = SessionState::Established;
+    sess.peer_pk = d.ed_pk;
+    sess.tx_key = tx;
+    sess.rx_key = rx;
+    sess.session_index = session_index;
+    sess.last_activity = std::chrono::steady_clock::now();
+    sess.established_at = sess.last_activity;
+    sess.last_init = std::move(init_raw);
+    sess.last_resp = resp;
+
+    Header rh;
+    rh.type = kMsgHandshakeResp;
+    rh.dst = h.src;
+    rh.src = identity_.id;
+    auto pkt = encode_packet(rh, resp);
+    route_send(h.src, pkt.data(), pkt.size(), false);
+    log(LogLevel::Info, "session established with %s (responder, index=%08x)",
+        node_id_hex(h.src).c_str(), session_index);
+}
+
+void Edge::handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
+                                 const sockaddr_in& from) {
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr || peer->session.state != SessionState::Handshaking) return;
+    auto& sess = peer->session;
+
+    HandshakeRespData d;
+    if (!verify_handshake_resp(payload, len, h.src, identity_.id, sess.eph_pk, d)) {
+        log(LogLevel::Warn, "bad HANDSHAKE_RESP from %s (src=%s), ignored",
+            addr_to_string(from).c_str(), node_id_hex(h.src).c_str());
+        return;
+    }
+
+    SessionKey tx, rx;
+    if (!derive_session_keys(sess.eph_sk, d.eph_pk, identity_.id, h.src, true, tx, rx)) {
+        log(LogLevel::Warn, "handshake with %s failed: bad ephemeral key",
+            node_id_hex(h.src).c_str());
+        return;
+    }
+    secure_zero(sess.eph_sk.data(), sess.eph_sk.size());
+
+    note_peer_packet(*peer, from);  // 合法 RESP 来自直连地址则确认直连
+    peer->last_seen = std::chrono::steady_clock::now();
+    peer->pk = d.ed_pk;
+    sess.state = SessionState::Established;
+    sess.peer_pk = d.ed_pk;
+    sess.tx_key = tx;
+    sess.rx_key = rx;
+    sess.session_index = d.session_index;
+    sess.tx_counter = 0;
+    sess.rx_window = ReplayWindow{};
+    sess.last_activity = std::chrono::steady_clock::now();
+    sess.established_at = sess.last_activity;
+    sess.last_init.clear();
+    sess.last_resp.clear();
+    log(LogLevel::Info, "session established with %s (initiator, index=%08x)",
+        node_id_hex(h.src).c_str(), d.session_index);
+}
+
+// ---------- 数据收发 ----------
+
+// ---------- 路由（距离矢量） ----------
+
+void Edge::on_route_tick() {
+    auto now = std::chrono::steady_clock::now();
+    // M7 rekey：会话满 kRekeyInterval 或发送计数器接近上限时，由 node_id 小的一方重新握手
+    // （新会话建立即切换，允许瞬间丢包；防双方同时发起靠 id 定责 + M2 的 glare 消解）
+    peers_.for_each([this, now](Peer& p) {
+        auto& s = p.session;
+        if (s.state != SessionState::Established) return;
+        if ((now - s.established_at > kRekeyInterval || s.tx_counter > kRekeyCounter) &&
+            identity_.id < p.id) {
+            log(LogLevel::Info, "rekey: re-handshaking with %s", node_id_hex(p.id).c_str());
+            maybe_initiate_handshake(p);
+        }
+    });
+    // 级联删除：下一跳不再一跳可达（非 Direct/Relayed）的路由
+    std::vector<NodeId> dead;
+    for (const auto& r : routes_.list()) {
+        const Peer* p = peers_.find_by_id(r.next_hop);
+        bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
+                                          p->path.state == PathState::Relayed);
+        if (!reachable) dead.push_back(r.dest);
+    }
+    for (const auto& d : dead) {
+        routes_.remove(d);
+        routes_dirty_ = true;
+        log(LogLevel::Info, "route to %s removed (next hop unreachable)",
+            node_id_hex(d).c_str());
+    }
+    if (routes_.expire(kRouteExpire) > 0) routes_dirty_ = true;
+    select_exit();        // M6：出口自动选择（含候选过期）
+    send_echo_probes();   // M6：候选出口 RTT 探测
+    if (routes_dirty_ || now - last_advertise_ >= kRouteAdvertise) {
+        advertise_routes();
+        routes_dirty_ = false;
+        last_advertise_ = now;
+    }
+}
+
+void Edge::advertise_routes() {
+    // 一跳可达的 peer 集合
+    std::vector<Peer*> reachable;
+    peers_.for_each([&](Peer& p) {
+        if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed)
+            reachable.push_back(&p);
+    });
+    for (Peer* x : reachable) {
+        std::vector<RouteEntry> entries;
+        // 直连 peer 记 1 跳（水平分割：不把 X 自己通告给 X）
+        peers_.for_each([&](Peer& p) {
+            if (p.id == x->id) return;
+            if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed)
+                entries.push_back({p.id, 1});
+        });
+        // 学到的多跳路由（水平分割：下一跳为 X 的不回发给 X）
+        for (const auto& r : routes_.list()) {
+            if (r.next_hop == x->id || r.dest == x->id) continue;
+            entries.push_back({r.dest, r.hops});
+        }
+        // 出口条目（M6）：自己是出口则宣告 {self, 0}；学到的出口条目继续传播
+        std::vector<RouteEntry> exits;
+        if (cfg_.exit_node) exits.push_back({identity_.id, 0});
+        for (const auto& [xid, c] : exit_cands_) {
+            NodeId nh{};
+            const Peer* p = peers_.find_by_id(xid);
+            if (p != nullptr && (p->path.state == PathState::Direct ||
+                                 p->path.state == PathState::Relayed))
+                nh = xid;  // 出口本身是一跳 peer
+            else if (const Route* r = routes_.find(xid))
+                nh = r->next_hop;
+            else
+                continue;  // 无路径，不传播
+            if (nh == x->id || xid == x->id) continue;  // 水平分割
+            exits.push_back({xid, c.hops});
+        }
+        uint32_t ts = static_cast<uint32_t>(std::time(nullptr));
+        if (ts <= route_ts_) ts = route_ts_ + 1;  // 保证单调（接收方据此防重放）
+        route_ts_ = ts;
+        auto payload = build_route_update(identity_, ts, entries, exits);
+        Header h;
+        h.type = kMsgRouteUpdate;
+        h.dst = x->id;
+        h.src = identity_.id;
+        auto pkt = encode_packet(h, payload);
+        send_via_peer(*x, pkt.data(), pkt.size());
+        log(LogLevel::Info, "route update to %s: %zu entries, %zu exits",
+            node_id_hex(x->id).c_str(), entries.size(), exits.size());
+    }
+}
+
+void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t len,
+                               const sockaddr_in& from) {
+    Peer* adv = peers_.find_by_id(h.src);
+    if (adv == nullptr) return;  // 只接受 peer 表内节点的通告
+    uint32_t ts = 0;
+    std::vector<RouteEntry> entries, exits;
+    uint32_t last = 0;
+    auto it = route_ts_accepted_.find(h.src);
+    if (it != route_ts_accepted_.end()) last = it->second;
+    if (!verify_route_update(payload, len, adv->pk, h.src, last, ts, entries, exits)) {
+        log(LogLevel::Warn, "bad ROUTE_UPDATE from %s, ignored", node_id_hex(h.src).c_str());
+        return;
+    }
+    route_ts_accepted_[h.src] = ts;
+    note_peer_packet(*adv, from);  // 验签通过且直连来的话确认 Direct
+
+    bool changed = false;
+    for (const auto& e : entries) {
+        if (e.dest == identity_.id) continue;
+        // 已是 Direct 直连的目的不需要多跳路由；
+        // Relayed（经 supernode 中继）不算——多跳路由优先级高于中继，照样学
+        const Peer* dp = peers_.find_by_id(e.dest);
+        if (dp != nullptr && dp->path.state == PathState::Direct) continue;
+        if (routes_.learn(e.dest, h.src, e.hops + 1)) {
+            changed = true;
+            log(LogLevel::Info, "route: %s via %s hops=%d", node_id_hex(e.dest).c_str(),
+                node_id_hex(h.src).c_str(), e.hops + 1);
+        }
+    }
+    // 出口候选（M6）：key 为出口节点 id，跳数随传播 +1
+    for (const auto& e : exits) {
+        if (e.dest == identity_.id) continue;
+        if (e.hops + 1 > kMaxHops) continue;
+        auto& c = exit_cands_[e.dest];
+        c.hops = e.hops + 1;
+        c.updated = std::chrono::steady_clock::now();
+    }
+    if (changed) routes_dirty_ = true;
+}
+
+void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
+                       size_t len, const sockaddr_in& from) {
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr || peer->session.state != SessionState::Established) return;
+    auto& sess = peer->session;
+
+    uint64_t counter;
+    std::vector<uint8_t> plain;
+    // 外层头部作为 AAD；TTL 中继可变，置 0 后再校验
+    uint8_t aad[kHeaderLen];
+    std::memcpy(aad, raw_header, kHeaderLen);
+    aad[kHeaderTtlOffset] = 0;
+    if (!parse_data_payload(payload, len, sess.rx_key, sess.session_index, aad, sizeof(aad),
+                            counter, plain)) {
+        log(LogLevel::Warn, "undecryptable DATA from %s, dropped",
+            node_id_hex(h.src).c_str());
+        return;
+    }
+    if (!sess.rx_window.check_and_update(counter)) {
+        log(LogLevel::Warn, "replayed/duplicate DATA from %s (counter=%llu), dropped",
+            node_id_hex(h.src).c_str(), (unsigned long long)counter);
+        return;
+    }
+    note_peer_packet(*peer, from);  // 解密成功且来自直连地址则确认直连
+    peer->last_seen = std::chrono::steady_clock::now();
+    sess.last_activity = peer->last_seen;
+    // M6 出口：内层 IP 目的不在 VPN 网段 => 写 TUN 后由内核转发+MASQUERADE 出访
+    if (cfg_.exit_node && plain.size() >= 20) {
+        uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
+                       (static_cast<uint32_t>(plain[17]) << 16) |
+                       (static_cast<uint32_t>(plain[18]) << 8) | plain[19];
+        if (dst != my_vip_ && ((dst ^ my_vip_) & 0xffffff00u) != 0) {
+            uint32_t src = (static_cast<uint32_t>(plain[12]) << 24) |
+                           (static_cast<uint32_t>(plain[13]) << 16) |
+                           (static_cast<uint32_t>(plain[14]) << 8) | plain[15];
+            if (exit_fwd_seen_.insert({src, dst}).second)
+                log(LogLevel::Info, "exit: forward %s -> %s via kernel NAT",
+                    ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+        }
+    }
+    if (!plain.empty() && write(tun_fd_, plain.data(), plain.size()) < 0)
+        log(LogLevel::Warn, "write tun failed");
+}
+
+// ---------- 出口节点（M6） ----------
+
+void Edge::setup_exit_node() {
+    // 开内核转发。容器里 /proc/sys 只读时写不进去——但已置 1 即可（测试用 --sysctl 预置）
+    const char* kFwd = "/proc/sys/net/ipv4/ip_forward";
+    auto read_val = [&] {
+        std::ifstream in(kFwd);
+        std::string v;
+        in >> v;
+        return v;
+    };
+    if (read_val() != "1") {
+        std::ofstream out(kFwd, std::ios::trunc);
+        out << "1";
+        out.close();
+        if (read_val() != "1")
+            throw std::runtime_error(
+                "exit-node: cannot enable ip_forward（容器请用 --sysctl net.ipv4.ip_forward=1）");
+    }
+    // NAT：VPN 网段出访流量做 MASQUERADE。依赖系统 iptables 命令（M7+ 可考虑内置 netlink 实现）
+    uint32_t net = my_vip_ & 0xffffff00u;
+    std::string cidr = ip_to_string(net) + "/24";
+    std::string check = "iptables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
+    std::string add = "iptables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
+    if (std::system(check.c_str()) != 0 && std::system(add.c_str()) != 0)
+        throw std::runtime_error("exit-node: iptables MASQUERADE setup failed（需要 iptables）");
+    log(LogLevel::Info, "exit node enabled: ip_forward=1, MASQUERADE src %s", cidr.c_str());
+}
+
+void Edge::setup_exit_client() {
+    // 策略路由：peervpn 自身 UDP 打了 SO_MARK 走主表（防回环进隧道）；
+    // 其余目的不在 VPN 网段的流量进表 100，默认路由指向 TUN。
+    uint32_t net = my_vip_ & 0xffffff00u;
+    std::string cidr = ip_to_string(net) + "/24";
+    std::string cmd1 = "ip rule add fwmark 0x70 priority 100 2>/dev/null";
+    std::string cmd2 = "ip rule add not to " + cidr + " lookup " + std::to_string(kExitTable) +
+                       " priority 200 2>/dev/null";
+    std::string cmd3 = "ip route replace default dev " + cfg_.tun_name + " table " +
+                       std::to_string(kExitTable);
+    if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0 ||
+        std::system(cmd3.c_str()) != 0)
+        throw std::runtime_error("use-exit: policy routing setup failed（需要 ip 命令）");
+    // 回程包从 TUN 进来，主表没有到外网的反向路由，rp_filter 需要宽松模式（best effort）
+    const char* kRp = "/proc/sys/net/ipv4/conf/all/rp_filter";
+    {
+        std::ofstream out(kRp, std::ios::trunc);
+        out << "2";
+    }
+    std::ifstream in(kRp);
+    std::string v;
+    in >> v;
+    if (v != "2")
+        log(LogLevel::Warn, "cannot set rp_filter=2（容器请用 --sysctl net.ipv4.conf.all.rp_filter=2）");
+    log(LogLevel::Info, "use-exit: policy routing ready (table %d default dev %s)", kExitTable,
+        cfg_.tun_name.c_str());
+}
+
+bool Edge::has_path_to(const NodeId& id) const {
+    const Peer* p = peers_.find_by_id(id);
+    if (p != nullptr && (p->path.state == PathState::Direct ||
+                         p->path.state == PathState::Relayed))
+        return true;
+    return routes_.find(id) != nullptr;
+}
+
+void Edge::select_exit() {
+    if (!cfg_.use_exit) return;
+    auto now = std::chrono::steady_clock::now();
+    NodeId zero{};
+
+    // 手动覆盖：--exit-via <vip>
+    if (exit_via_vip_ != 0) {
+        const Peer* p = peers_.find_by_vip(exit_via_vip_);
+        NodeId want = p != nullptr ? p->id : zero;
+        if (want != zero && want != exit_selected_) {
+            exit_selected_ = want;
+            log(LogLevel::Info, "exit node: %s vip=%s (manual)", node_id_hex(want).c_str(),
+                ip_to_string(exit_via_vip_).c_str());
+        }
+        return;
+    }
+
+    // 候选过期
+    for (auto it = exit_cands_.begin(); it != exit_cands_.end();) {
+        if (now - it->second.updated > kRouteExpire)
+            it = exit_cands_.erase(it);
+        else
+            ++it;
+    }
+    // 当前出口仍有效则不切换（故障才切次优，恢复不主动切回）
+    if (exit_selected_ != zero && exit_cands_.count(exit_selected_) > 0 &&
+        has_path_to(exit_selected_))
+        return;
+    // 跳数最少优先；同跳数比 RTT（无 RTT 的排后）；再按 node_id 保证确定性
+    NodeId best{};
+    uint8_t best_hops = 255;
+    float best_rtt = 0;
+    for (const auto& [xid, c] : exit_cands_) {
+        if (!has_path_to(xid)) continue;
+        float rtt = c.rtt_valid ? c.rtt_ms : 1e8f;
+        bool better = best == zero || c.hops < best_hops ||
+                      (c.hops == best_hops && rtt < best_rtt) ||
+                      (c.hops == best_hops && rtt == best_rtt && xid < best);
+        if (better) {
+            best = xid;
+            best_hops = c.hops;
+            best_rtt = rtt;
+        }
+    }
+    if (best != exit_selected_) {
+        exit_selected_ = best;
+        if (best == zero)
+            log(LogLevel::Info, "exit node: (none available)");
+        else
+            log(LogLevel::Info, "exit node: %s (hops=%d%s)", node_id_hex(best).c_str(),
+                best_hops, best_rtt < 1e8f ? "" : ", rtt unknown");
+    }
+}
+
+void Edge::send_echo_probes() {
+    if (!cfg_.use_exit) return;
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_echo_ < kEchoInterval) return;
+    last_echo_ = now;
+    for (auto it = exit_cands_.begin(); it != exit_cands_.end();) {
+        auto& c = it->second;
+        // 上一轮探测未应答 => 记一次失败；连续 kExitMaxFail 次判死移除（M7 快速切换）
+        if (c.outstanding != 0 && ++c.fail_count >= kExitMaxFail) {
+            log(LogLevel::Info, "exit candidate %s lost (probe timeout x%d)",
+                node_id_hex(it->first).c_str(), kExitMaxFail);
+            it = exit_cands_.erase(it);
+            continue;
+        }
+        uint64_t cookie = ++echo_cookie_;
+        echo_pending_[cookie] = now;
+        c.outstanding = cookie;
+        std::vector<uint8_t> pl(8);
+        for (int i = 0; i < 8; i++) pl[i] = static_cast<uint8_t>(cookie >> (8 * (7 - i)));
+        Header h;
+        h.type = kMsgEcho;
+        h.dst = it->first;
+        h.src = identity_.id;
+        auto pkt = encode_packet(h, pl);
+        route_send(it->first, pkt.data(), pkt.size(), false);
+        ++it;
+    }
+    // 清理超时未应答的 pending（上限 60s）
+    for (auto it = echo_pending_.begin(); it != echo_pending_.end();) {
+        if (now - it->second > kRouteExpire)
+            it = echo_pending_.erase(it);
+        else
+            ++it;
+    }
+}
+
+void Edge::handle_echo(const Header& h, const uint8_t* payload, size_t len) {
+    // 原样回显 cookie
+    Header rh;
+    rh.type = kMsgEchoReply;
+    rh.dst = h.src;
+    rh.src = identity_.id;
+    auto pkt = encode_packet(rh, {payload, payload + len});
+    route_send(h.src, pkt.data(), pkt.size(), false);
+}
+
+void Edge::handle_echo_reply(const Header& h, const uint8_t* payload, size_t len) {
+    if (len != 8) return;
+    uint64_t cookie = 0;
+    for (size_t i = 0; i < 8; i++) cookie = (cookie << 8) | payload[i];
+    auto it = echo_pending_.find(cookie);
+    if (it == echo_pending_.end()) return;
+    auto now = std::chrono::steady_clock::now();
+    float rtt = std::chrono::duration<float, std::milli>(now - it->second).count();
+    echo_pending_.erase(it);
+    auto c = exit_cands_.find(h.src);
+    if (c != exit_cands_.end()) {
+        c->second.rtt_ms = rtt;
+        c->second.rtt_valid = true;
+        c->second.fail_count = 0;   // 应答即存活
+        c->second.outstanding = 0;
+    }
+}
+
+void Edge::on_tun() {
+    uint8_t buf[2048];
+    for (;;) {
+        ssize_t n = read(tun_fd_, buf, sizeof(buf));
+        if (n <= 0) break;  // EAGAIN
+        if (n < 20) continue;
+        if ((buf[0] >> 4) != 4) continue;  // 仅处理 IPv4
+
+        // 目的虚拟 IP（IPv4 头部偏移 16）
+        uint32_t dst_vip = (static_cast<uint32_t>(buf[16]) << 24) |
+                           (static_cast<uint32_t>(buf[17]) << 16) |
+                           (static_cast<uint32_t>(buf[18]) << 8) | buf[19];
+        if (dst_vip == my_vip_) continue;
+
+        Peer* peer = peers_.find_by_vip(dst_vip);
+        if (peer == nullptr) {
+            // 与自身同 /24 视为 VPN 网段内部：未知地址向 supernode 查询
+            bool vpn_internal = ((dst_vip ^ my_vip_) & 0xffffff00u) == 0;
+            if (vpn_internal) {
+                query_peer(dst_vip);
+                continue;
+            }
+            // 外网流量：走出口节点（M6）
+            if (cfg_.use_exit && exit_selected_ != NodeId{})
+                peer = peers_.find_by_id(exit_selected_);
+            if (peer == nullptr) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_noexit_log_ > std::chrono::seconds(5)) {
+                    last_noexit_log_ = now;
+                    log(LogLevel::Warn, "no exit node for %s, dropped",
+                        ip_to_string(dst_vip).c_str());
+                }
+                continue;
+            }
+        }
+        if (peer->path.state == PathState::Idle) start_punch(*peer);  // 有流量才开始打洞
+
+        if (peer->session.state != SessionState::Established) {
+            maybe_initiate_handshake(*peer);
+            continue;  // M2 简化：握手期间数据包丢弃，不缓存
+        }
+
+        auto& sess = peer->session;
+        uint64_t counter = ++sess.tx_counter;
+        Header h;
+        h.type = kMsgData;
+        h.dst = peer->id;
+        h.src = identity_.id;
+        // 外层头部作为 AAD；TTL 会被中继递减（可变字段），AAD 中置 0
+        auto hdr = encode_packet(h, {});
+        hdr[kHeaderTtlOffset] = 0;
+        auto payload = build_data_payload(sess.tx_key, sess.session_index, counter, hdr.data(),
+                                          hdr.size(), buf, static_cast<size_t>(n));
+        auto pkt = encode_packet(h, payload);
+        route_send(peer->id, pkt.data(), pkt.size(), true);  // Punching 中 DATA 丢弃
+    }
+}
+
+void Edge::on_udp() {
+    uint8_t buf[65536];
+    for (;;) {
+        sockaddr_in from{};
+        ssize_t n = udp_recv(udp_fd_, buf, sizeof(buf), from);
+        if (n < 0) break;
+        Header h;
+        if (!decode_header(buf, static_cast<size_t>(n), h)) continue;
+        const uint8_t* payload = buf + kHeaderLen;
+        size_t plen = static_cast<size_t>(n) - kHeaderLen;
+
+        // dst 不是本节点：转发（M5 多跳）；全零是发给 supernode 的控制消息，edge 不处理
+        if (h.dst != identity_.id) {
+            NodeId zero{};
+            if (h.dst != zero) forward_packet(buf, static_cast<size_t>(n), h);
+            continue;
+        }
+
+        if (h.type == kMsgRegisterAck) {
+            handle_register_ack(payload, plen, from);
+        } else if (h.type == kMsgPeerInfo) {
+            handle_peer_info(payload, plen);
+        } else if (h.type == kMsgRouteUpdate) {
+            handle_route_update(h, payload, plen, from);
+        } else if (h.type == kMsgEcho) {
+            handle_echo(h, payload, plen);
+        } else if (h.type == kMsgEchoReply) {
+            handle_echo_reply(h, payload, plen);
+        } else if (h.type == kMsgHandshakeInit) {
+            handle_handshake_init(h, payload, plen, from);
+        } else if (h.type == kMsgHandshakeResp) {
+            handle_handshake_resp(h, payload, plen, from);
+        } else if (h.type == kMsgPunch) {
+            handle_punch(h, from);
+        } else if (h.type == kMsgData) {
+            handle_data(h, buf, payload, plen, from);
+        }
+        // 其余类型不认识，忽略
+    }
+}
+
+int Edge::run() {
+    identity_ = load_or_create_identity(cfg_.data_dir);
+    // 多 supernode（M7）：可配多个，向全部注册
+    for (const auto& s : cfg_.supernodes) {
+        sockaddr_in a{};
+        if (!parse_addr(s, a)) throw std::invalid_argument("invalid --supernode addr: " + s);
+        sn_addrs_.push_back(a);
+    }
+    if (sn_addrs_.empty()) throw std::invalid_argument("edge requires --supernode");
+    sn_ack_.assign(sn_addrs_.size(), std::chrono::steady_clock::time_point{});
+    if (!cfg_.exit_via.empty() && !ip_from_string(cfg_.exit_via, exit_via_vip_))
+        throw std::invalid_argument("invalid --exit-via vip: " + cfg_.exit_via);
+
+    tun_fd_ = tun_open(cfg_.tun_name);
+    // edge 的 UDP 端口无需固定：supernode 按 REGISTER 来源地址记录并下发给其他 peer
+    udp_fd_ = udp_socket_bind(make_addr(0, 0));
+    // 与 use-exit 策略路由配套：自身 UDP 打 SO_MARK 留在主表，防回环进隧道
+    int mark = static_cast<int>(kSelfFwmark);
+    if (setsockopt(udp_fd_, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0)
+        log(LogLevel::Warn, "SO_MARK failed: %s（--use-exit 时自身流量会回环进隧道）",
+            std::strerror(errno));
+
+    std::string sns;
+    for (const auto& a : sn_addrs_) sns += (sns.empty() ? "" : ",") + addr_to_string(a);
+    log(LogLevel::Info, "edge %sstarting: node_id=%s tun=%s supernodes=%s%s",
+        cfg_.name.empty() ? "" : ("'" + cfg_.name + "' ").c_str(),
+        node_id_hex(identity_.id).c_str(), cfg_.tun_name.c_str(), sns.c_str(),
+        cfg_.relay_only ? " relay-only" : "");
+
+    loop_.add_fd(tun_fd_, [this] { on_tun(); });
+    loop_.add_fd(udp_fd_, [this] { on_udp(); });
+    loop_.add_timer(kRegisterInterval, [this] { send_register(); });
+    loop_.add_timer(kPunchTick, [this] { on_punch_tick(); });
+    loop_.add_timer(kRouteTick, [this] { on_route_tick(); });
+    send_register();  // 首次立即注册
+    loop_.run();
+
+    close(tun_fd_);
+    close(udp_fd_);
+    return 0;
+}
+
+} // namespace pvpn

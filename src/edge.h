@@ -1,0 +1,119 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <vector>
+
+#include "config.h"
+#include "crypto.h"
+#include "log.h"
+#include "peer.h"
+#include "proto.h"
+#include "routing.h"
+#include "transport.h"
+
+namespace pvpn {
+
+// M6 edge：M5（多跳路由）基础上增加出口节点。
+// - --exit-node：开 ip_forward + MASQUERADE（fork/exec iptables），ROUTE_UPDATE 宣告出口条目；
+//   解密出的非 VPN 网段 IP 包写 TUN 交内核转发，回包反向。
+// - --use-exit：策略路由（表 100 默认进 TUN，peervpn 自身 UDP 打 SO_MARK 走主表防回环）；
+//   出口自动选择：跳数最少优先，同跳数比 ECHO RTT，当前出口不失联不切换；--exit-via 手动覆盖。
+class Edge {
+public:
+    explicit Edge(const Config& cfg);
+    int run();
+
+private:
+    void on_tun();
+    void on_udp();
+    void on_punch_tick();  // 200ms 打洞/保活 tick
+    void on_route_tick();  // 1s 路由维护 tick（过期/级联删除/通告/出口选择/探测）
+    void send_register();
+    void handle_register_ack(const uint8_t* payload, size_t len, const sockaddr_in& from);
+    // 学习 peer（REGISTER_ACK 只入表；PEER_INFO 推送另由调用方触发打洞）。
+    // 返回表内条目；是自己是 nullptr。
+    Peer* learn_peer(const PeerInfo& p);
+    // 本地发出的报文按优先级选路发往 dst；is_data=true 时 Punching 状态下丢弃（返回 false）
+    bool route_send(const NodeId& dst, const uint8_t* data, size_t len, bool is_data);
+    // 经某个一跳 peer 转发：Direct 直发，否则经 supernode 转给它
+    void send_via_peer(Peer& next, const uint8_t* data, size_t len);
+    // 转发 dst 不是本节点的包（ttl-1，payload 不动）
+    void forward_packet(uint8_t* buf, size_t n, const Header& h);
+    // 路由通告
+    void advertise_routes();
+    void handle_route_update(const Header& h, const uint8_t* payload, size_t len,
+                             const sockaddr_in& from);
+    // 出口节点
+    void setup_exit_node();    // --exit-node：ip_forward + MASQUERADE
+    void setup_exit_client();  // --use-exit：策略路由
+    void select_exit();        // 自动出口选择
+    void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
+    void handle_echo(const Header& h, const uint8_t* payload, size_t len);
+    void handle_echo_reply(const Header& h, const uint8_t* payload, size_t len);
+    // 是否有通往 id 的路径（Direct/Relayed peer 或多跳路由）
+    bool has_path_to(const NodeId& id) const;
+    // 按需查询 vip 对应的 peer（每 vip 限速 2s）
+    void query_peer(uint32_t vip);
+    void handle_peer_info(const uint8_t* payload, size_t len);
+    // 打洞
+    void start_punch(Peer& peer);
+    void send_punch(Peer& peer);
+    void handle_punch(const Header& h, const sockaddr_in& from);
+    // 当前使用的 supernode（最近有响应的；中继/查询目标）
+    const sockaddr_in& sn_addr() const { return sn_addrs_[sn_cur_]; }
+    bool is_sn_addr(const sockaddr_in& a) const;
+    // 来自 peer 真实地址（非中继、非其他 peer 转发）的合法包 => 确认直连可用
+    void note_peer_packet(Peer& peer, const sockaddr_in& from);
+    // 向未建立会话的 peer 发起握手（1s 内不重复发起）
+    void maybe_initiate_handshake(Peer& peer);
+    void handle_handshake_init(const Header& h, const uint8_t* payload, size_t len,
+                               const sockaddr_in& from);
+    void handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
+                               const sockaddr_in& from);
+    // raw_header 指向报文起始的 34B 外层头部（作为 AAD）
+    void handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
+                     size_t len, const sockaddr_in& from);
+
+    Config cfg_;
+    Identity identity_{};
+    int tun_fd_ = -1;
+    int udp_fd_ = -1;
+    EventLoop loop_;
+    PeerTable peers_;
+    RouteTable routes_;
+    bool routes_dirty_ = false;                        // 有路由变化待通告
+    uint32_t route_ts_ = 0;                            // 本端通告时间戳（单调递增）
+    std::map<NodeId, uint32_t> route_ts_accepted_;     // 各通告者最近接受的时间戳
+    std::chrono::steady_clock::time_point last_advertise_{};
+    // 多 supernode（M7）：向全部注册，中继/查询用最近有响应的一个
+    std::vector<sockaddr_in> sn_addrs_;
+    std::vector<std::chrono::steady_clock::time_point> sn_ack_;
+    size_t sn_cur_ = 0;
+    uint32_t my_vip_ = 0;        // 主机字节序；0 表示尚未分配
+    bool vip_configured_ = false;
+    std::map<uint32_t, std::chrono::steady_clock::time_point> last_query_;  // vip 查询限速
+
+    // M6 出口
+    struct ExitCand {
+        uint8_t hops = 0;
+        std::chrono::steady_clock::time_point updated{};
+        float rtt_ms = 0;
+        bool rtt_valid = false;
+        uint64_t outstanding = 0;  // 未应答的 ECHO cookie（0 = 无），连续未应答判死
+        int fail_count = 0;
+    };
+    std::map<NodeId, ExitCand> exit_cands_;  // 候选出口（key = 出口节点 id）
+    NodeId exit_selected_{};                 // 全零 = 未选
+    uint32_t exit_via_vip_ = 0;              // --exit-via 解析结果（主机序），0 = 无
+    std::chrono::steady_clock::time_point last_noexit_log_{};
+    uint64_t echo_cookie_ = 0;
+    std::map<uint64_t, std::chrono::steady_clock::time_point> echo_pending_;  // cookie -> 发出时间
+    std::chrono::steady_clock::time_point last_echo_{};
+    std::set<std::pair<uint32_t, uint32_t>> exit_fwd_seen_;  // 出口转发日志去重
+    LogThrottle fwd_log_throttle_;                           // 转发日志限速（M7）
+};
+
+} // namespace pvpn

@@ -1,0 +1,262 @@
+#include "supernode.h"
+
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <stdexcept>
+#include <unistd.h>
+#include <vector>
+
+#include "log.h"
+
+namespace pvpn {
+
+namespace {
+constexpr auto kKeepaliveExpire = std::chrono::seconds(60);
+constexpr auto kTickInterval = std::chrono::milliseconds(10000);
+} // namespace
+
+Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
+    // 解析地址池 "10.0.0.0/24"
+    auto slash = cfg.pool.find('/');
+    if (slash == std::string::npos)
+        throw std::invalid_argument("invalid pool (expect CIDR): " + cfg.pool);
+    uint32_t base;
+    if (!ip_from_string(cfg.pool.substr(0, slash), base))
+        throw std::invalid_argument("invalid pool ip: " + cfg.pool);
+    int prefix = std::stoi(cfg.pool.substr(slash + 1));
+    if (prefix < 8 || prefix > 30)
+        throw std::invalid_argument("pool prefix must be 8..30: " + cfg.pool);
+    prefix_len_ = prefix;
+    int host_bits = 32 - prefix;
+    uint32_t mask = host_bits == 32 ? 0 : (~0u) << host_bits;
+    pool_base_ = base & mask;
+    pool_last_ = pool_base_ + ((1u << host_bits) - 1) - 1;  // 去掉广播地址
+    self_vip_ = pool_base_ + 1;                             // supernode 占第一个地址
+}
+
+uint32_t Supernode::allocate_vip(const NodeId& id, std::optional<uint32_t> want) {
+    auto in_pool = [&](uint32_t ip) { return ip >= pool_base_ + 1 && ip <= pool_last_; };
+    auto it = bindings_.find(id);
+    if (it != bindings_.end()) {
+        // 多 SN（M7）：edge 带来的 IP 不在本池 => 是经其他 SN 分配的权威地址，更新记录
+        if (want.has_value() && !in_pool(*want) && it->second != *want) {
+            log(LogLevel::Info, "record binding update: node=%s vip %s -> %s (allocated elsewhere)",
+                node_id_hex(id).c_str(), ip_to_string(it->second).c_str(),
+                ip_to_string(*want).c_str());
+            it->second = *want;
+        }
+        return it->second;
+    }
+
+    auto used = [&](uint32_t ip) {
+        if (ip == self_vip_) return true;
+        for (const auto& [nid, vip] : bindings_) {
+            (void)nid;
+            if (vip == ip) return true;
+        }
+        return false;
+    };
+
+    // 多 supernode（M7，design §4.1）：want_ip 不在本池说明本节点不是分配 SN，
+    // 只记录绑定、不分配（地址段预划分不重叠，记录哪台 SN 的段都行）
+    if (want.has_value() && !in_pool(*want)) {
+        bindings_[id] = *want;
+        log(LogLevel::Info, "record binding: node=%s vip=%s (allocated elsewhere)",
+            node_id_hex(id).c_str(), ip_to_string(*want).c_str());
+        return *want;
+    }
+    // edge 想续用旧 IP：在池内且空闲则满足
+    if (want.has_value() && in_pool(*want) && !used(*want)) {
+        bindings_[id] = *want;
+        return *want;
+    }
+    // 顺序扫描找第一个空闲地址
+    for (uint32_t ip = pool_base_ + 1; ip <= pool_last_; ip++) {
+        if (!used(ip)) {
+            bindings_[id] = ip;
+            return ip;
+        }
+    }
+    throw std::runtime_error("address pool exhausted");
+}
+
+void Supernode::on_udp() {
+    uint8_t buf[65536];
+    for (;;) {
+        sockaddr_in from{};
+        ssize_t n = udp_recv(udp_fd_, buf, sizeof(buf), from);
+        if (n < 0) break;  // EAGAIN
+        Header h;
+        if (!decode_header(buf, static_cast<size_t>(n), h)) continue;
+        const uint8_t* payload = buf + kHeaderLen;
+        size_t plen = static_cast<size_t>(n) - kHeaderLen;
+
+        if (h.type == kMsgPeerQuery) {
+            handle_peer_query(h, payload, plen, from);
+            continue;
+        }
+        if (h.type != kMsgRegister) {
+            relay_forward(buf, static_cast<size_t>(n), h, from);
+            continue;
+        }
+
+        NodeId node_id{};
+        Ed25519Pk pk{};
+        std::optional<uint32_t> want;
+        if (!parse_register(payload, plen, node_id, pk, want)) {
+            log(LogLevel::Warn, "malformed REGISTER from %s", addr_to_string(from).c_str());
+            continue;
+        }
+        // 校验公钥哈希 == node_id，防冒名注册
+        if (node_id_from_pubkey(pk) != node_id) {
+            log(LogLevel::Warn, "REGISTER from %s: pubkey hash != node_id %s, rejected",
+                addr_to_string(from).c_str(), node_id_hex(node_id).c_str());
+            continue;
+        }
+
+        uint32_t vip;
+        try {
+            vip = allocate_vip(node_id, want);
+        } catch (const std::exception& e) {
+            log(LogLevel::Error, "allocate vip failed: %s", e.what());
+            continue;
+        }
+        bool is_new = peers_.find_by_id(node_id) == nullptr;
+        peers_.upsert(node_id, vip, from, pk);
+        if (is_new)
+            log(LogLevel::Info, "register: node=%s vip=%s addr=%s (peers=%zu)",
+                node_id_hex(node_id).c_str(), ip_to_string(vip).c_str(),
+                addr_to_string(from).c_str(), peers_.size());
+
+        // REGISTER_ACK：分配的虚拟 IP + 当前全部已知 peer 列表（含各自公钥）
+        std::vector<PeerInfo> infos;
+        for (const auto& p : peers_.list()) {
+            PeerInfo pi;
+            pi.node_id = p.id;
+            pi.vip = p.vip;
+            pi.ip = ntohl(p.addr.sin_addr.s_addr);
+            pi.port = ntohs(p.addr.sin_port);
+            pi.pk = p.pk;
+            infos.push_back(pi);
+        }
+        auto ack_payload = build_register_ack(vip, infos);
+        Header ah;
+        ah.type = kMsgRegisterAck;
+        ah.dst = node_id;
+        ah.src = identity_.id;
+        auto pkt = encode_packet(ah, ack_payload);
+        udp_send(udp_fd_, pkt.data(), pkt.size(), from);
+    }
+}
+
+void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_t len,
+                                  const sockaddr_in& from) {
+    std::optional<NodeId> id;
+    std::optional<uint32_t> vip;
+    if (!parse_peer_query(payload, len, id, vip)) {
+        log(LogLevel::Warn, "malformed PEER_QUERY from %s", addr_to_string(from).c_str());
+        return;
+    }
+    const Peer* p = nullptr;
+    if (id.has_value())
+        p = peers_.find_by_id(*id);
+    else
+        p = peers_.find_by_vip(*vip);
+
+    std::vector<PeerInfo> found;
+    if (p != nullptr) {
+        PeerInfo pi;
+        pi.node_id = p->id;
+        pi.vip = p->vip;
+        pi.ip = ntohl(p->addr.sin_addr.s_addr);
+        pi.port = ntohs(p->addr.sin_port);
+        pi.pk = p->pk;
+        found.push_back(pi);
+    }
+    auto out = build_peer_info(found);
+    Header ih;
+    ih.type = kMsgPeerInfo;
+    ih.dst = h.src;
+    ih.src = identity_.id;
+    auto pkt = encode_packet(ih, out);
+    udp_send(udp_fd_, pkt.data(), pkt.size(), from);
+
+    // 协助打洞：把查询者的地址推给目标，双方同时 PUNCH 穿透 NAT
+    if (p != nullptr && h.src != p->id) {
+        const Peer* querier = peers_.find_by_id(h.src);
+        if (querier != nullptr) {
+            PeerInfo qi;
+            qi.node_id = querier->id;
+            qi.vip = querier->vip;
+            qi.ip = ntohl(querier->addr.sin_addr.s_addr);
+            qi.port = ntohs(querier->addr.sin_port);
+            qi.pk = querier->pk;
+            auto push = build_peer_info({qi});
+            Header ph;
+            ph.type = kMsgPeerInfo;
+            ph.dst = querier->id;
+            ph.src = identity_.id;
+            auto push_pkt = encode_packet(ph, push);
+            udp_send(udp_fd_, push_pkt.data(), push_pkt.size(), p->addr);
+            log(LogLevel::Info, "notify %s about %s (punch assist)",
+                node_id_hex(p->id).c_str(), node_id_hex(querier->id).c_str());
+        }
+    }
+}
+
+void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
+                              const sockaddr_in& from) {
+    NodeId zero{};
+    // dst 是自己或全零：发给 supernode 的控制消息，不认识的类型直接丢
+    if (h.dst == identity_.id || h.dst == zero) return;
+    if (h.ttl <= 1) {
+        log(LogLevel::Warn, "relay: ttl exhausted, drop %s -> %s (type=0x%02x)",
+            node_id_hex(h.src).c_str(), node_id_hex(h.dst).c_str(), h.type);
+        return;
+    }
+    const Peer* target = peers_.find_by_id(h.dst);
+    if (target == nullptr) {
+        log(LogLevel::Warn, "relay: unknown dst %s, dropped", node_id_hex(h.dst).c_str());
+        return;
+    }
+    if (target->addr.sin_addr.s_addr == from.sin_addr.s_addr &&
+        target->addr.sin_port == from.sin_port)
+        return;  // 发回来源会形成环路
+    buf[33]--;  // ttl-1（外层头部偏移 33，payload 原样不动）
+    udp_send(udp_fd_, buf, n, target->addr);
+    // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
+    uint64_t suppressed = 0;
+    if (relay_log_throttle_.allow(suppressed)) {
+        std::string suffix =
+            suppressed > 0 ? " (+" + std::to_string(suppressed) + " suppressed)" : "";
+        log(LogLevel::Info, "relay: type=0x%02x %s -> %s (%zu bytes, ttl=%u)%s", h.type,
+            node_id_hex(h.src).c_str(), node_id_hex(h.dst).c_str(), n,
+            static_cast<unsigned>(h.ttl - 1), suffix.c_str());
+    }
+}
+
+void Supernode::on_tick() {
+    size_t removed = peers_.expire(kKeepaliveExpire);
+    if (removed > 0)
+        log(LogLevel::Info, "expired %zu peer(s), now %zu online", removed, peers_.size());
+}
+
+int Supernode::run() {
+    identity_ = load_or_create_identity(cfg_.data_dir);
+    sockaddr_in listen_addr{};
+    if (!parse_addr(cfg_.listen, listen_addr))
+        throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);
+    udp_fd_ = udp_socket_bind(listen_addr);
+    log(LogLevel::Info, "supernode listening on %s, node_id=%s, pool %s (self vip %s)",
+        addr_to_string(listen_addr).c_str(), node_id_hex(identity_.id).c_str(),
+        cfg_.pool.c_str(), ip_to_string(self_vip_).c_str());
+
+    loop_.add_fd(udp_fd_, [this] { on_udp(); });
+    loop_.add_timer(kTickInterval, [this] { on_tick(); });
+    loop_.run();
+    close(udp_fd_);
+    return 0;
+}
+
+} // namespace pvpn

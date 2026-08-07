@@ -1,0 +1,139 @@
+#pragma once
+
+// 协议编解码：统一外层头部 + TLV payload。
+//
+// 外层头部（34B，明文）：
+//   1B type | 16B dst node_id | 16B src node_id | 1B ttl
+// 控制消息发往 supernode 时 dst 可为全零。
+//
+// TLV：1B tag | 2B length(网络序) | value
+//
+// 消息类型：REGISTER / REGISTER_ACK / DATA / HANDSHAKE_INIT / HANDSHAKE_RESP。
+// M2 起 DATA 的 payload 为加密格式（见 crypto.h），握手消息为定长二进制（见 crypto.h）。
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace pvpn {
+
+using NodeId = std::array<uint8_t, 16>;
+
+// 密钥类型（协议级定长字段）
+using Ed25519Pk = std::array<uint8_t, 32>;
+using Ed25519Sk = std::array<uint8_t, 64>;
+using X25519Pk = std::array<uint8_t, 32>;
+using X25519Sk = std::array<uint8_t, 32>;
+
+// 消息类型
+constexpr uint8_t kMsgRegister = 0x01;
+constexpr uint8_t kMsgRegisterAck = 0x02;
+constexpr uint8_t kMsgPeerQuery = 0x03;  // edge -> supernode：按 node_id 或 vip 查询 peer 地址
+constexpr uint8_t kMsgPeerInfo = 0x04;   // supernode -> edge：查询结果（0 条 = 未找到）
+constexpr uint8_t kMsgData = 0x10;
+constexpr uint8_t kMsgHandshakeInit = 0x11;
+constexpr uint8_t kMsgHandshakeResp = 0x12;
+constexpr uint8_t kMsgPunch = 0x13;  // NAT 打洞/直连 keepalive（仅外层头部，无 payload）
+constexpr uint8_t kMsgRouteUpdate = 0x14;  // 距离矢量路由通告（Ed25519 签名）
+constexpr uint8_t kMsgEcho = 0x15;         // 出口候选 RTT 探测（payload 8B cookie）
+constexpr uint8_t kMsgEchoReply = 0x16;    // 原样带回 cookie
+
+// TLV tags
+constexpr uint8_t kTagNodeId = 1;     // 16B
+constexpr uint8_t kTagVirtualIp = 2;  // 4B，网络序
+constexpr uint8_t kTagAddr = 3;       // 6B：IPv4(4B 网络序) + port(2B 网络序)
+constexpr uint8_t kTagWantIp = 4;     // 4B，网络序；edge 希望续用的旧 IP
+constexpr uint8_t kTagPeerEntry = 5;  // 58B：node_id(16B) + vip(4B) + ip(4B) + port(2B) + ed25519_pk(32B)，均网络序
+constexpr uint8_t kTagPubkey = 6;     // 32B，节点长期 Ed25519 公钥
+constexpr uint8_t kTagRouteEntry = 7;  // 17B：node_id(16B) + hops(1B)
+constexpr uint8_t kTagTimestamp = 8;   // 4B unix 秒（BE，ROUTE_UPDATE 防重放，签名覆盖）
+constexpr uint8_t kTagSignature = 9;   // 64B Ed25519 签名
+constexpr uint8_t kTagExitEntry = 10;  // 17B：出口节点 node_id(16B) + hops(1B)（宣告 0.0.0.0/0）
+
+constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
+constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
+constexpr uint8_t kDefaultTtl = 16;
+
+struct Header {
+    uint8_t type = 0;
+    NodeId dst{};
+    NodeId src{};
+    uint8_t ttl = kDefaultTtl;
+};
+
+// 一个已知 peer 的信息（IP/port 均为主机字节序）
+struct PeerInfo {
+    NodeId node_id{};
+    uint32_t vip = 0;
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    Ed25519Pk pk{};
+};
+
+// 一条路由通告条目（ROUTE_UPDATE 用）
+struct RouteEntry {
+    NodeId dest{};
+    uint8_t hops = 0;
+};
+
+// TLV 写入器
+class TlvWriter {
+public:
+    void put(uint8_t tag, const void* data, uint16_t len);
+    void put_u32(uint8_t tag, uint32_t v);          // 按网络序存 4B
+    void put_node_id(uint8_t tag, const NodeId& id);
+    void put_peer_entry(const PeerInfo& p);
+    const std::vector<uint8_t>& buf() const { return buf_; }
+
+private:
+    std::vector<uint8_t> buf_;
+};
+
+// TLV 只读游标；遇截断/畸形返回 false
+class TlvReader {
+public:
+    TlvReader(const uint8_t* data, size_t len) : data_(data), len_(len) {}
+    bool next(uint8_t& tag, const uint8_t*& value, uint16_t& len);
+
+private:
+    const uint8_t* data_;
+    size_t len_;
+    size_t pos_ = 0;
+};
+
+// 外层头部 + payload -> 完整报文
+std::vector<uint8_t> encode_packet(const Header& h, const std::vector<uint8_t>& payload);
+// 只解外层头部，payload 起点为 data + kHeaderLen
+bool decode_header(const uint8_t* data, size_t len, Header& h);
+
+// REGISTER：payload = NODE_ID + PUBKEY [+ WANT_IP]
+std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
+                                    std::optional<uint32_t> want_ip);
+bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519Pk& pk,
+                    std::optional<uint32_t>& want_ip);
+
+// REGISTER_ACK：payload = VIRTUAL_IP + PEER_ENTRY * n
+std::vector<uint8_t> build_register_ack(uint32_t vip, const std::vector<PeerInfo>& peers);
+bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip,
+                        std::vector<PeerInfo>& peers);
+
+// PEER_QUERY：payload = NODE_ID 或 VIRTUAL_IP（二选一）
+std::vector<uint8_t> build_peer_query(const NodeId& id);
+std::vector<uint8_t> build_peer_query(uint32_t vip);
+bool parse_peer_query(const uint8_t* payload, size_t len, std::optional<NodeId>& id,
+                      std::optional<uint32_t>& vip);
+
+// PEER_INFO：payload = PEER_ENTRY * n（n=0 表示未找到/不在线）
+std::vector<uint8_t> build_peer_info(const std::vector<PeerInfo>& peers);
+bool parse_peer_info(const uint8_t* payload, size_t len, std::vector<PeerInfo>& peers);
+
+// IPv4 字符串 <-> 主机字节序 u32；失败返回 false / 空串由调用方检查
+bool ip_from_string(const std::string& s, uint32_t& out_host_order);
+std::string ip_to_string(uint32_t ip_host_order);
+
+std::string node_id_hex(const NodeId& id);
+bool node_id_from_hex(const std::string& hex, NodeId& out);
+
+} // namespace pvpn
