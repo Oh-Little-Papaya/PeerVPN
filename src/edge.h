@@ -74,6 +74,9 @@ private:
     void query_peer(uint32_t vip);
     void handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
                           const sockaddr_in& from);
+    // 发送攒批队列刷出（改进 15）：一个事件/定时器处理周期结束时调用；
+    // 失败包计数告警（UDP 尽力而为，不重传）
+    void flush_udp_tx();
     // 打洞
     void start_punch(Peer& peer);
     void send_punch(Peer& peer);
@@ -102,6 +105,8 @@ private:
     int tun_fd_ = -1;
     int udp_fd_ = -1;
     EventLoop loop_;
+    UdpBatchBuf udp_rx_;   // UDP 批量收包缓冲（改进 15，每 epoll 唤醒最多收 kUdpBatchMax 包）
+    UdpSendQueue udp_tx_;  // UDP 发送攒批队列（处理周期结束 flush_udp_tx 一次刷出）
     PeerTable peers_;
     RouteTable routes_;
     bool routes_dirty_ = false;                        // 有路由变化待通告

@@ -1,3 +1,9 @@
+// recvmmsg/sendmmsg 与 struct mmsghdr 需要 _GNU_SOURCE（glibc >= 2.12 即有实现）。
+// g++ 编译 C++ 时默认已定义，这里显式兜底以防其他编译器/环境未定义。
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "transport.h"
 
 #include <arpa/inet.h>
@@ -7,6 +13,7 @@
 #include <fcntl.h>
 #include <stdexcept>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace pvpn {
@@ -73,6 +80,91 @@ ssize_t udp_send(int fd, const void* buf, size_t len, const sockaddr_in& to) {
 ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_in& from) {
     socklen_t slen = sizeof(from);
     return recvfrom(fd, buf, cap, 0, reinterpret_cast<sockaddr*>(&from), &slen);
+}
+
+// ---------- 批量收发（改进 15） ----------
+
+struct UdpBatchBuf::Impl {
+    // kUdpBatchMax × kUdpPacketCap（32 × 64KB = 2MB，堆上一次分配复用）
+    std::vector<std::vector<uint8_t>> bufs{kUdpBatchMax, std::vector<uint8_t>(kUdpPacketCap)};
+    std::vector<sockaddr_in> addrs{kUdpBatchMax};
+    std::vector<iovec> iov{kUdpBatchMax};
+    std::vector<mmsghdr> hdrs{kUdpBatchMax};
+
+    Impl() {
+        for (size_t i = 0; i < kUdpBatchMax; i++) {
+            iov[i].iov_base = bufs[i].data();
+            iov[i].iov_len = kUdpPacketCap;
+            auto& mh = hdrs[i].msg_hdr;
+            mh.msg_name = &addrs[i];
+            mh.msg_namelen = sizeof(sockaddr_in);
+            mh.msg_iov = &iov[i];
+            mh.msg_iovlen = 1;
+        }
+    }
+};
+
+UdpBatchBuf::UdpBatchBuf() : impl_(new Impl()) {}
+UdpBatchBuf::~UdpBatchBuf() = default;
+
+size_t UdpBatchBuf::recv(int fd) {
+    // MSG_DONTWAIT 显式保证非阻塞（fd 本身已是 O_NONBLOCK，双保险防误用阻塞 fd 挂死事件循环）
+    int n = recvmmsg(fd, impl_->hdrs.data(), kUdpBatchMax, MSG_DONTWAIT, nullptr);
+    n_ = n <= 0 ? 0 : static_cast<size_t>(n);
+    return n_;
+}
+
+uint8_t* UdpBatchBuf::data(size_t i) { return impl_->bufs[i].data(); }
+
+size_t UdpBatchBuf::len(size_t i) const { return impl_->hdrs[i].msg_len; }
+
+const sockaddr_in& UdpBatchBuf::from(size_t i) const { return impl_->addrs[i]; }
+
+void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_in& to) {
+    if (spans_.empty()) {
+        // 首个包时预留一轮攒批的典型容量（32 × ~1.5KB），避免逐包扩容
+        arena_.reserve(kUdpBatchMax * 2048);
+        spans_.reserve(kUdpBatchMax);
+    }
+    Span s;
+    s.to = to;
+    s.off = static_cast<uint32_t>(arena_.size());
+    s.len = static_cast<uint32_t>(len);
+    const auto* p = static_cast<const uint8_t*>(buf);
+    arena_.insert(arena_.end(), p, p + len);
+    spans_.push_back(s);
+}
+
+size_t UdpSendQueue::flush(int fd) {
+    size_t failed = 0;
+    size_t done = 0;
+    while (done < spans_.size()) {
+        size_t chunk = spans_.size() - done;
+        if (chunk > kUdpBatchMax) chunk = kUdpBatchMax;
+        mmsghdr hdrs[kUdpBatchMax]{};
+        iovec iov[kUdpBatchMax]{};
+        for (size_t i = 0; i < chunk; i++) {
+            const Span& s = spans_[done + i];
+            iov[i].iov_base = arena_.data() + s.off;
+            iov[i].iov_len = s.len;
+            auto& mh = hdrs[i].msg_hdr;
+            mh.msg_name = const_cast<sockaddr_in*>(&s.to);
+            mh.msg_namelen = sizeof(sockaddr_in);
+            mh.msg_iov = &iov[i];
+            mh.msg_iovlen = 1;
+        }
+        int sent = sendmmsg(fd, hdrs, static_cast<unsigned int>(chunk), MSG_DONTWAIT);
+        if (sent <= 0) {
+            // EAGAIN（socket 发送缓冲打满）等：本批及剩余全部丢弃，UDP 尽力而为不重传
+            failed += spans_.size() - done;
+            break;
+        }
+        done += static_cast<size_t>(sent);
+        failed += chunk - static_cast<size_t>(sent);  // 部分成功：未发出的丢弃计数
+    }
+    spans_.clear();
+    arena_.clear();
+    return failed;
 }
 
 // ---------- 信号 ----------

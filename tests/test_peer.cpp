@@ -116,10 +116,79 @@ static void test_find_by_addr_candidates() {
     assert(peers.find_by_addr(test_addr("192.168.5.11", 40001)) == nullptr);
 }
 
+// 改进 14：supernode 注册过期——60s 未注册（last_seen 超时）从注册表删除
+static void test_peer_expire() {
+    PeerTable peers;
+    NodeId a{};
+    for (size_t i = 0; i < a.size(); i++) a[i] = static_cast<uint8_t>(0xa0 + i);
+    NodeId b{};
+    for (size_t i = 0; i < b.size(); i++) b[i] = static_cast<uint8_t>(0xb0 + i);
+    Ed25519Pk pk{};
+    peers.upsert(a, 0x0a000002, test_addr("192.0.2.1", 40000), pk);
+    peers.upsert(b, 0x0a000003, test_addr("192.0.2.2", 40000), pk);
+    assert(peers.size() == 2);
+
+    // 都在 60s 内注册过：不过期
+    assert(peers.expire(std::chrono::seconds(60)) == 0);
+    assert(peers.size() == 2);
+
+    // b 的 last_seen 拨回 61s 前：只删 b，a 保留；再次 expire 幂等
+    peers.find_by_id(b)->last_seen =
+        std::chrono::steady_clock::now() - std::chrono::seconds(61);
+    assert(peers.expire(std::chrono::seconds(60)) == 1);
+    assert(peers.size() == 1);
+    assert(peers.find_by_id(a) != nullptr);
+    assert(peers.find_by_id(b) == nullptr);
+    assert(peers.expire(std::chrono::seconds(60)) == 0);
+}
+
+// 改进 14：PEER_QUERY 查找——按 node_id / vip 两种索引，查不到返回空
+static void test_peer_lookup() {
+    PeerTable peers;
+    NodeId id{};
+    for (size_t i = 0; i < id.size(); i++) id[i] = static_cast<uint8_t>(0xc0 + i);
+    Ed25519Pk pk{};
+    auto addr = test_addr("192.0.2.9", 40000);
+    peers.upsert(id, 0x0a000007, addr, pk);
+
+    // 按 node_id 查（PEER_QUERY 的 NODE_ID 分支）
+    const Peer* p = peers.find_by_id(id);
+    assert(p != nullptr && p->vip == 0x0a000007);
+    assert(p->addr.sin_addr.s_addr == addr.sin_addr.s_addr);
+    // 按 vip 查（PEER_QUERY 的 VIRTUAL_IP 分支）
+    const Peer* q = peers.find_by_vip(0x0a000007);
+    assert(q != nullptr && q->id == id);
+    // 查不到：node_id / vip 均返回空（supernode 回 0 条 PEER_INFO）
+    NodeId other{};
+    assert(peers.find_by_id(other) == nullptr);
+    assert(peers.find_by_vip(0x0a000099) == nullptr);
+}
+
+// 改进 14：中继源端认证边界——候选地址不算注册通道（补充 test_ctrlsec 的基本边界）：
+// 包来自 peer 的打洞候选地址（非注册主地址）时，中继认证必须拒绝
+static void test_relay_source_ok_candidates() {
+    PeerTable peers;
+    NodeId id{};
+    for (size_t i = 0; i < id.size(); i++) id[i] = static_cast<uint8_t>(0xd0 + i);
+    Ed25519Pk pk{};
+    auto pub = test_addr("203.0.113.20", 40000);
+    peers.upsert(id, 0x0a000008, pub, pk);
+    auto lan = test_addr("192.168.8.20", 40000);
+    peers.find_by_id(id)->cand_addrs = merge_candidate_addrs(pub, {lan});
+
+    // find_by_addr 认候选地址（识别转发来源），但中继认证只认注册主地址
+    assert(peers.find_by_addr(lan) != nullptr);
+    assert(relay_source_ok(peers, id, pub));    // 注册主地址：放行
+    assert(!relay_source_ok(peers, id, lan));   // 候选地址：拒绝（不是注册通道）
+}
+
 int main() {
     test_merge_candidate_addrs();
     test_spray_ports();
     test_find_by_addr_candidates();
+    test_peer_expire();
+    test_peer_lookup();
+    test_relay_source_ok_candidates();
     std::printf("all peer tests passed\n");
     return 0;
 }

@@ -23,12 +23,12 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 
 - `main.cpp`/`config.*`：参数解析与角色分发（`--supernode` 可重复、`--relay-only`、`--exit-node`、`--use-exit`、`--exit-via`、`--name`、`--data-dir`）
 - `tun.*`：TUN 创建 + **ioctl 配置地址**（SIOCSIFADDR 等，不依赖 ip 命令）
-- `transport.*`：UDP socket + epoll 事件循环
-- `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp）
+- `transport.*`：UDP socket + epoll 事件循环；**批量收发**（改进 15）：`UdpBatchBuf`（recvmmsg，每 epoll 唤醒最多 32 包，level-trigger 兜底剩余）+ `UdpSendQueue`（攒批，处理周期末一次 sendmmsg；拼接缓冲 arena 无逐包堆分配）；`_GNU_SOURCE` 在 transport.cpp 顶部定义
+- `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp，含畸形输入 fuzz 用例）
 - `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）、控制面签名 control_sign/verify（含 PSK 门）、supernode 公钥 TofuStore
-- `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）
-- `routing.*`：距离矢量路由表
-- `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）
+- `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）；**打洞 tick 决策 punch_tick**（改进 14 从 edge 抽出的纯状态机，单测 tests/test_edge.cpp；状态机参数 kPunchTimeout/kDirectTimeout 等在本头文件）
+- `routing.*`：距离矢量路由表；**出口选择比较 select_best_exit**（改进 14 从 edge 抽出的纯逻辑，跳数 > RTT > node_id，单测 tests/test_edge.cpp）
+- `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）。on_punch_tick/select_exit 的决策逻辑已抽出到 punch_tick/select_best_exit，本类只留副作用（日志/毒化/收发）
 - `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配（`--pool` 为 VPN 网段唯一事实来源，REGISTER_ACK 经 POOL_CIDR TLV 下发；node_id→vip 绑定持久化在 `<data-dir>/bindings`，原子重写、启动加载）、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
 - `binding.*`：supernode 绑定表持久化（保存/加载/原子重写）与地址分配策略（改进 13，单测 tests/test_binding.cpp）
 - `log.h`：日志 + LogThrottle 限速

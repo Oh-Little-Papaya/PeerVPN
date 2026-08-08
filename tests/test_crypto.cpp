@@ -440,11 +440,70 @@ static void test_init_freshness() {
     secure_zero(sess.old_rx_key.data(), sess.old_rx_key.size());
 }
 
+// 防重放窗口死角（改进 14 补齐）：超大起始值、0 起步、满窗口、跳变恰好 64、
+// 跳变超过窗口、接近 UINT64_MAX 的回绕边界
+static void test_replay_window_edge() {
+    // 首个包即超大 counter（实现按相对差工作，不应有绝对值假设）
+    {
+        ReplayWindow w;
+        assert(w.check_and_update(1ull << 40));
+        assert(!w.check_and_update(1ull << 40));       // 重复拒绝
+        assert(w.check_and_update((1ull << 40) - 1));  // 窗口内乱序
+        assert(!w.check_and_update((1ull << 40) - 1));
+    }
+    // counter=0 起步（0 不是"无效值"）
+    {
+        ReplayWindow w;
+        assert(w.check_and_update(0));
+        assert(!w.check_and_update(0));
+        assert(w.check_and_update(1));
+        assert(!w.check_and_update(0));  // 已收过
+    }
+    // 满窗口：连续收 1..65，窗口内全部重复拒绝，下一个正常推进
+    {
+        ReplayWindow w;
+        for (uint64_t c = 1; c <= 65; c++) assert(w.check_and_update(c));
+        for (uint64_t c = 1; c <= 65; c++) assert(!w.check_and_update(c));
+        assert(w.check_and_update(66));
+        assert(w.check_and_update(2) == false);  // 早已滑出
+    }
+    // 跳变恰好 64：位图整体移空但旧最高值被标记（重放拒绝），更旧的滑出窗口
+    {
+        ReplayWindow w;
+        assert(w.check_and_update(100));
+        assert(w.check_and_update(164));   // shift == 64
+        assert(!w.check_and_update(100));  // 旧最高值已标记，重复拒绝
+        assert(!w.check_and_update(99));   // diff=65，滑出窗口
+        assert(w.check_and_update(163));   // diff=1，窗口内未收过
+    }
+    // 跳变超过 64：位图清空，新窗口内"没收到过"的旧值仍可收（不是重放），窗口外拒绝
+    {
+        ReplayWindow w;
+        assert(w.check_and_update(100));
+        assert(w.check_and_update(200));   // shift=100 > 64，位图清空
+        assert(w.check_and_update(136));   // diff=64 边界：从未收到过，接受
+        assert(!w.check_and_update(136));  // 重复拒绝
+        assert(!w.check_and_update(135));  // diff=65，滑出窗口
+    }
+    // 接近 UINT64_MAX：无回绕溢出，窗口语义不变
+    {
+        ReplayWindow w;
+        assert(w.check_and_update(UINT64_MAX - 10));
+        assert(w.check_and_update(UINT64_MAX));       // 推进到顶
+        assert(!w.check_and_update(UINT64_MAX));      // 重复拒绝
+        assert(w.check_and_update(UINT64_MAX - 1));   // 窗口内
+        assert(!w.check_and_update(UINT64_MAX - 1));
+        assert(w.check_and_update(UINT64_MAX - 64));  // diff=64 边界接受
+        assert(!w.check_and_update(UINT64_MAX - 65)); // diff=65 滑出
+    }
+}
+
 int main() {
     test_identity_persist();
     test_handshake_and_keys();
     test_data_aead();
     test_replay_window();
+    test_replay_window_edge();
     test_rekey();
     test_rekey_grace();
     test_init_freshness();

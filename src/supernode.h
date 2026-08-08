@@ -39,6 +39,8 @@ private:
     Config cfg_;
     int udp_fd_ = -1;
     EventLoop loop_;
+    UdpBatchBuf udp_rx_;   // UDP 批量收包缓冲（改进 15）
+    UdpSendQueue udp_tx_;  // UDP 发送攒批队列（on_udp 结束统一刷出）
     Identity identity_{};
     uint32_t self_vip_ = 0;    // 池内第一个地址
     uint32_t pool_base_ = 0;   // 主机字节序

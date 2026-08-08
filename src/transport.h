@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <vector>
@@ -22,6 +23,55 @@ int udp_socket_bind(const sockaddr_in& addr);
 ssize_t udp_send(int fd, const void* buf, size_t len, const sockaddr_in& to);
 // 返回读取字节数；无数据返回 -1（errno == EAGAIN）
 ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_in& from);
+
+// ---------- 批量收发（改进 15，recvmmsg/sendmmsg）----------
+
+constexpr size_t kUdpBatchMax = 32;      // 每次 epoll 唤醒最多批量收取/刷出的包数
+constexpr size_t kUdpPacketCap = 65536;  // 单包缓冲上限（与单包 recvfrom 时代的缓冲一致）
+
+// UDP 批量收包缓冲（recvmmsg）。内部缓冲区堆上一次分配，对象长期复用（每个 UDP fd 一份）。
+// 每次 epoll 唤醒 recv() 一次系统调用最多收 kUdpBatchMax 个包；socket 队列若仍有剩余，
+// level-trigger 的 epoll 会再次唤醒，语义与原"循环 recvfrom 到 EAGAIN"一致（公平性还更好：
+// 单次唤醒处理量有上限，突发流量不会把 TUN/定时器饿死）。
+class UdpBatchBuf {
+public:
+    UdpBatchBuf();
+    ~UdpBatchBuf();
+    UdpBatchBuf(const UdpBatchBuf&) = delete;
+    UdpBatchBuf& operator=(const UdpBatchBuf&) = delete;
+
+    // 非阻塞批量收包，返回包数；0 = 无数据（EAGAIN）
+    size_t recv(int fd);
+    uint8_t* data(size_t i);                    // 第 i 个包的载荷（可写，转发时 ttl-1 用）
+    size_t len(size_t i) const;                 // 第 i 个包的长度
+    const sockaddr_in& from(size_t i) const;    // 第 i 个包的来源地址
+
+private:
+    struct Impl;  // mmsghdr/iovec/缓冲区数组（仅 transport.cpp 内定义，头文件不暴露）
+    std::unique_ptr<Impl> impl_;
+    size_t n_ = 0;
+};
+
+// UDP 发送攒批队列（sendmmsg）。一个事件/定时器处理周期内的发送先入队，周期结束 flush
+// 一次系统调用刷出（每 kUdpBatchMax 个包一次 sendmmsg），把"每包一次 sendto"降为摊销常数次。
+// 语义不变：仍是非阻塞 UDP 尽力而为；socket 缓冲打满时整批丢弃并计数（调用方日志）。
+// 内部用拼接缓冲（arena）存放排队包字节，push 均摊 O(1)、无逐包堆分配。
+class UdpSendQueue {
+public:
+    void push(const void* buf, size_t len, const sockaddr_in& to);
+    bool empty() const { return spans_.empty(); }
+    // 刷出全部排队包，返回发送失败（丢弃）的包数
+    size_t flush(int fd);
+
+private:
+    struct Span {
+        sockaddr_in to;
+        uint32_t off;  // 包字节在 arena_ 中的偏移
+        uint32_t len;
+    };
+    std::vector<uint8_t> arena_;  // 全部排队包的字节拼接（一次性扩容复用）
+    std::vector<Span> spans_;
+};
 
 // 安装 SIGINT/SIGTERM 处理器，事件循环据此退出
 void install_signal_handlers();

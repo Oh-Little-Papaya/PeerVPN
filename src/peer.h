@@ -23,6 +23,14 @@ enum class PathState {
     Relayed,   // 打洞超时：走中继，定期重试打洞
 };
 
+// 打洞状态机参数（edge 的 200ms 打洞 tick 驱动）
+constexpr auto kPunchInterval = std::chrono::milliseconds(500);  // PUNCH 发送间隔
+constexpr auto kPunchTimeout = std::chrono::seconds(5);          // 打洞超时 -> 回退中继
+constexpr auto kDirectKeepalive = std::chrono::seconds(15);      // 直连空闲多久发 PUNCH 心跳
+constexpr auto kDirectTimeout = std::chrono::seconds(45);        // 直连多久无确认判失效
+constexpr auto kRelayRetry = std::chrono::seconds(30);           // 中继状态下打洞重试周期
+constexpr auto kSprayInterval = std::chrono::milliseconds(200);  // 喷扫轮间隔（改进 5）
+
 struct PeerPath {
     PathState state = PathState::Idle;
     std::chrono::steady_clock::time_point punch_started{};    // 本轮 Punching 开始时间
@@ -96,5 +104,26 @@ constexpr size_t kSprayPortsPerRound = 64;  // 每轮喷扫端口数
 // - round >= 1：由 (seed, round) 确定性派生的伪随机端口 64 个（[1024,65535]，不含 base）。
 // 确定性输出便于单元测试复现；seed 调用方按 peer 取（如 node_id 前 4 字节）。
 std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed);
+
+// ---------- 打洞 tick 决策（改进 14：从 edge 抽出的纯逻辑，无 socket 依赖可单测）----------
+
+// 一次打洞 tick 发生的状态迁移（None = 无迁移）
+enum class PunchTransition {
+    None,
+    PunchTimeout,   // Punching 超时 -> Relayed（调用方停止毒化并触发路由通告）
+    DirectTimeout,  // Direct 45s 无确认 -> Punching 重打洞（调用方毒化传播）
+    RelayRetry,     // Relayed 到点重试 -> Punching
+};
+
+// 打洞 tick 决策结果：状态迁移（已在 path 上就地完成）+ 本 tick 应执行的收发动作
+struct PunchActions {
+    PunchTransition transition = PunchTransition::None;
+    bool send_punch = false;  // 发 PUNCH（打洞周期发送 / Direct keepalive / 迁移后立即发）
+    bool send_spray = false;  // 发一轮端口预测喷扫（改进 5，Punching 中限时限量）
+};
+
+// 打洞状态机 tick 决策：按当前状态与各计时点就地迁移 path（含 relay_retry/punch_started/
+// 喷扫进度复位等），返回本 tick 的收发动作。各状态语义见 PathState 注释。
+PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now);
 
 } // namespace pvpn

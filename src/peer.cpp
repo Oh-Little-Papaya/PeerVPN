@@ -134,4 +134,45 @@ std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed) 
     return out;
 }
 
+PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now) {
+    PunchActions a;
+    if (path.state == PathState::Punching) {
+        if (now - path.punch_started > kPunchTimeout) {
+            // 打洞超时 -> 回退中继，kRelayRetry 后重试
+            path.state = PathState::Relayed;
+            path.relay_retry = now + kRelayRetry;
+            a.transition = PunchTransition::PunchTimeout;
+        } else {
+            if (now - path.last_punch >= kPunchInterval) a.send_punch = true;
+            // 端口预测喷扫与普通打洞并行（限时限量）：喷扫突发抢在对端 PUNCH 到达前
+            // 建立 conntrack，晚了会被抢占元组毒化出向端口（确定性输掉竞态）
+            if (path.spray_round < kSprayRounds && now - path.last_spray >= kSprayInterval)
+                a.send_spray = true;
+        }
+    } else if (path.state == PathState::Direct) {
+        if (now - path.direct_verified > kDirectTimeout) {
+            // 直连无确认 -> 回 Punching 重打洞（喷扫进度复位）
+            path.state = PathState::Punching;
+            path.punch_started = now;
+            path.spray_round = 0;
+            path.last_spray = {};
+            a.transition = PunchTransition::DirectTimeout;
+            a.send_punch = true;
+        } else if (now - path.last_tx > kDirectKeepalive) {
+            a.send_punch = true;  // PUNCH 兼作直连 keepalive，维持 NAT 映射
+        }
+    } else if (path.state == PathState::Relayed) {
+        if (now >= path.relay_retry) {
+            path.state = PathState::Punching;
+            path.punch_started = now;
+            path.spray_round = 0;
+            path.last_spray = {};
+            a.transition = PunchTransition::RelayRetry;
+            a.send_punch = true;
+        }
+    }
+    // Idle：relay_only 或无流量，无动作
+    return a;
+}
+
 } // namespace pvpn

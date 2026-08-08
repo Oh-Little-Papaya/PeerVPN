@@ -76,6 +76,14 @@ add_executable(test_peer
 )
 target_include_directories(test_peer PRIVATE ${SODIUM_INCLUDE_DIR})
 
+add_executable(test_edge
+    tests/test_edge.cpp
+    src/peer.cpp
+    src/routing.cpp
+    src/proto.cpp
+)
+target_include_directories(test_edge PRIVATE ${SODIUM_INCLUDE_DIR})
+
 add_executable(test_binding
     tests/test_binding.cpp
     src/binding.cpp
@@ -90,3 +98,10 @@ add_test(NAME routing COMMAND test_routing)
 add_test(NAME ctrlsec COMMAND test_ctrlsec)
 add_test(NAME peer COMMAND test_peer)
 add_test(NAME binding COMMAND test_binding)
+add_test(NAME edge COMMAND test_edge)
+
+# 改进 15 基准：批量收发 vs 逐包收发吞吐对比（不接入 ctest，手动运行）
+add_executable(bench_mmsg
+    tests/bench_mmsg.cpp
+    src/transport.cpp
+)

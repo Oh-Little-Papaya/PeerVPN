@@ -210,6 +210,145 @@ static void test_peer_query_info_roundtrip() {
            out[0].addrs[0].port == 40000);
 }
 
+// TLV 畸形输入鲁棒性（改进 14，fuzz 风格手写用例）：截断、长度溢出、零长度、
+// 畸形定长字段、未知 node_id 引用，以及对完整报文的穷举单字节翻转/逐长度截断
+static void test_tlv_malformed() {
+    uint8_t tag;
+    const uint8_t* value;
+    uint16_t len;
+
+    // TLV 头本身截断（只有 tag / tag+半个 length）
+    {
+        uint8_t t1[] = {kTagNodeId};
+        TlvReader r1(t1, sizeof(t1));
+        assert(!r1.next(tag, value, len));
+        uint8_t t2[] = {kTagNodeId, 0x00};
+        TlvReader r2(t2, sizeof(t2));
+        assert(!r2.next(tag, value, len));
+    }
+    // 声明长度 0xFFFF 但缓冲区只有 2 字节 value
+    {
+        uint8_t t3[] = {0x7f, 0xff, 0xff, 0x01, 0x02};
+        TlvReader r3(t3, sizeof(t3));
+        assert(!r3.next(tag, value, len));
+    }
+    // 零长度 value 合法，游标正常前进，后续 TLV 不受影响
+    {
+        TlvWriter w;
+        w.put(0x7f, "", 0);
+        w.put_u32(kTagVirtualIp, 0x0a000005);
+        auto buf = w.buf();
+        TlvReader r(buf.data(), buf.size());
+        assert(r.next(tag, value, len));
+        assert(tag == 0x7f && len == 0);
+        assert(r.next(tag, value, len));
+        assert(tag == kTagVirtualIp && len == 4);
+        assert(!r.next(tag, value, len));
+    }
+    // 畸形 PEER_ENTRY（57B，差一字节）被跳过，VIP/PUBKEY 照常解析
+    {
+        TlvWriter w;
+        w.put_u32(kTagVirtualIp, 0x0a000003);
+        uint8_t pk[32] = {0x55};
+        w.put(kTagPubkey, pk, sizeof(pk));
+        uint8_t entry57[57] = {0xaa};
+        w.put(kTagPeerEntry, entry57, sizeof(entry57));
+        auto buf = w.buf();
+        uint32_t vip = 0, pool_net = 0;
+        uint8_t pool_prefix = 0;
+        Ed25519Pk sn_pk{};
+        std::vector<PeerInfo> peers;
+        assert(parse_register_ack(buf.data(), buf.size(), vip, sn_pk, pool_net, pool_prefix,
+                                  peers));
+        assert(vip == 0x0a000003);
+        assert(peers.empty());  // 畸形条目不得半解析出垃圾
+    }
+    // 畸形 PEER_ADDRS：vlen < 16 / (vlen-16) % 6 != 0 / 引用未知 node_id，全部忽略不崩
+    {
+        NodeId id = make_id(0x44);
+        uint32_t vip, ip;
+        assert(ip_from_string("10.0.0.9", vip));
+        assert(ip_from_string("172.30.1.9", ip));
+        PeerInfo p;
+        p.node_id = id;
+        p.vip = vip;
+        p.ip = ip;
+        p.port = 9000;
+        Ed25519Pk sn_pk{};
+        sn_pk[0] = 0x66;
+        auto buf = build_peer_info(sn_pk, {p});
+        // 附加三种畸形 PEER_ADDRS（手工拼接 TLV 头，不借助 writer 的定长封装）
+        auto append_tlv = [&buf](uint8_t t, const uint8_t* v, uint16_t vlen) {
+            buf.push_back(t);
+            buf.push_back(static_cast<uint8_t>(vlen >> 8));
+            buf.push_back(static_cast<uint8_t>(vlen & 0xff));
+            buf.insert(buf.end(), v, v + vlen);
+        };
+        uint8_t short_addrs[10] = {0};     // vlen < 16
+        append_tlv(kTagPeerAddrs, short_addrs, sizeof(short_addrs));
+        uint8_t odd_addrs[20] = {0};       // (20-16) % 6 != 0
+        append_tlv(kTagPeerAddrs, odd_addrs, sizeof(odd_addrs));
+        // 引用未知 node_id 的合法形状 PEER_ADDRS
+        TlvWriter w2;
+        w2.put_peer_addrs(make_id(0x99), {{ip, 1234}});
+        const auto& extra = w2.buf();
+        buf.insert(buf.end(), extra.begin(), extra.end());
+        Ed25519Pk sn_pk2{};
+        std::vector<PeerInfo> out;
+        assert(parse_peer_info(buf.data(), buf.size(), sn_pk2, out));
+        assert(out.size() == 1);
+        assert(out[0].node_id == id);
+        assert(out[0].addrs.empty());  // 畸形候选地址一条都不许挂上来
+    }
+    // 全垃圾 payload：parse 失败但不崩
+    {
+        uint8_t garbage[37];
+        for (size_t i = 0; i < sizeof(garbage); i++) garbage[i] = static_cast<uint8_t>(i * 7);
+        NodeId id{};
+        Ed25519Pk pk{};
+        std::optional<uint32_t> want;
+        std::vector<AddrCand> addrs;
+        assert(!parse_register(garbage, sizeof(garbage), id, pk, want, addrs));
+        std::optional<NodeId> qid;
+        std::optional<uint32_t> qvip;
+        assert(!parse_peer_query(garbage, sizeof(garbage), qid, qvip));
+    }
+    // fuzz 风格：对一份完整 REGISTER_ACK 穷举单字节翻转 + 逐长度截断，
+    // 解析结果不论（可能成功可能失败），但绝不能崩溃/越界
+    {
+        NodeId id = make_id(0x77);
+        uint32_t vip, ip, lan;
+        assert(ip_from_string("10.0.0.21", vip));
+        assert(ip_from_string("172.30.2.21", ip));
+        assert(ip_from_string("192.168.21.21", lan));
+        PeerInfo p;
+        p.node_id = id;
+        p.vip = vip;
+        p.ip = ip;
+        p.port = 9000;
+        p.addrs = {{lan, 9000}};
+        Ed25519Pk sn_pk{};
+        for (size_t i = 0; i < sn_pk.size(); i++) sn_pk[i] = static_cast<uint8_t>(0x30 + i);
+        auto good = build_register_ack(vip, sn_pk, 0x0a000000, 24, {p});
+        for (size_t i = 0; i < good.size(); i++) {
+            auto bad = good;
+            bad[i] ^= 0xff;
+            uint32_t v2 = 0, pn = 0;
+            uint8_t pp = 0;
+            Ed25519Pk pk2{};
+            std::vector<PeerInfo> ps;
+            parse_register_ack(bad.data(), bad.size(), v2, pk2, pn, pp, ps);  // 结果不论
+        }
+        for (size_t l = 0; l <= good.size(); l++) {
+            uint32_t v2 = 0, pn = 0;
+            uint8_t pp = 0;
+            Ed25519Pk pk2{};
+            std::vector<PeerInfo> ps;
+            parse_register_ack(good.data(), l, v2, pk2, pn, pp, ps);  // 结果不论
+        }
+    }
+}
+
 static void test_ip_and_id_utils() {
     uint32_t ip;
     assert(ip_from_string("10.0.0.1", ip));
@@ -235,6 +374,7 @@ int main() {
     test_register_ack_roundtrip();
     test_peer_query_info_roundtrip();
     test_tlv_reader_robustness();
+    test_tlv_malformed();
     test_ip_and_id_utils();
     std::printf("all proto tests passed\n");
     return 0;

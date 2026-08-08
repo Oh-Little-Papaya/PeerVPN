@@ -108,4 +108,17 @@ private:
     std::map<NodeId, Path> paths_;  // key = 通告者 node_id
 };
 
+// 改进 14：出口选择比较（从 edge 抽出的纯逻辑，无 socket/系统调用依赖，可单测）。
+// 输入各候选出口的得分；reachable = 调用方判定有通往该出口的路径（Direct/Relayed peer
+// 或多跳路由）。返回选中的出口 node_id；无可选返回全零。
+struct ExitScore {
+    uint8_t hops = kMaxHops;  // 到该出口的最优跳数（各通告者记录取最小，改进 11）
+    float rtt_ms = 0;
+    bool rtt_valid = false;   // 无 RTT 的候选同跳数时排后
+    bool reachable = false;
+};
+// 选择规则：可达候选中跳数最少优先，同跳数比 RTT（无 RTT 视为极大值），
+// 再按 node_id 小者优先（cands 按 id 升序迭代 + 严格更优才替换，保证确定性）。
+NodeId select_best_exit(const std::map<NodeId, ExitScore>& cands);
+
 } // namespace pvpn

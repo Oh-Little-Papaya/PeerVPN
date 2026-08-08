@@ -87,22 +87,24 @@ uint32_t Supernode::allocate_vip(const NodeId& id, std::optional<uint32_t> want)
 }
 
 void Supernode::on_udp() {
-    uint8_t buf[65536];
-    for (;;) {
-        sockaddr_in from{};
-        ssize_t n = udp_recv(udp_fd_, buf, sizeof(buf), from);
-        if (n < 0) break;  // EAGAIN
+    // 批量收取（改进 15）：一次 recvmmsg 最多 kUdpBatchMax 个包；队列有剩余时
+    // level-trigger 的 epoll 会再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价
+    size_t pkts = udp_rx_.recv(udp_fd_);
+    for (size_t i = 0; i < pkts; i++) {
+        uint8_t* buf = udp_rx_.data(i);
+        size_t n = udp_rx_.len(i);
+        const sockaddr_in& from = udp_rx_.from(i);
         Header h;
-        if (!decode_header(buf, static_cast<size_t>(n), h)) continue;
+        if (!decode_header(buf, n, h)) continue;
         const uint8_t* payload = buf + kHeaderLen;
-        size_t plen = static_cast<size_t>(n) - kHeaderLen;
+        size_t plen = n - kHeaderLen;
 
         if (h.type == kMsgPeerQuery) {
             handle_peer_query(h, payload, plen, from);
             continue;
         }
         if (h.type != kMsgRegister) {
-            relay_forward(buf, static_cast<size_t>(n), h, from);
+            relay_forward(buf, n, h, from);
             continue;
         }
 
@@ -171,7 +173,7 @@ void Supernode::on_udp() {
         ah.dst = node_id;
         ah.src = identity_.id;
         auto pkt = encode_packet(ah, ack_payload);
-        udp_send(udp_fd_, pkt.data(), pkt.size(), from);
+        udp_tx_.push(pkt.data(), pkt.size(), from);  // 攒批，随本批收包处理完统一刷出
 
         // 改进 7：注册地址变化 => 主动把新地址（PEER_INFO）推送给其余在线 peer。
         // 对端收到后向新地址探测打洞（Direct 保留实测地址、漫游回包到达即切换），
@@ -189,12 +191,19 @@ void Supernode::on_udp() {
                 ph.dst = p.id;
                 ph.src = identity_.id;
                 auto push_pkt = encode_packet(ph, push);
-                udp_send(udp_fd_, push_pkt.data(), push_pkt.size(), p.addr);
+                udp_tx_.push(push_pkt.data(), push_pkt.size(), p.addr);
                 notified++;
             }
             log(LogLevel::Info, "peer %s addr changed -> %s, pushed to %zu peer(s) (roaming?)",
                 node_id_hex(node_id).c_str(), addr_to_string(from).c_str(), notified);
         }
+    }
+    // 本批收包产生的全部发送一次刷出（改进 15）；失败包计数告警（UDP 尽力而为）
+    if (!udp_tx_.empty()) {
+        size_t failed = udp_tx_.flush(udp_fd_);
+        if (failed > 0)
+            log(LogLevel::Warn, "udp send: %zu packet(s) dropped (socket send buffer full?)",
+                failed);
     }
 }
 
@@ -239,7 +248,7 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
     ih.dst = h.src;
     ih.src = identity_.id;
     auto pkt = encode_packet(ih, out);
-    udp_send(udp_fd_, pkt.data(), pkt.size(), from);
+    udp_tx_.push(pkt.data(), pkt.size(), from);
 
     // 协助打洞：把查询者的地址推给目标，双方同时 PUNCH 穿透 NAT（推送携带全部候选地址，改进 6）
     if (p != nullptr && h.src != p->id) {
@@ -252,7 +261,7 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
             ph.dst = p->id;  // 推给目标（此前误写 querier->id，会被目标当转发包丢弃）
             ph.src = identity_.id;
             auto push_pkt = encode_packet(ph, push);
-            udp_send(udp_fd_, push_pkt.data(), push_pkt.size(), p->addr);
+            udp_tx_.push(push_pkt.data(), push_pkt.size(), p->addr);
             log(LogLevel::Info, "notify %s about %s (punch assist)",
                 node_id_hex(p->id).c_str(), node_id_hex(querier->id).c_str());
         }
@@ -290,7 +299,7 @@ void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
         target->addr.sin_port == from.sin_port)
         return;  // 发回来源会形成环路
     buf[33]--;  // ttl-1（外层头部偏移 33，payload 原样不动）
-    udp_send(udp_fd_, buf, n, target->addr);
+    udp_tx_.push(buf, n, target->addr);
     // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
     uint64_t suppressed = 0;
     if (relay_log_throttle_.allow(suppressed)) {

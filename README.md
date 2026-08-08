@@ -14,6 +14,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **出口节点（exit node）**：节点可宣告为出口（带**连通性自测**：周期 TCP 探测 `--exit-probe` 目标，连续失败自动撤回宣告、恢复自动重新宣告）；其他节点自动选择出口（跳数优先——多路径通告按出口节点分别记录取最优，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
 - **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
+- **批量收发**：UDP 收包用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包）、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/32；TUN 读保持非阻塞 read 循环榨干。loopback 基准（200k 包 × 1200B）：接收吞吐 +约 30%，发送持平无回归。
 
 ## 构建
 
@@ -24,7 +25,8 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 bash third_party/fetch_libsodium.sh
 
 cmake -B build && cmake --build build
-ctest --test-dir build   # 单元测试（协议编解码 / 加密握手 / 路由）
+ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状态机与出口选择 / 绑定，共 7 项）
+./build/bench_mmsg       # 批量收发（recvmmsg/sendmmsg）vs 逐包收发的 loopback 吞吐基准
 ```
 
 ## 快速上手
@@ -87,7 +89,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 绑定持久化与地址分配 |
+| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP）；**同网段直连走局域网候选地址**（日志断言） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |

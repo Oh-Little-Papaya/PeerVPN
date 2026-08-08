@@ -227,4 +227,23 @@ uint8_t ExitPathBook::best_hops() const {
     return best;
 }
 
+NodeId select_best_exit(const std::map<NodeId, ExitScore>& cands) {
+    NodeId best{};
+    uint8_t best_hops = 255;
+    float best_rtt = 0;
+    bool first = true;
+    for (const auto& [xid, s] : cands) {
+        if (!s.reachable) continue;
+        float rtt = s.rtt_valid ? s.rtt_ms : 1e8f;  // 无 RTT 的同跳数候选排后
+        // map 按 node_id 升序迭代：严格更优才替换，跳数/RTT 并列时自然取 id 小者（确定性）
+        if (first || s.hops < best_hops || (s.hops == best_hops && rtt < best_rtt)) {
+            best = xid;
+            best_hops = s.hops;
+            best_rtt = rtt;
+            first = false;
+        }
+    }
+    return best;
+}
+
 } // namespace pvpn

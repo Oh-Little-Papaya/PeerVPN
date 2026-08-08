@@ -199,6 +199,8 @@ PeerVPN/
 
 并发模型：单线程 epoll 事件循环（TUN fd + UDP socket + 定时器），够用且无锁；后续性能需要再考虑多线程/io_uring。
 
+批量收发（已实现，改进 15）：UDP 收包改用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包，socket 队列有剩余时 level-trigger 再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价）；发送改为攒批——一个事件/定时器处理周期内的发送先入 `UdpSendQueue`（拼接缓冲，push 无逐包堆分配），周期结束一次 `sendmmsg` 刷出；TUN 读保持非阻塞 read 循环榨干。语义不变（非阻塞、UDP 尽力而为、地址学习不受影响），收发两侧系统调用次数降为 1/32。`_GNU_SOURCE` 在 transport.cpp 顶部显式定义（g++ 编译 C++ 默认已带）。
+
 ## 9. 技术选型
 
 - **C++20**（已确定）。
@@ -257,6 +259,9 @@ PeerVPN/
 - **M11 网段与绑定**：VPN 网段可配置 + supernode 绑定持久化。✅ 已完成
   - VPN 网段可配置（改进 12）：supernode `--pool` 是网段唯一事实来源，REGISTER_ACK 新增 POOL_CIDR TLV 下发池网段；edge 据此配 TUN 前缀、use-exit 策略路由（`ip rule not to <网段>`）与 exit 节点 MASQUERADE 源网段，消除写死的 `10.0.0.0/24`；旧 supernode 未下发时回退 /24 兼容。池校验限 /8~/30，非私网只警告。docker m11：`--pool 10.99.0.0/16` 下断言 TUN 前缀、ip rule、MASQUERADE 均为新网段并跑通直连 ping + 出口。
   - 绑定持久化（改进 13）：supernode 的 node_id->vip 绑定持久化到 `<data-dir>/bindings`（文本，每行 `node_id_hex vip`；每次分配变化后写临时文件原子 rename；启动时加载）。持久化绑定是分配权威：WANT_IP 冲突以绑定为准，新节点拿不到已被绑定的 IP；多 SN 各自只持久化自己的表，语义不变。单元测试 tests/test_binding.cpp 覆盖保存/加载/冲突/池满；docker m12：重启 supernode 容器后绑定保留。
+- **M12 工程质量**：单测扩充 + 批量收发。✅ 已完成
+  - 单元测试扩充（改进 14）：edge 核心状态机的可测纯逻辑抽出——打洞 tick 决策抽为 `punch_tick`（peer.*，状态迁移/计时复位就地完成，返回收发动作，edge 只负责日志/毒化/收发），出口选择比较抽为 `select_best_exit`（routing.*，跳数/RTT/node_id 优先级与确定性）；新 tests/test_edge.cpp 覆盖两者。补齐：supernode 注册过期（60s）、PEER_QUERY 双索引查找、中继源端认证的候选地址边界（test_peer.cpp）；防重放窗口死角——超大起始值、0 起步、满窗口、跳变恰好 64、跳变超窗、UINT64_MAX 回绕边界（test_crypto.cpp）；TLV 畸形输入 fuzz 风格用例——头截断、长度溢出、零长度、畸形定长字段、未知 node_id 引用、穷举单字节翻转 + 逐长度截断（test_proto.cpp）。ctest 7 项全绿、零警告。
+  - 批量收发（改进 15）：UDP 收包 `recvmmsg`（每 epoll 唤醒最多 32 包）、发送攒批 `sendmmsg`（`UdpSendQueue` 周期末一次刷出）、TUN 读保持 read 循环榨干（见 §8 并发模型）。loopback 基准（tests/bench_mmsg.cpp，200k 包 × 1200B）：收发系统调用均降为 1/32，接收吞吐 +约 30%，发送吞吐持平无回归。docker 全量回归通过。
 
 每个里程碑都保持可运行、可演示。
 
