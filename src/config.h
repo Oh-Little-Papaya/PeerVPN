@@ -14,8 +14,9 @@ struct Config {
     Role role;
 
     // supernode
-    std::string listen = "0.0.0.0:9000";   // UDP 监听地址
+    std::string listen = "0.0.0.0:9000";   // UDP 监听地址（支持 IPv6，如 [::]:9000）
     std::string pool = "10.0.0.0/24";      // 虚拟 IP 地址池
+    std::string pool_v6;                   // v6 虚拟地址池（如 fd00:10::/64；空 = 纯 v4，改进 16）
 
     // edge
     std::vector<std::string> supernodes;   // supernode 地址列表（可多个，M7 容灾）

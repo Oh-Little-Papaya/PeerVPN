@@ -26,7 +26,7 @@ double drain(int fd, UdpBatchBuf& batch, size_t want) {
     size_t got = 0;
     while (got < want) {
         if (old_style) {
-            sockaddr_in from{};
+            sockaddr_storage from{};
             ssize_t n = udp_recv(fd, buf, sizeof(buf), from);
             if (n > 0) got++;
         } else {
@@ -39,7 +39,7 @@ double drain(int fd, UdpBatchBuf& batch, size_t want) {
 
 // 跑一种收发方式：每轮发 kChunk 包再收 kChunk 包，返回 (发送耗时, 接收耗时)
 template <bool old_style>
-std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_in& dst,
+std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
                               const std::vector<uint8_t>& pkt) {
     UdpSendQueue q;
     UdpBatchBuf batch;
@@ -72,7 +72,7 @@ int main() {
     setsockopt(rx_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     int tx_fd = udp_socket_bind(make_addr(0x7f000001, 0));
 
-    sockaddr_in dst{};
+    sockaddr_storage dst{};
     socklen_t dlen = sizeof(dst);
     if (getsockname(rx_fd, reinterpret_cast<sockaddr*>(&dst), &dlen) < 0) {
         std::perror("getsockname");

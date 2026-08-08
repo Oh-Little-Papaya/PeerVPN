@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <netinet/in.h>
+#include <sys/socket.h>
 #include <vector>
 
 #include "crypto.h"
@@ -45,25 +46,26 @@ struct PeerPath {
 struct Peer {
     NodeId id{};
     uint32_t vip = 0;
-    sockaddr_in addr{};
+    sockaddr_storage addr{};  // 真实 UDP 地址（v4 为 AF_INET，v6 为 AF_INET6；改进 16）
     Ed25519Pk pk{};  // 长期 Ed25519 公钥（经 REGISTER 上报 / REGISTER_ACK 下发）
     std::chrono::steady_clock::time_point last_seen{};
     PeerSession session{};  // edge 侧使用；supernode 不建会话
     PeerPath path{};        // edge 侧打洞状态；supernode 不用
     // 打洞候选地址（改进 6）：addr（supernode 观察到的映射地址）置顶 + edge 上报的
-    // 局域网地址等，去重限量（merge_candidate_addrs）。edge 打洞并行尝试；supernode 注册表同样记录
-    std::vector<sockaddr_in> cand_addrs;
+    // 局域网地址等（v4/v6 均可，改进 16），去重限量（merge_candidate_addrs）。
+    // edge 打洞并行尝试；supernode 注册表同样记录
+    std::vector<sockaddr_storage> cand_addrs;
 };
 
 class PeerTable {
 public:
-    void upsert(const NodeId& id, uint32_t vip, const sockaddr_in& addr, const Ed25519Pk& pk);
+    void upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr, const Ed25519Pk& pk);
     Peer* find_by_id(const NodeId& id);
     const Peer* find_by_id(const NodeId& id) const;
     Peer* find_by_vip(uint32_t vip);
     const Peer* find_by_vip(uint32_t vip) const;
     // 按真实 UDP 地址找 peer（识别"包是经某个已知 peer 转发的"）；无则 nullptr
-    const Peer* find_by_addr(const sockaddr_in& addr) const;
+    const Peer* find_by_addr(const sockaddr_storage& addr) const;
     // 可变遍历（edge 的打洞 tick 用）
     template <typename F>
     void for_each(F&& f) {
@@ -83,14 +85,14 @@ private:
 
 // 改进 4：中继源端认证——src 必须已注册，且其注册 UDP 地址 == 包来源地址
 // （防伪造外层头部注入定向垃圾流量；supernode 中继转发前调用）
-bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_in& from);
+bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_storage& from);
 
 // 改进 6：候选地址数量上限（supernode 注册表与 edge 打洞共用）
 constexpr size_t kMaxCandidateAddrs = 8;
 
-// 候选地址合并（改进 6）：primary 置顶，随后并入 extra，按 (IP,port) 去重，截断到上限
-std::vector<sockaddr_in> merge_candidate_addrs(const sockaddr_in& primary,
-                                               const std::vector<sockaddr_in>& extra);
+// 候选地址合并（改进 6）：primary 置顶，随后并入 extra，按 (family,IP,port) 去重，截断到上限
+std::vector<sockaddr_storage> merge_candidate_addrs(
+    const sockaddr_storage& primary, const std::vector<sockaddr_storage>& extra);
 
 // 改进 5：对称/受限 NAT 端口预测喷扫的参数与端口生成。
 // 思路：打洞期间本端源端口固定（同一 UDP socket，Linux MASQUERADE 下出向端口不变），

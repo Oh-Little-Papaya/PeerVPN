@@ -1,8 +1,24 @@
 #include "peer.h"
 
+#include <arpa/inet.h>
+
+#include "transport.h"  // addr_equal
+
 namespace pvpn {
 
-void PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_in& addr,
+namespace {
+// 地址是否是无效占位（0.0.0.0 / ::）：候选合并时跳过
+bool addr_is_unspecified(const sockaddr_storage& a) {
+    if (a.ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&a);
+        return IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr);
+    }
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&a);
+    return sin->sin_addr.s_addr == 0;
+}
+} // namespace
+
+void PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr,
                        const Ed25519Pk& pk) {
     Peer& p = peers_[id];
     p.id = id;
@@ -31,23 +47,20 @@ Peer* PeerTable::find_by_vip(uint32_t vip) {
 }
 
 const Peer* PeerTable::find_by_vip(uint32_t vip) const {
-    for (const auto& [id, p] : peers_) {
+    for (auto& [id, p] : peers_) {
         (void)id;
         if (p.vip == vip) return &p;
     }
     return nullptr;
 }
 
-const Peer* PeerTable::find_by_addr(const sockaddr_in& addr) const {
-    for (const auto& [id, p] : peers_) {
+const Peer* PeerTable::find_by_addr(const sockaddr_storage& addr) const {
+    for (auto& [id, p] : peers_) {
         (void)id;
-        if (p.addr.sin_addr.s_addr == addr.sin_addr.s_addr &&
-            p.addr.sin_port == addr.sin_port)
-            return &p;
+        if (addr_equal(p.addr, addr)) return &p;
         // 候选地址同样算"已知 peer 的地址"（改进 6）：来自这些地址的包不是第三方转发
         for (const auto& c : p.cand_addrs) {
-            if (c.sin_addr.s_addr == addr.sin_addr.s_addr && c.sin_port == addr.sin_port)
-                return &p;
+            if (addr_equal(c, addr)) return &p;
         }
     }
     return nullptr;
@@ -77,28 +90,27 @@ std::vector<Peer> PeerTable::list() const {
     return out;
 }
 
-bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_in& from) {
+bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_storage& from) {
     const Peer* p = peers.find_by_id(src);
     if (p == nullptr) return false;  // 未注册的 node_id
     // 发给 supernode 的中继包永远来自 edge 与 supernode 的注册通道：
     // 注册表里的地址必须与包来源地址一致（打洞后 peer 间地址变化不影响这条通道）
-    return p->addr.sin_addr.s_addr == from.sin_addr.s_addr &&
-           p->addr.sin_port == from.sin_port;
+    return addr_equal(p->addr, from);
 }
 
-std::vector<sockaddr_in> merge_candidate_addrs(const sockaddr_in& primary,
-                                               const std::vector<sockaddr_in>& extra) {
-    std::vector<sockaddr_in> out;
-    auto dup = [&](const sockaddr_in& a) {
+std::vector<sockaddr_storage> merge_candidate_addrs(
+    const sockaddr_storage& primary, const std::vector<sockaddr_storage>& extra) {
+    std::vector<sockaddr_storage> out;
+    auto dup = [&](const sockaddr_storage& a) {
         for (const auto& b : out) {
-            if (a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port) return true;
+            if (addr_equal(a, b)) return true;
         }
         return false;
     };
     out.push_back(primary);  // 观察/锁定地址置顶
     for (const auto& a : extra) {
         if (out.size() >= kMaxCandidateAddrs) break;
-        if (a.sin_addr.s_addr == 0) continue;  // 跳过 0.0.0.0 之类的无效地址
+        if (addr_is_unspecified(a)) continue;  // 跳过 0.0.0.0 / :: 之类的无效地址
         if (!dup(a)) out.push_back(a);
     }
     return out;

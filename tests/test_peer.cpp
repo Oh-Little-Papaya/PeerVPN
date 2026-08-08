@@ -6,19 +6,21 @@
 #include <set>
 
 #include "../src/peer.h"
+#include "../src/transport.h"
 
 using namespace pvpn;
 
-static sockaddr_in test_addr(const char* ip, uint16_t port) {
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(port);
-    assert(inet_pton(AF_INET, ip, &a.sin_addr) == 1);
-    return a;
+static sockaddr_storage test_addr(const char* ip, uint16_t port) {
+    uint32_t v4 = 0;
+    assert(ip_from_string(ip, v4));
+    return make_addr(v4, port);
 }
 
-static bool addr_eq(const sockaddr_in& a, const sockaddr_in& b) {
-    return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+// v6 地址（改进 16：候选地址支持 v6）
+static sockaddr_storage test_addr6(const char* ip, uint16_t port) {
+    std::array<uint8_t, 16> v6{};
+    assert(ip6_from_string(ip, v6));
+    return make_addr6(v6, port);
 }
 
 // 改进 6：候选地址合并——primary 置顶、去重、上限
@@ -30,33 +32,45 @@ static void test_merge_candidate_addrs() {
     // 基本合并：primary 置顶，extra 按序追加
     auto m = merge_candidate_addrs(pub, {lan1, lan2});
     assert(m.size() == 3);
-    assert(addr_eq(m[0], pub));
-    assert(addr_eq(m[1], lan1));
-    assert(addr_eq(m[2], lan2));
+    assert(addr_equal(m[0], pub));
+    assert(addr_equal(m[1], lan1));
+    assert(addr_equal(m[2], lan2));
 
     // 去重：extra 与 primary 相同、extra 内部重复都只保留一份
     m = merge_candidate_addrs(pub, {pub, lan1, lan1});
     assert(m.size() == 2);
-    assert(addr_eq(m[0], pub));
-    assert(addr_eq(m[1], lan1));
+    assert(addr_equal(m[0], pub));
+    assert(addr_equal(m[1], lan1));
 
     // 无效地址（0.0.0.0）跳过
     m = merge_candidate_addrs(pub, {test_addr("0.0.0.0", 40000), lan1});
     assert(m.size() == 2);
-    assert(addr_eq(m[1], lan1));
+    assert(addr_equal(m[1], lan1));
 
     // 上限：超出 kMaxCandidateAddrs 的候选被截断
-    std::vector<sockaddr_in> many;
+    std::vector<sockaddr_storage> many;
     for (size_t i = 0; i < kMaxCandidateAddrs + 5; i++)
         many.push_back(test_addr("192.168.3.11", static_cast<uint16_t>(50000 + i)));
     m = merge_candidate_addrs(pub, many);
     assert(m.size() == kMaxCandidateAddrs);
-    assert(addr_eq(m[0], pub));
+    assert(addr_equal(m[0], pub));
 
     // 无 extra：只剩 primary
     m = merge_candidate_addrs(pub, {});
     assert(m.size() == 1);
-    assert(addr_eq(m[0], pub));
+    assert(addr_equal(m[0], pub));
+
+    // 改进 16：v6 候选地址参与合并（v4/v6 混合、各自去重；:: 为无效地址被跳过）
+    auto pub6 = test_addr6("2001:db8::5", 40000);
+    auto lan6 = test_addr6("fd00:1::11", 40000);
+    m = merge_candidate_addrs(pub6, {lan6, lan6, lan1, test_addr6("::", 40000)});
+    assert(m.size() == 3);
+    assert(addr_equal(m[0], pub6));
+    assert(addr_equal(m[1], lan6));
+    assert(addr_equal(m[2], lan1));
+    // v4/v6 不同 family 即使端口相同也不算重复
+    m = merge_candidate_addrs(pub, {pub6});
+    assert(m.size() == 2);
 }
 
 // 改进 5：喷扫端口生成——round 0 为 base 附近窗口，后续轮确定性伪随机
@@ -154,7 +168,7 @@ static void test_peer_lookup() {
     // 按 node_id 查（PEER_QUERY 的 NODE_ID 分支）
     const Peer* p = peers.find_by_id(id);
     assert(p != nullptr && p->vip == 0x0a000007);
-    assert(p->addr.sin_addr.s_addr == addr.sin_addr.s_addr);
+    assert(addr_equal(p->addr, addr));
     // 按 vip 查（PEER_QUERY 的 VIRTUAL_IP 分支）
     const Peer* q = peers.find_by_vip(0x0a000007);
     assert(q != nullptr && q->id == id);
@@ -182,6 +196,64 @@ static void test_relay_source_ok_candidates() {
     assert(!relay_source_ok(peers, id, lan));   // 候选地址：拒绝（不是注册通道）
 }
 
+// 改进 16：地址字符串解析——v4 "ip:port" 与 v6 "[ip]:port" 两种格式、往返与非法输入
+static void test_parse_addr_v6() {
+    sockaddr_storage a{};
+    assert(parse_addr("1.2.3.4:9000", a));
+    assert(!addr_is_v6(a) && addr_port(a) == 9000);
+    assert(addr_to_string(a) == "1.2.3.4:9000");
+
+    assert(parse_addr("[::]:9000", a));
+    assert(addr_is_v6(a) && addr_port(a) == 9000);
+    assert(addr_to_string(a) == "[::]:9000");
+
+    assert(parse_addr("[2001:db8::1]:9000", a));
+    assert(addr_is_v6(a));
+    assert(addr_to_string(a) == "[2001:db8::1]:9000");
+    // 与 make_addr6 构造的同一地址相等
+    std::array<uint8_t, 16> v6{};
+    assert(ip6_from_string("2001:db8::1", v6));
+    assert(addr_equal(a, make_addr6(v6, 9000)));
+
+    // 非法输入全部拒绝
+    assert(!parse_addr("2001:db8::1:9000", a));   // 不带方括号无法区分端口
+    assert(!parse_addr("[2001:db8::1]", a));      // 缺端口
+    assert(!parse_addr("[2001:db8::1]:99999", a));
+    assert(!parse_addr("1.2.3.4:0x10", a));
+    assert(!parse_addr("", a));
+
+    // AddrCand 互转往返（v4/v6）
+    auto c4 = addr_to_cand(make_addr(0x0a000002, 40000));
+    assert(!c4.is_v6 && c4.port == 40000);
+    assert(addr_equal(addr_from_cand(c4), make_addr(0x0a000002, 40000)));
+    auto c6 = addr_to_cand(make_addr6(v6, 40000));
+    assert(c6.is_v6 && c6.port == 40000);
+    assert(addr_equal(addr_from_cand(c6), make_addr6(v6, 40000)));
+}
+
+// 改进 16：v6 路由查找——TUN 读出 v6 包后按低 32 位反推 v4 vip，走既有 find_by_vip 索引
+static void test_v6_route_lookup() {
+    PeerTable peers;
+    NodeId id{};
+    for (size_t i = 0; i < id.size(); i++) id[i] = static_cast<uint8_t>(0xe0 + i);
+    Ed25519Pk pk{};
+    peers.upsert(id, 0x0a000203, test_addr("203.0.113.30", 40000), pk);  // vip = 10.0.2.3
+
+    std::array<uint8_t, 16> pool{};
+    assert(ip6_from_string("fd00:10::", pool));
+    pool = ip6_mask_prefix(pool, 64);
+    // peer 的 v6 虚拟地址 -> 低 32 位 -> v4 vip -> find_by_vip 命中同一 peer
+    auto vip6 = vip6_from_vip4(pool, 0x0a000203);
+    assert(ip6_in_pool(vip6, pool, 64));
+    uint32_t vip4 = vip4_from_vip6(vip6);
+    const Peer* p = peers.find_by_vip(vip4);
+    assert(p != nullptr && p->id == id);
+    // 池外 v6 地址（出访流量）不做 vip 反查——调用方按出口节点处理
+    std::array<uint8_t, 16> ext{};
+    assert(ip6_from_string("2001:db8::1", ext));
+    assert(!ip6_in_pool(ext, pool, 64));
+}
+
 int main() {
     test_merge_candidate_addrs();
     test_spray_ports();
@@ -189,6 +261,8 @@ int main() {
     test_peer_expire();
     test_peer_lookup();
     test_relay_source_ok_candidates();
+    test_parse_addr_v6();
+    test_v6_route_lookup();
     std::printf("all peer tests passed\n");
     return 0;
 }

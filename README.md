@@ -13,6 +13,8 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **多跳路由**：签名距离矢量路由交换（ROUTE_UPDATE，毫秒级时间戳防重放 + **毒化逆转**（下一跳为接收方的路由以跳数=16 回告）+ **失效立即触发不可达通告**），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
 - **出口节点（exit node）**：节点可宣告为出口（带**连通性自测**：周期 TCP 探测 `--exit-probe` 目标，连续失败自动撤回宣告、恢复自动重新宣告）；其他节点自动选择出口（跳数优先——多路径通告按出口节点分别记录取最优，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
+- **IPv6 underlay**：节点间 UDP 通道支持 IPv6——双栈 socket（`IPV6_V6ONLY=0`）同端口收发 v4/v6；supernode `--listen '[::]:9000'`，edge `--supernode '[2001:db8::1]:9000'`（v6 字面量必须带方括号）；候选地址 TLV 支持 v6（ADDR6/PEER_ENTRY6/PEER_ADDRS6），打洞/中继/漫游在 v6 下自然工作（v6 无 NAT，不做端口喷扫）。内部 v4 地址一律保持 AF_INET 表示（v4-mapped 只在 socket 收发边界转换），v4 行为零变化。
+- **IPv6 overlay（可选）**：supernode `--pool-v6 fd00:10::/64` 配置 v6 虚拟网段（不配则纯 v4 行为不变）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生，复用 v4 绑定，无额外分配状态），随 REGISTER_ACK（POOL_CIDR6 TLV）下发；TUN 用 `ip -6 addr add` 配置（v6 配置失败只告警退化为纯 v4）。数据面按 v6 目的地址低 32 位反查 peer；exit node 支持 v6 出访（ip6tables NAT66 + v6 策略路由，best effort）。
 - **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
 - **批量收发**：UDP 收包用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包）、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/32；TUN 读保持非阻塞 read 循环榨干。loopback 基准（200k 包 × 1200B）：接收吞吐 +约 30%，发送持平无回归。
 
@@ -35,9 +37,12 @@ ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状�
 # 1. supernode（公网机器）：监听 9000，地址池 10.0.0.0/24（整个 VPN 网段以它为准，可换成
 #    其他私网段如 10.99.0.0/16；绑定持久化在 <data-dir>/bindings，重启不丢）
 peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
+#   IPv6 监听（双栈，v4/v6 同端口）：--listen '[::]:9000'
+#   可选 v6 虚拟网段（ULA，前缀需 <= /96）：--pool-v6 fd00:10::/64
 
-# 2. 普通节点（可配多个 supernode 容灾）
+# 2. 普通节点（可配多个 supernode 容灾；supernode 地址支持 v6，需带方括号）
 peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
+peervpn edge --supernode '[2001:db8::1]:9000' --tun pvpn0 --data-dir /var/lib/peervpn
 
 # 3. 出口节点（需要能通外网 + 系统有 iptables；容器内需 --sysctl net.ipv4.ip_forward=1）
 peervpn edge --supernode 1.2.3.4:9000 --exit-node
@@ -103,6 +108,8 @@ ALL TESTS PASSED
 | `m10` | 出口连通性自测：断开 exit 的"外网"后探测失败、主动撤回宣告（A 侧出口消失、ping 失败）；恢复后重新宣告、A 重新选中 |
 | `m11` | VPN 网段可配置（改进 12）：`--pool 10.99.0.0/16` 下断言 TUN 前缀、ip rule、MASQUERADE 均为下发网段，直连 ping + 出口出访跑通 |
 | `m12` | supernode 绑定持久化（改进 13）：重启 SN 容器后绑定保留（新 edge 拿不到已绑定 IP），edge 重启拿回同一 vip |
+| `m13` | IPv6 underlay（改进 16）：SN 监听 `[::]`，edge 用 v6 地址注册；注册来源/直连锁定均为 v6 地址（日志断言），ping 通 v4 虚拟 IP 证明 v6 传输通道端到端工作，SN 0 DATA 中继 |
+| `m14` | IPv6 overlay（改进 16）：`--pool-v6 fd00:14::/64`，TUN 派生 v6 虚拟地址（前缀 \| v4 vip 低 32 位，断言派生结果）；edge 间 ping6 虚拟 v6 地址（underlay 故意走 v4）；v6 出访经出口节点（ping6 出口节点 eth0 v6 地址 + NAT66 转发日志断言） |
 
 ## 已知限制
 
@@ -112,3 +119,4 @@ ALL TESTS PASSED
 - supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。
+- IPv6：underlay（节点间 UDP 通道）v4/v6 双栈支持；v6 打洞假设无 NAT（不做端口预测喷扫，NAT66 环境未验证）。overlay 的 v6 出访为 best effort（NAT66 依赖系统 ip6tables；v6 转发/策略路由配置失败只告警退化为纯 v4）；v6 出访仅端到端验证过"目的为出口节点自身 v6 地址"的路径（m14），经第三台主机的完整 NAT66 转发未做端到端验证。v6 虚拟地址派生要求池前缀 ≤ /96。

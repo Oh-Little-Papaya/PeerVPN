@@ -80,4 +80,17 @@ void tun_config_addr(const std::string& name, uint32_t vip_host_order, int prefi
         ip_to_string(vip_host_order).c_str(), prefix_len);
 }
 
+// v6 地址 ioctl 配置不了（SIOCSIFADDR 仅 v4），用系统 `ip -6 addr add`（README 本就声明
+// 生产依赖 ip 命令）。先删后加保证幂等（重复注册/重配不残留旧地址）。
+void tun_config_addr6(const std::string& name, const std::array<uint8_t, 16>& vip6,
+                      int prefix_len) {
+    std::string addr = ip6_to_string(vip6) + "/" + std::to_string(prefix_len);
+    std::string del = "ip -6 addr del " + addr + " dev " + name + " 2>/dev/null";
+    std::string add = "ip -6 addr add " + addr + " dev " + name;
+    std::system(del.c_str());  // best effort：不存在时失败属正常
+    if (std::system(add.c_str()) != 0)
+        throw std::runtime_error("tun_config_addr6: 'ip -6 addr add' failed（需要 ip 命令）");
+    log(LogLevel::Info, "tun %s configured: %s (ip -6)", name.c_str(), addr.c_str());
+}
+
 } // namespace pvpn

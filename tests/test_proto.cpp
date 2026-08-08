@@ -15,6 +15,26 @@ static NodeId make_id(uint8_t seed) {
     return id;
 }
 
+// v4 候选地址（ip 主机序）
+static AddrCand cand4(uint32_t ip_host, uint16_t port) {
+    AddrCand c;
+    c.port = port;
+    uint32_t be = htonl(ip_host);
+    std::memcpy(c.ip.data(), &be, 4);
+    return c;
+}
+
+// v6 候选地址（字符串字面量）
+static AddrCand cand6(const char* ip, uint16_t port) {
+    AddrCand c;
+    c.is_v6 = true;
+    c.port = port;
+    bool ok = ip6_from_string(ip, c.ip);
+    assert(ok);
+    (void)ok;
+    return c;
+}
+
 static void test_header_roundtrip() {
     Header h;
     h.type = kMsgData;
@@ -54,19 +74,21 @@ static void test_register_roundtrip() {
     assert(!want.has_value());
     assert(addrs.empty());
 
-    // 带 WANT_IP + 两个局域网候选地址（改进 6）
+    // 带 WANT_IP + 两个局域网候选地址（改进 6）+ 一个 v6 候选地址（改进 16）
     uint32_t vip, lan1, lan2;
     assert(ip_from_string("10.0.0.42", vip));
     assert(ip_from_string("192.168.1.11", lan1));
     assert(ip_from_string("192.168.2.11", lan2));
-    auto p2 = build_register(id, pk, vip, {{lan1, 40000}, {lan2, 40000}});
+    auto p2 = build_register(id, pk, vip,
+                             {cand4(lan1, 40000), cand4(lan2, 40000), cand6("fd00:1::11", 40000)});
     assert(parse_register(p2.data(), p2.size(), id2, pk2, want, addrs));
     assert(id2 == id);
     assert(pk2 == pk);
     assert(want.has_value() && *want == vip);
-    assert(addrs.size() == 2);
-    assert(addrs[0].ip == lan1 && addrs[0].port == 40000);
-    assert(addrs[1].ip == lan2 && addrs[1].port == 40000);
+    assert(addrs.size() == 3);
+    assert(addrs[0] == cand4(lan1, 40000));
+    assert(addrs[1] == cand4(lan2, 40000));
+    assert(addrs[2] == cand6("fd00:1::11", 40000));  // v6 候选经 ADDR6 TLV 往返
 
     // 空 payload 必须失败
     assert(!parse_register(p1.data(), 0, id2, pk2, want, addrs));
@@ -86,46 +108,68 @@ static void test_register_ack_roundtrip() {
     PeerInfo a;
     a.node_id = make_id(0x11);
     a.vip = vip;
-    a.ip = ip1;
-    a.port = 9000;
+    a.addr = cand4(ip1, 9000);
     for (size_t i = 0; i < a.pk.size(); i++) a.pk[i] = static_cast<uint8_t>(0x40 + i);
-    // 改进 6：peer a 附带两个额外候选地址（局域网地址）
+    // 改进 6/16：peer a 附带额外候选地址（v4 局域网地址 + v6 地址）
     uint32_t lan;
     assert(ip_from_string("192.168.9.11", lan));
-    a.addrs = {{lan, 9000}, {ip2, 12345}};
+    a.addrs = {cand4(lan, 9000), cand4(ip2, 12345), cand6("fd00:1::12", 23456)};
     PeerInfo b;
     b.node_id = make_id(0x22);
     b.vip = vip + 1;
-    b.ip = ip2;
-    b.port = 54321;
+    b.addr = cand4(ip2, 54321);
     for (size_t i = 0; i < b.pk.size(); i++) b.pk[i] = static_cast<uint8_t>(0x60 + i);
+    // 改进 16：peer c 的主地址是 v6（经 PEER_ENTRY6 TLV 往返）
+    PeerInfo c;
+    c.node_id = make_id(0x33);
+    c.vip = vip + 2;
+    c.addr = cand6("fd00:1::13", 9000);
+    for (size_t i = 0; i < c.pk.size(); i++) c.pk[i] = static_cast<uint8_t>(0x50 + i);
     peers.push_back(a);
     peers.push_back(b);
+    peers.push_back(c);
 
-    // 改进 12：ACK 携带地址池网段（非默认网段 + 非 /24 前缀）
+    // 改进 12：ACK 携带地址池网段（非默认网段 + 非 /24 前缀）；
+    // 改进 16：ACK 携带 v6 地址池（POOL_CIDR6）
     uint32_t pool_net;
     assert(ip_from_string("10.99.0.0", pool_net));
-    auto payload = build_register_ack(vip, sn_pk, pool_net, 16, peers);
+    PoolV6 pool6;
+    assert(ip6_from_string("fd00:10::", pool6.prefix));
+    pool6.len = 64;
+    auto payload = build_register_ack(vip, sn_pk, pool_net, 16, pool6, peers);
 
     uint32_t vip2 = 0;
     Ed25519Pk sn_pk2{};
     uint32_t pool_net2 = 0;
     uint8_t pool_prefix2 = 0;
+    std::optional<PoolV6> pool6_2;
     std::vector<PeerInfo> peers2;
     assert(parse_register_ack(payload.data(), payload.size(), vip2, sn_pk2, pool_net2,
-                              pool_prefix2, peers2));
+                              pool_prefix2, pool6_2, peers2));
     assert(vip2 == vip);
     assert(sn_pk2 == sn_pk);
     assert(pool_net2 == pool_net && pool_prefix2 == 16);  // 网段随 ACK 往返
-    assert(peers2.size() == 2);
-    assert(peers2[0].node_id == a.node_id && peers2[0].vip == a.vip && peers2[0].ip == a.ip &&
-           peers2[0].port == a.port && peers2[0].pk == a.pk);
-    assert(peers2[0].addrs.size() == 2);
-    assert(peers2[0].addrs[0].ip == lan && peers2[0].addrs[0].port == 9000);
-    assert(peers2[0].addrs[1].ip == ip2 && peers2[0].addrs[1].port == 12345);
-    assert(peers2[1].node_id == b.node_id && peers2[1].vip == b.vip && peers2[1].ip == b.ip &&
-           peers2[1].port == b.port && peers2[1].pk == b.pk);
+    assert(pool6_2.has_value() && pool6_2->len == 64 &&   // v6 池随 ACK 往返
+           pool6_2->prefix == pool6.prefix);
+    assert(peers2.size() == 3);
+    assert(peers2[0].node_id == a.node_id && peers2[0].vip == a.vip &&
+           peers2[0].addr == a.addr && peers2[0].pk == a.pk);
+    assert(peers2[0].addrs.size() == 3);
+    assert(peers2[0].addrs[0] == cand4(lan, 9000));
+    assert(peers2[0].addrs[1] == cand4(ip2, 12345));
+    assert(peers2[0].addrs[2] == cand6("fd00:1::12", 23456));
+    assert(peers2[1].node_id == b.node_id && peers2[1].vip == b.vip &&
+           peers2[1].addr == b.addr && peers2[1].pk == b.pk);
     assert(peers2[1].addrs.empty());  // b 无候选地址
+    assert(peers2[2].node_id == c.node_id && peers2[2].vip == c.vip &&
+           peers2[2].addr == c.addr && peers2[2].pk == c.pk);
+
+    // 不带 v6 池（旧行为）：pool6 解析结果为空
+    auto payload4 = build_register_ack(vip, sn_pk, pool_net, 16, std::nullopt, peers);
+    pool6_2.reset();
+    assert(parse_register_ack(payload4.data(), payload4.size(), vip2, sn_pk2, pool_net2,
+                              pool_prefix2, pool6_2, peers2));
+    assert(!pool6_2.has_value());
 }
 
 static void test_tlv_reader_robustness() {
@@ -194,20 +238,18 @@ static void test_peer_query_info_roundtrip() {
     p.vip = vip;
     uint32_t ip;
     assert(ip_from_string("172.31.0.11", ip));
-    p.ip = ip;
-    p.port = 40000;
+    p.addr = cand4(ip, 40000);
     for (size_t i = 0; i < p.pk.size(); i++) p.pk[i] = static_cast<uint8_t>(0x50 + i);
     uint32_t lan;
     assert(ip_from_string("192.168.7.11", lan));
-    p.addrs = {{lan, 40000}};
+    p.addrs = {cand4(lan, 40000)};
     auto i1 = build_peer_info(sn_pk, {p});
     assert(parse_peer_info(i1.data(), i1.size(), sn_pk2, out));
     assert(sn_pk2 == sn_pk);
     assert(out.size() == 1);
-    assert(out[0].node_id == p.node_id && out[0].vip == p.vip && out[0].ip == p.ip &&
-           out[0].port == p.port && out[0].pk == p.pk);
-    assert(out[0].addrs.size() == 1 && out[0].addrs[0].ip == lan &&
-           out[0].addrs[0].port == 40000);
+    assert(out[0].node_id == p.node_id && out[0].vip == p.vip && out[0].addr == p.addr &&
+           out[0].pk == p.pk);
+    assert(out[0].addrs.size() == 1 && out[0].addrs[0] == cand4(lan, 40000));
 }
 
 // TLV 畸形输入鲁棒性（改进 14，fuzz 风格手写用例）：截断、长度溢出、零长度、
@@ -257,9 +299,10 @@ static void test_tlv_malformed() {
         uint32_t vip = 0, pool_net = 0;
         uint8_t pool_prefix = 0;
         Ed25519Pk sn_pk{};
+        std::optional<PoolV6> pool6;
         std::vector<PeerInfo> peers;
         assert(parse_register_ack(buf.data(), buf.size(), vip, sn_pk, pool_net, pool_prefix,
-                                  peers));
+                                  pool6, peers));
         assert(vip == 0x0a000003);
         assert(peers.empty());  // 畸形条目不得半解析出垃圾
     }
@@ -272,8 +315,7 @@ static void test_tlv_malformed() {
         PeerInfo p;
         p.node_id = id;
         p.vip = vip;
-        p.ip = ip;
-        p.port = 9000;
+        p.addr = cand4(ip, 9000);
         Ed25519Pk sn_pk{};
         sn_pk[0] = 0x66;
         auto buf = build_peer_info(sn_pk, {p});
@@ -290,7 +332,7 @@ static void test_tlv_malformed() {
         append_tlv(kTagPeerAddrs, odd_addrs, sizeof(odd_addrs));
         // 引用未知 node_id 的合法形状 PEER_ADDRS
         TlvWriter w2;
-        w2.put_peer_addrs(make_id(0x99), {{ip, 1234}});
+        w2.put_peer_addrs(make_id(0x99), {cand4(ip, 1234)});
         const auto& extra = w2.buf();
         buf.insert(buf.end(), extra.begin(), extra.end());
         Ed25519Pk sn_pk2{};
@@ -324,27 +366,31 @@ static void test_tlv_malformed() {
         PeerInfo p;
         p.node_id = id;
         p.vip = vip;
-        p.ip = ip;
-        p.port = 9000;
-        p.addrs = {{lan, 9000}};
+        p.addr = cand4(ip, 9000);
+        p.addrs = {cand4(lan, 9000), cand6("fd00:2::21", 9000)};
         Ed25519Pk sn_pk{};
         for (size_t i = 0; i < sn_pk.size(); i++) sn_pk[i] = static_cast<uint8_t>(0x30 + i);
-        auto good = build_register_ack(vip, sn_pk, 0x0a000000, 24, {p});
+        PoolV6 pool6;
+        assert(ip6_from_string("fd00:10::", pool6.prefix));
+        pool6.len = 64;
+        auto good = build_register_ack(vip, sn_pk, 0x0a000000, 24, pool6, {p});
         for (size_t i = 0; i < good.size(); i++) {
             auto bad = good;
             bad[i] ^= 0xff;
             uint32_t v2 = 0, pn = 0;
             uint8_t pp = 0;
             Ed25519Pk pk2{};
+            std::optional<PoolV6> p6;
             std::vector<PeerInfo> ps;
-            parse_register_ack(bad.data(), bad.size(), v2, pk2, pn, pp, ps);  // 结果不论
+            parse_register_ack(bad.data(), bad.size(), v2, pk2, pn, pp, p6, ps);  // 结果不论
         }
         for (size_t l = 0; l <= good.size(); l++) {
             uint32_t v2 = 0, pn = 0;
             uint8_t pp = 0;
             Ed25519Pk pk2{};
+            std::optional<PoolV6> p6;
             std::vector<PeerInfo> ps;
-            parse_register_ack(good.data(), l, v2, pk2, pn, pp, ps);  // 结果不论
+            parse_register_ack(good.data(), l, v2, pk2, pn, pp, p6, ps);  // 结果不论
         }
     }
 }
@@ -368,6 +414,53 @@ static void test_ip_and_id_utils() {
     assert(!node_id_from_hex("0011", id2));
 }
 
+// 改进 16：v6 overlay 地址工具——字符串编解码、前缀掩码、网段包含判断、v6 虚拟地址派生
+static void test_v6_addr_utils() {
+    std::array<uint8_t, 16> ip{};
+    assert(ip6_from_string("fd00:10::1", ip));
+    assert(ip6_to_string(ip) == "fd00:10::1");
+    assert(ip6_from_string("::", ip));
+    assert(ip6_to_string(ip) == "::");
+    assert(!ip6_from_string("not-an-ip6", ip));
+    assert(!ip6_from_string("10.0.0.1", ip));
+
+    // 前缀掩码：/64 保留前 8 字节
+    std::array<uint8_t, 16> a{};
+    assert(ip6_from_string("fd00:10:dead:beef:1111:2222:3333:4444", a));
+    auto m = ip6_mask_prefix(a, 64);
+    assert(ip6_to_string(m) == "fd00:10:dead:beef::");
+    // 非整字节前缀：/68 保留 8.5 字节（第 9 字节高 4 位）
+    m = ip6_mask_prefix(a, 68);
+    assert(m[8] == 0x10 && m[9] == 0);
+    // /0 与 /128 边界
+    std::array<uint8_t, 16> zero6{};
+    assert(ip6_mask_prefix(a, 0) == zero6);
+    assert(ip6_mask_prefix(a, 128) == a);
+
+    // 网段包含判断
+    std::array<uint8_t, 16> pool{};
+    assert(ip6_from_string("fd00:10::", pool));
+    pool = ip6_mask_prefix(pool, 64);
+    std::array<uint8_t, 16> in{}, out{};
+    assert(ip6_from_string("fd00:10::a0a:0203", in));
+    assert(ip6_from_string("fd00:20::1", out));
+    assert(ip6_in_pool(in, pool, 64));
+    assert(!ip6_in_pool(out, pool, 64));
+
+    // v6 虚拟地址派生：池前缀 | v4 vip 低 32 位；vip4 可逆回推（路由查找用）
+    uint32_t vip4;
+    assert(ip_from_string("10.0.2.3", vip4));
+    auto vip6 = vip6_from_vip4(pool, vip4);
+    assert(ip6_to_string(vip6) == "fd00:10::a00:203");
+    assert(vip4_from_vip6(vip6) == vip4);
+    // 不同 v4 vip 派生不同 v6 地址（唯一性）
+    uint32_t vip4b;
+    assert(ip_from_string("10.0.2.4", vip4b));
+    assert(vip6_from_vip4(pool, vip4b) != vip6);
+    // 派生地址落在池内
+    assert(ip6_in_pool(vip6, pool, 64));
+}
+
 int main() {
     test_header_roundtrip();
     test_register_roundtrip();
@@ -376,6 +469,7 @@ int main() {
     test_tlv_reader_robustness();
     test_tlv_malformed();
     test_ip_and_id_utils();
+    test_v6_addr_utils();
     std::printf("all proto tests passed\n");
     return 0;
 }

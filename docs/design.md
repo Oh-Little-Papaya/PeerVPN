@@ -92,7 +92,7 @@
 3. 任一方向收到对方打洞包即认为通道可用（以实测来源地址为准），随后进行加密握手（见 §6）。
 4. 打洞失败（对称 NAT 等情况）→ 退化为经 supernode **中继**转发。中继通道也要加密，supernode 看不到明文。
 
-**多候选地址并行打洞（已实现）**：edge 注册时枚举本机接口，把局域网 IPv4 地址（+ UDP 端口，排除回环与 TUN 网卡）随 REGISTER 上报；supernode 注册表为每个节点维护候选地址集——观察到的注册来源地址置顶 + edge 上报的地址，按 (IP,port) 去重、上限 8 个、每次注册刷新——并随 REGISTER_ACK / PEER_INFO 全量下发（PEER_ADDRS TLV）。edge 打洞期间向**全部候选地址并行**发 PUNCH（同网段时局域网地址往往直接通，免去 NAT 往返）；任一候选地址收到合法包即锁定该地址进入 Direct，Direct 后 keepalive 只发已锁定地址。
+**多候选地址并行打洞（已实现）**：edge 注册时枚举本机接口，把局域网地址（IPv4 + IPv6 全球单播，排除回环/链路本地与 TUN 网卡，改进 16）+ UDP 端口随 REGISTER 上报；supernode 注册表为每个节点维护候选地址集——观察到的注册来源地址置顶 + edge 上报的地址，按 (family,IP,port) 去重、上限 8 个、每次注册刷新——并随 REGISTER_ACK / PEER_INFO 全量下发（PEER_ADDRS/PEER_ADDRS6 TLV）。edge 打洞期间向**全部候选地址并行**发 PUNCH（同网段时局域网地址往往直接通，免去 NAT 往返；v6 候选同理，改进 16）；任一候选地址收到合法包即锁定该地址进入 Direct，Direct 后 keepalive 只发已锁定地址。
 
 **端口预测喷扫（已实现）**：restricted-cone / 顺序分配型对称 NAT 可能把节点的出向映射端口改判成与 supernode 观察值不同的端口（如 conntrack 元组冲突、按目的顺序分配），此时向观察地址打洞永远不通。缓解：打洞期间本端源端口固定（同一 UDP socket，Linux MASQUERADE 下出向端口不变），与普通 PUNCH **并行**向对端观察 IP 的一批预测端口喷扫 PUNCH——round 0 为观察端口 ±1..±32（顺序分配型 NAT 的改判端口通常落在附近），round 1..4 为按 peer 确定性派生的伪随机端口各 64 个（[1024,65535]）；每 200ms 一轮、每轮 64 端口、最多 5 轮（限量避免变成端口扫描器）。对端入向收到任何一个喷扫包即锁定本端真实映射端口，回 PUNCH 即打通。喷扫与普通打洞并行（而非超时后才开始）是有意的：首轮喷扫突发抢在对端 PUNCH 到达前建立 conntrack，晚了会被对端 PUNCH 抢占元组毒化出向端口（确定性输掉竞态）。PEER_INFO 推送触发双方同时进入打洞/喷扫窗口，同时性进一步缓解 conntrack 死锁。
 
@@ -167,6 +167,8 @@
 多候选地址相关 TLV（改进 5/6）：ADDR（tag 3，6B IPv4+port，REGISTER 中重复出现，edge 上报的本机局域网地址）、PEER_ADDRS（tag 12，`node_id(16B) + addr(6B)*n`，REGISTER_ACK / PEER_INFO 中每 peer 的额外候选地址；主地址仍在 PEER_ENTRY 里）。候选地址在 supernode 侧去重、上限 8 个（观察地址置顶），见 §4.2。
 
 网段下发相关 TLV（改进 12）：POOL_CIDR（tag 13，5B = 网段地址 4B 网络序 + 前缀长度 1B），仅出现在 REGISTER_ACK；edge 未收到时回退与 vip 同段的 /24（向后兼容）。
+
+IPv6 相关 TLV（改进 16）：ADDR6（tag 14，18B = IPv6 16B + port 2B，REGISTER 的 v6 候选地址）、PEER_ENTRY6（tag 15，70B = node_id + vip + ip6(16B) + port + pk，主地址为 v6 的 peer 条目；主地址 v4 仍走 PEER_ENTRY）、PEER_ADDRS6（tag 16，node_id + addr6(18B)*n，v6 候选地址；v4/v6 候选按 family 分组各自成 TLV）、POOL_CIDR6（tag 17，17B = v6 池前缀 16B + 前缀长度 1B，仅 REGISTER_ACK，配了 --pool-v6 才下发）。peer 主地址/候选地址统一抽象为 AddrCand（is_v6 + 16B 网络序 IP + 主机序 port），v4 编码保持原 6B/58B 线格式不变。
 
 数据消息：
 
@@ -262,6 +264,9 @@ PeerVPN/
 - **M12 工程质量**：单测扩充 + 批量收发。✅ 已完成
   - 单元测试扩充（改进 14）：edge 核心状态机的可测纯逻辑抽出——打洞 tick 决策抽为 `punch_tick`（peer.*，状态迁移/计时复位就地完成，返回收发动作，edge 只负责日志/毒化/收发），出口选择比较抽为 `select_best_exit`（routing.*，跳数/RTT/node_id 优先级与确定性）；新 tests/test_edge.cpp 覆盖两者。补齐：supernode 注册过期（60s）、PEER_QUERY 双索引查找、中继源端认证的候选地址边界（test_peer.cpp）；防重放窗口死角——超大起始值、0 起步、满窗口、跳变恰好 64、跳变超窗、UINT64_MAX 回绕边界（test_crypto.cpp）；TLV 畸形输入 fuzz 风格用例——头截断、长度溢出、零长度、畸形定长字段、未知 node_id 引用、穷举单字节翻转 + 逐长度截断（test_proto.cpp）。ctest 7 项全绿、零警告。
   - 批量收发（改进 15）：UDP 收包 `recvmmsg`（每 epoll 唤醒最多 32 包）、发送攒批 `sendmmsg`（`UdpSendQueue` 周期末一次刷出）、TUN 读保持 read 循环榨干（见 §8 并发模型）。loopback 基准（tests/bench_mmsg.cpp，200k 包 × 1200B）：收发系统调用均降为 1/32，接收吞吐 +约 30%，发送吞吐持平无回归。docker 全量回归通过。
+- **M13 IPv6**：v6 underlay（节点间 UDP 通道）+ v6 overlay（虚拟网段）。✅ 已完成
+  - v6 underlay（改进 16 维度 A）：地址结构从 sockaddr_in 泛化为 sockaddr_storage；**单个 AF_INET6 双栈 socket**（IPV6_V6ONLY=0）同端口收发 v4/v6——v4-mapped 地址只在 socket 收发边界转换（收包规范化回 AF_INET、发包按需转 mapped），内部表示不出现 mapped 形式，v4 路径零变化；内核无 IPv6 时回退 AF_INET socket。supernode `--listen '[::]:9000'`、edge `--supernode '[2001:db8::1]:9000'`（v6 字面量必须带方括号消歧）。候选地址 TLV 支持 v6（ADDR6/PEER_ENTRY6/PEER_ADDRS6，见 §7），打洞/中继/漫游/TOFU 逻辑 family 无关自然成立；v6 无 NAT 故不对 v6 peer 做端口预测喷扫。docker m13：全 v6 underlay 注册 + ping 通 v4 虚拟 IP + SN 0 DATA 中继。
+  - v6 overlay（改进 16 维度 B）：supernode 可选 `--pool-v6 fd00:10::/64`（ULA，前缀 8..96；不配则纯 v4 行为不变）。**v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位**（确定性派生：复用 v4 绑定即 v6 绑定，无额外分配/持久化状态，前缀 ≤ /96 保证 32 位嵌得下），随 REGISTER_ACK 经 POOL_CIDR6 下发；TUN 用 `ip -6 addr add` 配置（ioctl 仅 v4；v6 配置失败只告警退化为纯 v4）。数据面：TUN 读出 v6 包按目的地址低 32 位反推 v4 vip 走既有 vip→node 查找与 PEER_QUERY；池外目的走出口节点（exit 侧配 ip6tables NAT66 + v6 策略路由，均 best effort 不影响 v4）。docker m14：underlay 故意走 v4，edge 间 ping6 虚拟 v6 地址 + ping6 出口节点 eth0 v6 地址验证 v6 出访/回程（第三主机 NAT66 未端到端验证，见 README 已知限制）。
 
 每个里程碑都保持可运行、可演示。
 

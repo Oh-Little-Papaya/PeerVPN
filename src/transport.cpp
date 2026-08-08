@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -18,34 +19,154 @@
 
 namespace pvpn {
 
-bool parse_addr(const std::string& s, sockaddr_in& out) {
-    auto colon = s.rfind(':');
-    if (colon == std::string::npos) return false;
-    std::string ip = s.substr(0, colon);
-    std::string port = s.substr(colon + 1);
+namespace {
+
+// v4-mapped 判断/转换（双栈 socket 边界用；内部表示不出现 mapped 形式）
+bool is_v4_mapped(const sockaddr_in6& a) { return IN6_IS_ADDR_V4MAPPED(&a.sin6_addr); }
+
+sockaddr_in6 to_v4_mapped(const sockaddr_in& a) {
+    sockaddr_in6 out{};
+    out.sin6_family = AF_INET6;
+    // ::ffff:a.b.c.d
+    out.sin6_addr.s6_addr[10] = 0xff;
+    out.sin6_addr.s6_addr[11] = 0xff;
+    std::memcpy(out.sin6_addr.s6_addr + 12, &a.sin_addr, 4);
+    out.sin6_port = a.sin_port;
+    return out;
+}
+
+sockaddr_in from_v4_mapped(const sockaddr_in6& a) {
+    sockaddr_in out{};
+    out.sin_family = AF_INET;
+    std::memcpy(&out.sin_addr, a.sin6_addr.s6_addr + 12, 4);
+    out.sin_port = a.sin6_port;
+    return out;
+}
+
+// 收包侧规范化：v4-mapped -> 普通 AF_INET（内部表示统一）
+void normalize_addr(sockaddr_storage& a) {
+    if (a.ss_family != AF_INET6) return;
+    auto* sin6 = reinterpret_cast<sockaddr_in6*>(&a);
+    if (!is_v4_mapped(*sin6)) return;
+    sockaddr_in v4 = from_v4_mapped(*sin6);
+    std::memcpy(&a, &v4, sizeof(v4));
+}
+
+// socket 是否是 AF_INET6（双栈）：发包侧据此决定 v4 目的地址是否转 mapped
+bool sock_is_v6(int fd) {
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) < 0) return false;
+    return ss.ss_family == AF_INET6;
+}
+
+} // namespace
+
+bool parse_addr(const std::string& s, sockaddr_storage& out) {
+    std::string ip, port;
+    if (!s.empty() && s.front() == '[') {
+        // IPv6 字面量必须带方括号："[2001:db8::1]:9000"
+        auto rb = s.find("]:");
+        if (rb == std::string::npos) return false;
+        ip = s.substr(1, rb - 1);
+        port = s.substr(rb + 2);
+    } else {
+        auto colon = s.rfind(':');
+        if (colon == std::string::npos) return false;
+        ip = s.substr(0, colon);
+        port = s.substr(colon + 1);
+        if (ip.find(':') != std::string::npos) return false;  // v6 字面量必须带方括号（消歧）
+    }
     if (ip.empty() || port.empty()) return false;
     char* end = nullptr;
     long p = std::strtol(port.c_str(), &end, 10);
     if (end == port.c_str() || *end != '\0' || p < 0 || p > 65535) return false;
     std::memset(&out, 0, sizeof(out));
-    out.sin_family = AF_INET;
-    if (inet_pton(AF_INET, ip.c_str(), &out.sin_addr) != 1) return false;
-    out.sin_port = htons(static_cast<uint16_t>(p));
+    if (ip.find(':') != std::string::npos) {
+        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out);
+        sin6->sin6_family = AF_INET6;
+        if (inet_pton(AF_INET6, ip.c_str(), &sin6->sin6_addr) != 1) return false;
+        sin6->sin6_port = htons(static_cast<uint16_t>(p));
+        return true;
+    }
+    auto* sin = reinterpret_cast<sockaddr_in*>(&out);
+    sin->sin_family = AF_INET;
+    if (inet_pton(AF_INET, ip.c_str(), &sin->sin_addr) != 1) return false;
+    sin->sin_port = htons(static_cast<uint16_t>(p));
     return true;
 }
 
-sockaddr_in make_addr(uint32_t ip_host_order, uint16_t port_host_order) {
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(ip_host_order);
-    a.sin_port = htons(port_host_order);
+sockaddr_storage make_addr(uint32_t ip_host_order, uint16_t port_host_order) {
+    sockaddr_storage a{};
+    auto* sin = reinterpret_cast<sockaddr_in*>(&a);
+    sin->sin_family = AF_INET;
+    sin->sin_addr.s_addr = htonl(ip_host_order);
+    sin->sin_port = htons(port_host_order);
     return a;
 }
 
-std::string addr_to_string(const sockaddr_in& a) {
+sockaddr_storage make_addr6(const std::array<uint8_t, 16>& ip, uint16_t port_host_order) {
+    sockaddr_storage a{};
+    auto* sin6 = reinterpret_cast<sockaddr_in6*>(&a);
+    sin6->sin6_family = AF_INET6;
+    std::memcpy(sin6->sin6_addr.s6_addr, ip.data(), 16);
+    sin6->sin6_port = htons(port_host_order);
+    return a;
+}
+
+std::string addr_to_string(const sockaddr_storage& a) {
+    if (a.ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&a);
+        char buf[INET6_ADDRSTRLEN];
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)) == nullptr) return {};
+        return "[" + std::string(buf) + "]:" + std::to_string(ntohs(sin6->sin6_port));
+    }
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(&a);
     char buf[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &a.sin_addr, buf, sizeof(buf)) == nullptr) return {};
-    return std::string(buf) + ":" + std::to_string(ntohs(a.sin_port));
+    if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) == nullptr) return {};
+    return std::string(buf) + ":" + std::to_string(ntohs(sin->sin_port));
+}
+
+uint16_t addr_port(const sockaddr_storage& a) {
+    if (a.ss_family == AF_INET6)
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&a)->sin6_port);
+    return ntohs(reinterpret_cast<const sockaddr_in*>(&a)->sin_port);
+}
+
+bool addr_is_v6(const sockaddr_storage& a) { return a.ss_family == AF_INET6; }
+
+bool addr_equal(const sockaddr_storage& a, const sockaddr_storage& b) {
+    if (a.ss_family != b.ss_family) return false;
+    if (a.ss_family == AF_INET6) {
+        const auto* x = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* y = reinterpret_cast<const sockaddr_in6*>(&b);
+        return x->sin6_port == y->sin6_port &&
+               std::memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(in6_addr)) == 0;
+    }
+    const auto* x = reinterpret_cast<const sockaddr_in*>(&a);
+    const auto* y = reinterpret_cast<const sockaddr_in*>(&b);
+    return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+}
+
+AddrCand addr_to_cand(const sockaddr_storage& a) {
+    AddrCand c;
+    c.port = addr_port(a);
+    if (a.ss_family == AF_INET6) {
+        c.is_v6 = true;
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&a);
+        std::memcpy(c.ip.data(), sin6->sin6_addr.s6_addr, 16);
+    } else {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&a);
+        std::memcpy(c.ip.data(), &sin->sin_addr, 4);
+    }
+    return c;
+}
+
+sockaddr_storage addr_from_cand(const AddrCand& c) {
+    if (c.is_v6) return make_addr6(c.ip, c.port);
+    uint32_t be;
+    std::memcpy(&be, c.ip.data(), 4);
+    return make_addr(ntohl(be), c.port);
 }
 
 static void set_nonblocking(int fd) {
@@ -54,12 +175,55 @@ static void set_nonblocking(int fd) {
         throw std::runtime_error(std::string("fcntl(O_NONBLOCK): ") + std::strerror(errno));
 }
 
-int udp_socket_bind(const sockaddr_in& addr) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+int udp_socket_bind(const sockaddr_storage& addr) {
+    // 优先 AF_INET6 双栈 socket（V6ONLY=0）：v4/v6 同端口一个 socket 收发。
+    // v4 绑定地址转 v4-mapped；0.0.0.0 视为任意地址，直接绑 ::（v4+v6 通配）。
+    sockaddr_storage bound = addr;
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        int zero = 0;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        if (addr.ss_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr);
+            if (sin->sin_addr.s_addr == htonl(INADDR_ANY)) {
+                auto* sin6 = reinterpret_cast<sockaddr_in6*>(&bound);
+                *sin6 = sockaddr_in6{};
+                sin6->sin6_family = AF_INET6;
+                sin6->sin6_addr = in6addr_any;
+                sin6->sin6_port = sin->sin_port;
+            } else {
+                sockaddr_in6 mapped = to_v4_mapped(*sin);
+                std::memcpy(&bound, &mapped, sizeof(mapped));
+            }
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        socklen_t blen = bound.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+        if (bind(fd, reinterpret_cast<const sockaddr*>(&bound), blen) == 0) {
+            try {
+                set_nonblocking(fd);
+            } catch (...) {
+                close(fd);
+                throw;
+            }
+            return fd;
+        }
+        int saved = errno;
+        close(fd);
+        // v6 地址绑定失败无法回退 v4，直接报错
+        if (addr.ss_family == AF_INET6)
+            throw std::runtime_error(std::string("bind ") + addr_to_string(addr) + ": " +
+                                     std::strerror(saved));
+    }
+    // 回退：内核无 IPv6（或 v6 socket 创建失败），v4 地址走 AF_INET socket
+    if (addr.ss_family != AF_INET)
+        throw std::runtime_error("socket(AF_INET6) unavailable and addr is IPv6: " +
+                                 addr_to_string(addr));
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) throw std::runtime_error(std::string("socket: ") + std::strerror(errno));
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(sockaddr_in)) < 0) {
         std::string err = std::string("bind ") + addr_to_string(addr) + ": " + std::strerror(errno);
         close(fd);
         throw std::runtime_error(err);
@@ -73,13 +237,23 @@ int udp_socket_bind(const sockaddr_in& addr) {
     return fd;
 }
 
-ssize_t udp_send(int fd, const void* buf, size_t len, const sockaddr_in& to) {
-    return sendto(fd, buf, len, 0, reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+ssize_t udp_send(int fd, const void* buf, size_t len, const sockaddr_storage& to) {
+    sockaddr_storage dest = to;
+    socklen_t dlen = to.ss_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in);
+    if (to.ss_family == AF_INET && sock_is_v6(fd)) {
+        // 双栈 socket 上发 v4：转 v4-mapped
+        sockaddr_in6 mapped = to_v4_mapped(*reinterpret_cast<const sockaddr_in*>(&to));
+        std::memcpy(&dest, &mapped, sizeof(mapped));
+        dlen = sizeof(sockaddr_in6);
+    }
+    return sendto(fd, buf, len, 0, reinterpret_cast<const sockaddr*>(&dest), dlen);
 }
 
-ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_in& from) {
+ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from) {
     socklen_t slen = sizeof(from);
-    return recvfrom(fd, buf, cap, 0, reinterpret_cast<sockaddr*>(&from), &slen);
+    ssize_t n = recvfrom(fd, buf, cap, 0, reinterpret_cast<sockaddr*>(&from), &slen);
+    if (n >= 0) normalize_addr(from);
+    return n;
 }
 
 // ---------- 批量收发（改进 15） ----------
@@ -87,7 +261,7 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_in& from) {
 struct UdpBatchBuf::Impl {
     // kUdpBatchMax × kUdpPacketCap（32 × 64KB = 2MB，堆上一次分配复用）
     std::vector<std::vector<uint8_t>> bufs{kUdpBatchMax, std::vector<uint8_t>(kUdpPacketCap)};
-    std::vector<sockaddr_in> addrs{kUdpBatchMax};
+    std::vector<sockaddr_storage> addrs{kUdpBatchMax};
     std::vector<iovec> iov{kUdpBatchMax};
     std::vector<mmsghdr> hdrs{kUdpBatchMax};
 
@@ -97,7 +271,7 @@ struct UdpBatchBuf::Impl {
             iov[i].iov_len = kUdpPacketCap;
             auto& mh = hdrs[i].msg_hdr;
             mh.msg_name = &addrs[i];
-            mh.msg_namelen = sizeof(sockaddr_in);
+            mh.msg_namelen = sizeof(sockaddr_storage);
             mh.msg_iov = &iov[i];
             mh.msg_iovlen = 1;
         }
@@ -111,6 +285,7 @@ size_t UdpBatchBuf::recv(int fd) {
     // MSG_DONTWAIT 显式保证非阻塞（fd 本身已是 O_NONBLOCK，双保险防误用阻塞 fd 挂死事件循环）
     int n = recvmmsg(fd, impl_->hdrs.data(), kUdpBatchMax, MSG_DONTWAIT, nullptr);
     n_ = n <= 0 ? 0 : static_cast<size_t>(n);
+    for (size_t i = 0; i < n_; i++) normalize_addr(impl_->addrs[i]);  // v4-mapped -> AF_INET
     return n_;
 }
 
@@ -118,9 +293,9 @@ uint8_t* UdpBatchBuf::data(size_t i) { return impl_->bufs[i].data(); }
 
 size_t UdpBatchBuf::len(size_t i) const { return impl_->hdrs[i].msg_len; }
 
-const sockaddr_in& UdpBatchBuf::from(size_t i) const { return impl_->addrs[i]; }
+const sockaddr_storage& UdpBatchBuf::from(size_t i) const { return impl_->addrs[i]; }
 
-void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_in& to) {
+void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_storage& to) {
     if (spans_.empty()) {
         // 首个包时预留一轮攒批的典型容量（32 × ~1.5KB），避免逐包扩容
         arena_.reserve(kUdpBatchMax * 2048);
@@ -138,18 +313,29 @@ void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_in& to) {
 size_t UdpSendQueue::flush(int fd) {
     size_t failed = 0;
     size_t done = 0;
+    const bool v6sock = sock_is_v6(fd);
     while (done < spans_.size()) {
         size_t chunk = spans_.size() - done;
         if (chunk > kUdpBatchMax) chunk = kUdpBatchMax;
         mmsghdr hdrs[kUdpBatchMax]{};
         iovec iov[kUdpBatchMax]{};
+        sockaddr_in6 mapped[kUdpBatchMax]{};  // 双栈 socket 上 v4 目的的 mapped 转换存放
         for (size_t i = 0; i < chunk; i++) {
             const Span& s = spans_[done + i];
             iov[i].iov_base = arena_.data() + s.off;
             iov[i].iov_len = s.len;
             auto& mh = hdrs[i].msg_hdr;
-            mh.msg_name = const_cast<sockaddr_in*>(&s.to);
-            mh.msg_namelen = sizeof(sockaddr_in);
+            if (s.to.ss_family == AF_INET6) {
+                mh.msg_name = const_cast<sockaddr_storage*>(&s.to);
+                mh.msg_namelen = sizeof(sockaddr_in6);
+            } else if (v6sock) {
+                mapped[i] = to_v4_mapped(*reinterpret_cast<const sockaddr_in*>(&s.to));
+                mh.msg_name = &mapped[i];
+                mh.msg_namelen = sizeof(sockaddr_in6);
+            } else {
+                mh.msg_name = const_cast<sockaddr_storage*>(&s.to);
+                mh.msg_namelen = sizeof(sockaddr_in);
+            }
             mh.msg_iov = &iov[i];
             mh.msg_iovlen = 1;
         }

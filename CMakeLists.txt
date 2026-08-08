@@ -65,6 +65,7 @@ add_executable(test_ctrlsec
     src/crypto.cpp
     src/proto.cpp
     src/peer.cpp
+    src/transport.cpp
 )
 target_include_directories(test_ctrlsec PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(test_ctrlsec PRIVATE ${SODIUM_LIBRARY})
@@ -73,6 +74,7 @@ add_executable(test_peer
     tests/test_peer.cpp
     src/peer.cpp
     src/proto.cpp
+    src/transport.cpp
 )
 target_include_directories(test_peer PRIVATE ${SODIUM_INCLUDE_DIR})
 
@@ -81,6 +83,7 @@ add_executable(test_edge
     src/peer.cpp
     src/routing.cpp
     src/proto.cpp
+    src/transport.cpp
 )
 target_include_directories(test_edge PRIVATE ${SODIUM_INCLUDE_DIR})
 

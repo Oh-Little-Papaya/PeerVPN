@@ -22,6 +22,9 @@ namespace pvpn {
 // 改进 3：控制消息验签（REGISTER/PEER_QUERY 由 edge 签，ACK/PEER_INFO 由本节点签）+ 可选
 // PSK 准入门；改进 4：中继转发前做源端认证（src 已注册且注册地址 == 包来源地址）；
 // 改进 12：--pool 是 VPN 网段唯一事实来源，随 REGISTER_ACK 下发（POOL_CIDR TLV）。
+// 改进 16：--listen 支持 IPv6（如 [::]:9000，双栈 socket 同端口收发 v4/v6）；
+// 可选 --pool-v6 <cidr> 配置 v6 虚拟网段（POOL_CIDR6 TLV 下发，v6 虚拟地址由前缀 |
+// v4 虚拟 IP 低 32 位确定性派生，无需额外绑定状态）。
 class Supernode {
 public:
     explicit Supernode(const Config& cfg);
@@ -31,9 +34,9 @@ private:
     void on_udp();
     void on_tick();
     void handle_peer_query(const Header& h, const uint8_t* payload, size_t len,
-                           const sockaddr_in& from);
+                           const sockaddr_storage& from);
     // 中继转发：dst 不是本节点的包按注册表 ttl-1 转发，只读外层头部（payload 端到端加密）
-    void relay_forward(uint8_t* buf, size_t n, const Header& h, const sockaddr_in& from);
+    void relay_forward(uint8_t* buf, size_t n, const Header& h, const sockaddr_storage& from);
     uint32_t allocate_vip(const NodeId& id, std::optional<uint32_t> want);
 
     Config cfg_;
@@ -46,6 +49,7 @@ private:
     uint32_t pool_base_ = 0;   // 主机字节序
     uint32_t pool_last_ = 0;   // 池内最后一个可用地址
     int prefix_len_ = 24;
+    std::optional<PoolV6> pool6_;              // v6 虚拟地址池（--pool-v6，改进 16；空 = 纯 v4）
     PeerTable peers_;                    // 在线 peer（60s 过期）
     std::map<NodeId, uint32_t> bindings_;  // node_id -> 虚拟 IP（不过期，持久化在 bindings_path_）
     std::string bindings_path_;            // <data-dir>/bindings（改进 13）

@@ -10,15 +10,14 @@
 
 #include "../src/crypto.h"
 #include "../src/peer.h"
+#include "../src/transport.h"
 
 using namespace pvpn;
 
-static sockaddr_in test_addr(const char* ip, uint16_t port) {
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(port);
-    assert(inet_pton(AF_INET, ip, &a.sin_addr) == 1);
-    return a;
+static sockaddr_storage test_addr(const char* ip, uint16_t port) {
+    uint32_t v4 = 0;
+    assert(ip_from_string(ip, v4));
+    return make_addr(v4, port);
 }
 
 // 签名 -> 验签往返（REGISTER 与 REGISTER_ACK 两个方向）
@@ -44,7 +43,7 @@ static void test_control_sign_roundtrip() {
     assert(id2 == edge.id && pk2 == edge.pk);
 
     // supernode -> edge：REGISTER_ACK（改进 12 起携带地址池网段）
-    auto ack = build_register_ack(0x0a000003, sn.pk, 0x0a000000, 24, {});
+    auto ack = build_register_ack(0x0a000003, sn.pk, 0x0a000000, 24, std::nullopt, {});
     control_sign(sn, "PVPN-REGACK", kMsgRegisterAck, edge.id, ts, nullptr, ack);
     assert(control_verify("PVPN-REGACK", kMsgRegisterAck, edge.id, sn.id, sn.pk, nullptr,
                           ack.data(), ack.size(), ts, ts_out) == CtrlAuth::Ok);

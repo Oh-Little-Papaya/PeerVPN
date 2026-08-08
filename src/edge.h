@@ -34,12 +34,12 @@ private:
     void on_route_tick();  // 1s 路由维护 tick（过期/级联删除/通告/出口选择/探测）
     void send_register();
     void handle_register_ack(const Header& h, const uint8_t* payload, size_t len,
-                             const sockaddr_in& from);
+                             const sockaddr_storage& from);
     // 改进 3：校验 supernode 控制消息——来源是配置的 SN 地址、TOFU 公钥一致（首次信任并
     // 持久化）、签名 + 时间戳合法。通过返回 true。
     bool check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
                        const Ed25519Pk& sn_pk, const uint8_t* payload, size_t len,
-                       const sockaddr_in& from);
+                       const sockaddr_storage& from);
     // 学习 peer（REGISTER_ACK 只入表；PEER_INFO 推送另由调用方触发打洞）。
     // 返回表内条目；是自己是 nullptr。
     Peer* learn_peer(const PeerInfo& p);
@@ -52,7 +52,7 @@ private:
     // 路由通告
     void advertise_routes();
     void handle_route_update(const Header& h, const uint8_t* payload, size_t len,
-                             const sockaddr_in& from);
+                             const sockaddr_storage& from);
     // 改进 8：路由/可达性失效 => 持有不可达通告（hops=kMaxHops）传播窗口，触发更新
     void poison_route(const NodeId& dest);
     // 改进 7：周期性检查本机接口地址集变化（漫游），变化则立即重注册 + 对 Direct peer 重打洞
@@ -61,6 +61,8 @@ private:
     void setup_exit_node();    // --exit-node：ip_forward + MASQUERADE
     // 对指定网段确保 POSTROUTING MASQUERADE 规则存在；返回是否成功
     bool ensure_masquerade(uint32_t net, int prefix);
+    // 改进 16：v6 池网段的 NAT66（ip6tables MASQUERADE），best effort；返回是否成功
+    bool ensure_masquerade6();
     void setup_exit_client();  // --use-exit：策略路由
     void select_exit();        // 自动出口选择
     void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
@@ -73,32 +75,32 @@ private:
     // 按需查询 vip 对应的 peer（每 vip 限速 2s）
     void query_peer(uint32_t vip);
     void handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
-                          const sockaddr_in& from);
+                          const sockaddr_storage& from);
     // 发送攒批队列刷出（改进 15）：一个事件/定时器处理周期结束时调用；
     // 失败包计数告警（UDP 尽力而为，不重传）
     void flush_udp_tx();
     // 打洞
     void start_punch(Peer& peer);
     void send_punch(Peer& peer);
-    void handle_punch(const Header& h, const sockaddr_in& from);
+    void handle_punch(const Header& h, const sockaddr_storage& from);
     // 改进 5：端口预测喷扫——向对端观察 IP 的一批预测端口发 PUNCH（源端口固定）
     void send_spray(Peer& peer);
-    // 改进 6：枚举本机局域网 IPv4 候选地址（排除回环与本 VPN TUN 网卡），注册时上报
+    // 改进 6/16：枚举本机局域网候选地址（v4 + v6 全球地址；排除回环/链路本地/本 VPN TUN 网卡），注册时上报
     std::vector<AddrCand> enum_local_addrs();
     // 当前使用的 supernode（最近有响应的；中继/查询目标）
-    const sockaddr_in& sn_addr() const { return sn_addrs_[sn_cur_]; }
-    bool is_sn_addr(const sockaddr_in& a) const;
+    const sockaddr_storage& sn_addr() const { return sn_addrs_[sn_cur_]; }
+    bool is_sn_addr(const sockaddr_storage& a) const;
     // 来自 peer 真实地址（非中继、非其他 peer 转发）的合法包 => 确认直连可用
-    void note_peer_packet(Peer& peer, const sockaddr_in& from);
+    void note_peer_packet(Peer& peer, const sockaddr_storage& from);
     // 向未建立会话的 peer 发起握手（1s 内不重复发起）
     void maybe_initiate_handshake(Peer& peer);
     void handle_handshake_init(const Header& h, const uint8_t* payload, size_t len,
-                               const sockaddr_in& from);
+                               const sockaddr_storage& from);
     void handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
-                               const sockaddr_in& from);
+                               const sockaddr_storage& from);
     // raw_header 指向报文起始的 34B 外层头部（作为 AAD）
     void handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
-                     size_t len, const sockaddr_in& from);
+                     size_t len, const sockaddr_storage& from);
 
     Config cfg_;
     Identity identity_{};
@@ -118,11 +120,20 @@ private:
     // 改进 7：上次枚举到的本机接口地址集快照（漫游检测基线）
     std::vector<AddrCand> last_local_addrs_;
     // 多 supernode（M7）：向全部注册，中继/查询用最近有响应的一个
-    std::vector<sockaddr_in> sn_addrs_;
+    std::vector<sockaddr_storage> sn_addrs_;
     std::vector<std::chrono::steady_clock::time_point> sn_ack_;
     size_t sn_cur_ = 0;
     uint32_t my_vip_ = 0;        // 主机字节序；0 表示尚未分配
     bool vip_configured_ = false;
+    // 改进 16：v6 虚拟网段（supernode --pool-v6 经 POOL_CIDR6 下发）。
+    // v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生）；未下发时纯 v4 行为不变
+    bool pool6_set_ = false;
+    std::array<uint8_t, 16> pool6_net_{};   // 已掩码（网络序）
+    int pool6_prefix_len_ = 0;
+    std::array<uint8_t, 16> my_vip6_{};     // 本节点 v6 虚拟地址（pool6_set_ 时有效）
+    bool in_pool6(const std::array<uint8_t, 16>& ip) const {
+        return pool6_set_ && ip6_in_pool(ip, pool6_net_, pool6_prefix_len_);
+    }
     // 改进 12：VPN 网段以 supernode 在 REGISTER_ACK 下发的地址池为准（POOL_CIDR TLV）；
     // 旧 supernode 未下发时回退与 vip 同段的 /24（默认 10.0.0.0/24 兼容）
     uint32_t pool_net_ = 0;              // 网段地址（主机序，已掩码），0 = 未学习到
@@ -138,7 +149,7 @@ private:
     // 网段是否已被主网段或附加段覆盖
     bool covers_vpn_net(uint32_t net, int prefix) const;
     // 学习其他 SN 的地址段：加 TUN 路由（exit 节点顺带补 MASQUERADE），幂等
-    void learn_vpn_net(uint32_t net, int prefix, const sockaddr_in& from);
+    void learn_vpn_net(uint32_t net, int prefix, const sockaddr_storage& from);
     // peer 的 vip 不在任何已知 VPN 网段（来自本节点未注册的 SN 段）时补 /32 TUN 路由，幂等
     void ensure_peer_route(uint32_t vip);
     std::set<uint32_t> peer_vip_routes_;  // 已补 /32 路由的段外 peer vip

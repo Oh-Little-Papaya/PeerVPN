@@ -21,15 +21,15 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 
 ## 代码地图（src/）
 
-- `main.cpp`/`config.*`：参数解析与角色分发（`--supernode` 可重复、`--relay-only`、`--exit-node`、`--use-exit`、`--exit-via`、`--name`、`--data-dir`）
-- `tun.*`：TUN 创建 + **ioctl 配置地址**（SIOCSIFADDR 等，不依赖 ip 命令）
-- `transport.*`：UDP socket + epoll 事件循环；**批量收发**（改进 15）：`UdpBatchBuf`（recvmmsg，每 epoll 唤醒最多 32 包，level-trigger 兜底剩余）+ `UdpSendQueue`（攒批，处理周期末一次 sendmmsg；拼接缓冲 arena 无逐包堆分配）；`_GNU_SOURCE` 在 transport.cpp 顶部定义
-- `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp，含畸形输入 fuzz 用例）
+- `main.cpp`/`config.*`：参数解析与角色分发（`--supernode` 可重复、`--relay-only`、`--exit-node`、`--use-exit`、`--exit-via`、`--name`、`--data-dir`、`--pool-v6`）
+- `tun.*`：TUN 创建 + **ioctl 配置 v4 地址**（SIOCSIFADDR 等，不依赖 ip 命令）；v6 地址用 fork/exec `ip -6 addr add`（改进 16，失败只告警退化为纯 v4）
+- `transport.*`：UDP socket + epoll 事件循环；**地址泛化为 sockaddr_storage（改进 16）**：单个 AF_INET6 双栈 socket（V6ONLY=0）同端口收发 v4/v6，v4-mapped 只在收发边界转换、内部一律 AF_INET/AF_INET6 原生表示，内核无 v6 时回退 AF_INET；parse_addr 支持 `[v6]:port`（必须带方括号）；**批量收发**（改进 15）：`UdpBatchBuf`（recvmmsg，每 epoll 唤醒最多 32 包，level-trigger 兜底剩余）+ `UdpSendQueue`（攒批，处理周期末一次 sendmmsg；拼接缓冲 arena 无逐包堆分配）；`_GNU_SOURCE` 在 transport.cpp 顶部定义
+- `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp，含畸形输入 fuzz 用例）；**AddrCand 统一 v4/v6 地址**（is_v6 + 16B 网络序 IP + 主机序 port；v4 线格式不变，v6 走新 tag ADDR6=14/PEER_ENTRY6=15/PEER_ADDRS6=16/POOL_CIDR6=17）；v6 地址工具：ip6_from/to_string、ip6_mask_prefix、ip6_in_pool、**vip6_from_vip4/vip4_from_vip6**（v6 虚拟地址 = 池前缀 | v4 vip 低 32 位，确定性派生）
 - `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）、控制面签名 control_sign/verify（含 PSK 门）、supernode 公钥 TofuStore
 - `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）；**打洞 tick 决策 punch_tick**（改进 14 从 edge 抽出的纯状态机，单测 tests/test_edge.cpp；状态机参数 kPunchTimeout/kDirectTimeout 等在本头文件）
 - `routing.*`：距离矢量路由表；**出口选择比较 select_best_exit**（改进 14 从 edge 抽出的纯逻辑，跳数 > RTT > node_id，单测 tests/test_edge.cpp）
 - `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）。on_punch_tick/select_exit 的决策逻辑已抽出到 punch_tick/select_best_exit，本类只留副作用（日志/毒化/收发）
-- `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配（`--pool` 为 VPN 网段唯一事实来源，REGISTER_ACK 经 POOL_CIDR TLV 下发；node_id→vip 绑定持久化在 `<data-dir>/bindings`，原子重写、启动加载）、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
+- `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配（`--pool` 为 VPN 网段唯一事实来源，REGISTER_ACK 经 POOL_CIDR TLV 下发；**`--pool-v6` 可选 v6 网段**（POOL_CIDR6 下发，v6 vip 由前缀 | v4 vip 低 32 位派生，无额外绑定，改进 16）；node_id→vip 绑定持久化在 `<data-dir>/bindings`，原子重写、启动加载）、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
 - `binding.*`：supernode 绑定表持久化（保存/加载/原子重写）与地址分配策略（改进 13，单测 tests/test_binding.cpp）
 - `log.h`：日志 + LogThrottle 限速
 
@@ -38,7 +38,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
 cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
-docker/run_tests.sh                   # 完整回归：干净构建+ctest+13 场景（约 8 分钟）
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+15 场景（约 9 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ```
@@ -55,7 +55,8 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 4. 宿主机是 Debian 10（glibc 2.28），其二进制跑在镜像新 glibc 上没问题，反向不行。
 5. docker 网络模拟 NAT：网关容器跑收集来的 iptables（nf_tables 后端，共享宿主内核）；建网时要关 docker 网桥自带 masquerade，否则二次 SNAT 污染打洞包源地址。
 6. **restricted-cone 双 Linux MASQUERADE 打洞有 conntrack 死锁**（先入向包占元组导致端口伪随机改判，双方互打互相毒化喷扫通道），test_m4 场景 A 用入向 DNAT 模拟 full-cone 保证确定性——这不是代码 bug。M8 的喷扫只能打通顺序分配/小步长改判型 NAT（test_m8 用确定性改判 + DNAT 模拟宽松过滤验证），真·随机改判死锁仍靠中继兜底。
-7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`。**别用 `ip_local_port_range` 窄化端口范围**——ping 的 ICMP echo socket 也从该范围分配，唯一端口被 peervpn 占用会让 ping 直接 EAGAIN（m8 踩过）。
+7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`（v6 出口加 `net.ipv6.conf.all.forwarding=1`）。**别用 `ip_local_port_range` 窄化端口范围**——ping 的 ICMP echo socket 也从该范围分配，唯一端口被 peervpn 占用会让 ping 直接 EAGAIN（m8 踩过）。
+8. **docker IPv6 网络**（m13/m14）：`docker network create --ipv6 --subnet <v4> --subnet fd00:xx::/64`，容器用 `--ip6` 指定 v6 地址；镜像里 v6 配置依赖 `ip -6` 与 `ip6tables`（prepare_rootfs 已收集）。**v6 地址字面量只能是十六进制**——`fd00:pvpn::` 这类带非 hex 字符的写法 inet_pton 直接失败（踩过）。
 
 ## 调试技巧
 
@@ -69,7 +70,9 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 
 ```bash
 peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
+peervpn supernode --listen '[::]:9000' --pool 10.0.0.0/24 --pool-v6 fd00:10::/64  # 双栈监听 + v6 虚拟网段
 peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
+peervpn edge --supernode '[2001:db8::1]:9000' --tun pvpn0 --data-dir /var/lib/peervpn  # v6 underlay（必须带方括号）
 peervpn edge --supernode 1.2.3.4:9000 --exit-node   # 出口节点（需系统 iptables；--exit-probe <ip> 改探测目标）
 peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自动选）
 # 可选：--psk <hex64> 双向一致才准入（supernode/edge 都配）
@@ -83,6 +86,6 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥 TOFU 首信风险；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥 TOFU 首信风险；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）；v6 出访 NAT66 为 best effort 且仅验证过到出口节点自身的路径（m14），v6 打洞假设无 NAT（NAT66 环境未验证）。
 - docker 出口场景（m6/m7_failover/m10）必须给 exit 容器传 `--exit-probe 203.0.113.1`（默认探测目标在测试拓扑不可达，不传则 exit 永不宣告）。
 - 后续增强候选：子网路由、exit 多探测点表决。

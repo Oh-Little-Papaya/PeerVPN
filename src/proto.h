@@ -54,6 +54,10 @@ constexpr uint8_t kTagExitEntry = 10;  // 17B：出口节点 node_id(16B) + hops
 constexpr uint8_t kTagAuthMac = 11;    // 32B HMAC-SHA256(psk, ...)，PSK 准入门（改进 3）
 constexpr uint8_t kTagPeerAddrs = 12;  // node_id(16B) + addr(6B)*n：peer 的额外候选地址（改进 6）
 constexpr uint8_t kTagPoolCidr = 13;   // 5B：地址池网段(4B 网络序) + 前缀长度(1B)，REGISTER_ACK 下发（改进 12）
+constexpr uint8_t kTagAddr6 = 14;      // 18B：IPv6(16B 网络序) + port(2B 网络序)，REGISTER 的 v6 候选地址（改进 16）
+constexpr uint8_t kTagPeerEntry6 = 15; // 70B：node_id(16B) + vip(4B) + ip6(16B) + port(2B) + ed25519_pk(32B)（改进 16）
+constexpr uint8_t kTagPeerAddrs6 = 16; // node_id(16B) + addr6(18B)*n：peer 的 v6 候选地址（改进 16）
+constexpr uint8_t kTagPoolCidr6 = 17;  // 17B：v6 地址池前缀(16B) + 前缀长度(1B)，REGISTER_ACK 下发（改进 16）
 
 constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
 constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
@@ -66,21 +70,30 @@ struct Header {
     uint8_t ttl = kDefaultTtl;
 };
 
-// 一个 IPv4 候选地址（IP/port 均为主机字节序），改进 6
+// 一个 UDP 候选/观察地址（改进 16 起 IPv4/IPv6 统一）。
+// ip 为网络字节序字节串：v4 仅前 4 字节有效；port 为主机字节序。
 struct AddrCand {
-    uint32_t ip = 0;
+    bool is_v6 = false;
+    std::array<uint8_t, 16> ip{};
     uint16_t port = 0;
+    bool operator==(const AddrCand& o) const {
+        return is_v6 == o.is_v6 && ip == o.ip && port == o.port;
+    }
+    bool operator<(const AddrCand& o) const {  // 排序比较（漫游地址集快照用）
+        if (is_v6 != o.is_v6) return is_v6 < o.is_v6;
+        if (ip != o.ip) return ip < o.ip;
+        return port < o.port;
+    }
 };
 
-// 一个已知 peer 的信息（IP/port 均为主机字节序）
+// 一个已知 peer 的信息（vip 为主机字节序）
 struct PeerInfo {
     NodeId node_id{};
     uint32_t vip = 0;
-    uint32_t ip = 0;
-    uint16_t port = 0;
+    AddrCand addr{};  // 主地址（supernode 观察到的映射地址；改进 16 起支持 v6）
     Ed25519Pk pk{};
-    // 主地址（ip/port，supernode 观察到的映射地址）之外的候选地址，
-    // 如 edge 注册时上报的局域网地址（改进 6）；打洞时向全部候选并行发 PUNCH
+    // 主地址之外的候选地址，如 edge 注册时上报的局域网地址（改进 6）；
+    // 打洞时向全部候选并行发 PUNCH（v4/v6 均可，改进 16）
     std::vector<AddrCand> addrs;
 };
 
@@ -95,10 +108,13 @@ class TlvWriter {
 public:
     void put(uint8_t tag, const void* data, uint16_t len);
     void put_u32(uint8_t tag, uint32_t v);          // 按网络序存 4B
-    void put_addr(uint8_t tag, uint32_t ip, uint16_t port);  // 6B：IPv4(4B) + port(2B)
+    // 候选地址：v4 -> kTagAddr（6B），v6 -> kTagAddr6（18B），按 c.is_v6 自动选择
+    void put_addr_cand(const AddrCand& c);
     void put_node_id(uint8_t tag, const NodeId& id);
+    // peer 条目：主地址 v4 -> kTagPeerEntry（58B），v6 -> kTagPeerEntry6（70B）
     void put_peer_entry(const PeerInfo& p);
-    // kTagPeerAddrs：node_id(16B) + addrs 各 6B（改进 6，候选地址已在调用方去重/限量）
+    // 候选地址集：v4 组进 kTagPeerAddrs（addr 6B*n）、v6 组进 kTagPeerAddrs6（addr 18B*n），
+    // 同 node_id 两个 tag 各至多一个（改进 16；候选已在调用方去重/限量）
     void put_peer_addrs(const NodeId& id, const std::vector<AddrCand>& addrs);
     const std::vector<uint8_t>& buf() const { return buf_; }
 
@@ -123,7 +139,15 @@ std::vector<uint8_t> encode_packet(const Header& h, const std::vector<uint8_t>& 
 // 只解外层头部，payload 起点为 data + kHeaderLen
 bool decode_header(const uint8_t* data, size_t len, Header& h);
 
-// REGISTER：payload = NODE_ID + PUBKEY [+ WANT_IP] [+ ADDR * n（本机局域网候选地址，改进 6）]
+// v6 虚拟地址池（改进 16）：supernode --pool-v6 配置，REGISTER_ACK 经 POOL_CIDR6 TLV 下发；
+// 不配则纯 v4 行为不变
+struct PoolV6 {
+    std::array<uint8_t, 16> prefix{};  // 网络序，已按 len 掩码
+    uint8_t len = 0;                   // 前缀长度（8..96，v4 虚拟 IP 嵌入最低 32 位）
+};
+
+// REGISTER：payload = NODE_ID + PUBKEY [+ WANT_IP] [+ ADDR * n（本机局域网候选地址，改进 6）
+// + ADDR6 * m（v6 候选地址，改进 16）]
 std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
                                     std::optional<uint32_t> want_ip,
                                     const std::vector<AddrCand>& local_addrs);
@@ -132,14 +156,17 @@ bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519
 
 // REGISTER_ACK：payload = VIRTUAL_IP + PUBKEY(supernode 长期公钥，TOFU 用)
 // + POOL_CIDR（地址池网段，改进 12；edge 据此配 TUN 前缀/策略路由/MASQUERADE）
-// + PEER_ENTRY * n [+ PEER_ADDRS * m（各 peer 的额外候选地址，改进 6）]
+// [+ POOL_CIDR6（v6 地址池，改进 16；配了 --pool-v6 才下发）]
+// + PEER_ENTRY/PEER_ENTRY6 * n [+ PEER_ADDRS/PEER_ADDRS6 * m（各 peer 的额外候选地址）]
 // [+ AUTH_MAC + TIMESTAMP + SIGNATURE，由 control_sign 追加]
 // pool_net/pool_prefix 为主机序网段地址与前缀长度；parse 时未收到 POOL_CIDR（旧 supernode）
-// 则 pool_prefix 置 0，由调用方回退默认 /24
+// 则 pool_prefix 置 0，由调用方回退默认 /24；未收到 POOL_CIDR6 则 pool6 为空（纯 v4）
 std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk, uint32_t pool_net,
-                                        uint8_t pool_prefix, const std::vector<PeerInfo>& peers);
+                                        uint8_t pool_prefix, const std::optional<PoolV6>& pool6,
+                                        const std::vector<PeerInfo>& peers);
 bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed25519Pk& sn_pk,
-                        uint32_t& pool_net, uint8_t& pool_prefix, std::vector<PeerInfo>& peers);
+                        uint32_t& pool_net, uint8_t& pool_prefix, std::optional<PoolV6>& pool6,
+                        std::vector<PeerInfo>& peers);
 
 // PEER_QUERY：payload = NODE_ID 或 VIRTUAL_IP（二选一）
 std::vector<uint8_t> build_peer_query(const NodeId& id);
@@ -156,6 +183,21 @@ bool parse_peer_info(const uint8_t* payload, size_t len, Ed25519Pk& sn_pk,
 // IPv4 字符串 <-> 主机字节序 u32；失败返回 false / 空串由调用方检查
 bool ip_from_string(const std::string& s, uint32_t& out_host_order);
 std::string ip_to_string(uint32_t ip_host_order);
+
+// IPv6 字符串 <-> 16B 网络序（inet_pton/ntop 封装）
+bool ip6_from_string(const std::string& s, std::array<uint8_t, 16>& out);
+std::string ip6_to_string(const std::array<uint8_t, 16>& ip);
+
+// 按前缀长度掩码 v6 地址（网络序）
+std::array<uint8_t, 16> ip6_mask_prefix(const std::array<uint8_t, 16>& addr, int prefix_len);
+// v6 地址是否在指定网段内（addr 与 pool 均网络序，pool 已掩码）
+bool ip6_in_pool(const std::array<uint8_t, 16>& addr, const std::array<uint8_t, 16>& pool_masked,
+                 int prefix_len);
+// v6 虚拟地址派生（改进 16）：池前缀 | v4 虚拟 IP 嵌入最低 32 位。
+// 确定性派生——无需额外分配/绑定状态，v4 绑定（bindings）即 v6 绑定；前缀需 <= /96。
+std::array<uint8_t, 16> vip6_from_vip4(const std::array<uint8_t, 16>& pool6_masked,
+                                       uint32_t vip4_host_order);
+uint32_t vip4_from_vip6(const std::array<uint8_t, 16>& vip6);  // 取最低 32 位（主机序）
 
 std::string node_id_hex(const NodeId& id);
 bool node_id_from_hex(const std::string& hex, NodeId& out);

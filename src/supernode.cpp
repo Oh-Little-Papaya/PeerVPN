@@ -19,19 +19,17 @@ constexpr auto kTickInterval = std::chrono::milliseconds(10000);
 // 控制消息时间戳（unix 秒）
 uint32_t now_unix() { return static_cast<uint32_t>(std::time(nullptr)); }
 
-// Peer -> 协议层 PeerInfo：主地址为 supernode 观察到的注册地址，
+// Peer -> 协议层 PeerInfo：主地址为 supernode 观察到的注册地址（v4/v6 均可，改进 16），
 // 附加 edge 上报的候选地址（改进 6，打洞时双方可并行尝试）
 PeerInfo peer_to_info(const Peer& p) {
     PeerInfo pi;
     pi.node_id = p.id;
     pi.vip = p.vip;
-    pi.ip = ntohl(p.addr.sin_addr.s_addr);
-    pi.port = ntohs(p.addr.sin_port);
+    pi.addr = addr_to_cand(p.addr);
     pi.pk = p.pk;
     for (const auto& a : p.cand_addrs) {
-        if (a.sin_addr.s_addr == p.addr.sin_addr.s_addr && a.sin_port == p.addr.sin_port)
-            continue;  // 主地址已在 ip/port 字段里
-        pi.addrs.push_back({ntohl(a.sin_addr.s_addr), ntohs(a.sin_port)});
+        if (addr_equal(a, p.addr)) continue;  // 主地址已在 addr 字段里
+        pi.addrs.push_back(addr_to_cand(a));
     }
     return pi;
 }
@@ -67,6 +65,32 @@ Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
     if (!is_private)
         log(LogLevel::Warn, "pool %s is not a private network (RFC1918/CGNAT), sure?",
             cfg.pool.c_str());
+    // 改进 16：可选 v6 虚拟地址池（如 "fd00:10::/64"）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP
+    // 低 32 位（确定性派生），因此前缀需 <= /96；不配则纯 v4 行为不变
+    if (!cfg.pool_v6.empty()) {
+        auto s6 = cfg.pool_v6.find('/');
+        if (s6 == std::string::npos)
+            throw std::invalid_argument("invalid pool-v6 (expect CIDR): " + cfg.pool_v6);
+        std::array<uint8_t, 16> p6{};
+        if (!ip6_from_string(cfg.pool_v6.substr(0, s6), p6))
+            throw std::invalid_argument("invalid pool-v6 ip: " + cfg.pool_v6);
+        int plen = -1;
+        try {
+            plen = std::stoi(cfg.pool_v6.substr(s6 + 1));
+        } catch (const std::exception&) {
+            throw std::invalid_argument("invalid pool-v6 prefix (expect 8..96): " + cfg.pool_v6);
+        }
+        if (plen < 8 || plen > 96)
+            throw std::invalid_argument("pool-v6 prefix must be 8..96: " + cfg.pool_v6);
+        PoolV6 pool;
+        pool.prefix = ip6_mask_prefix(p6, plen);
+        pool.len = static_cast<uint8_t>(plen);
+        pool6_ = pool;
+        // 非 ULA（fc00::/7）只警告不拒绝
+        if ((p6[0] & 0xfe) != 0xfc)
+            log(LogLevel::Warn, "pool-v6 %s is not a ULA network (fc00::/7), sure?",
+                cfg.pool_v6.c_str());
+    }
     bindings_path_ = cfg_.data_dir + "/bindings";  // 改进 13：绑定表持久化文件
 }
 
@@ -93,7 +117,7 @@ void Supernode::on_udp() {
     for (size_t i = 0; i < pkts; i++) {
         uint8_t* buf = udp_rx_.data(i);
         size_t n = udp_rx_.len(i);
-        const sockaddr_in& from = udp_rx_.from(i);
+        const sockaddr_storage& from = udp_rx_.from(i);
         Header h;
         if (!decode_header(buf, n, h)) continue;
         const uint8_t* payload = buf + kHeaderLen;
@@ -144,14 +168,12 @@ void Supernode::on_udp() {
         const Peer* existing = peers_.find_by_id(node_id);
         bool is_new = existing == nullptr;
         // 改进 7：注册来源地址变化（节点漫游 / NAT 映射变化）
-        bool addr_changed = existing != nullptr &&
-                            (existing->addr.sin_addr.s_addr != from.sin_addr.s_addr ||
-                             existing->addr.sin_port != from.sin_port);
+        bool addr_changed = existing != nullptr && !addr_equal(existing->addr, from);
         peers_.upsert(node_id, vip, from, pk);
-        // 候选地址（改进 6）：观察到的注册来源地址置顶 + edge 上报的局域网地址，去重限量；
-        // 每次注册刷新（局域网地址可能变化）
-        std::vector<sockaddr_in> extra;
-        for (const auto& a : local_addrs) extra.push_back(make_addr(a.ip, a.port));
+        // 候选地址（改进 6/16）：观察到的注册来源地址置顶 + edge 上报的局域网地址
+        // （v4/v6 均可），去重限量；每次注册刷新（局域网地址可能变化）
+        std::vector<sockaddr_storage> extra;
+        for (const auto& a : local_addrs) extra.push_back(addr_from_cand(a));
         peers_.find_by_id(node_id)->cand_addrs = merge_candidate_addrs(from, extra);
         if (is_new)
             log(LogLevel::Info, "register: node=%s vip=%s addr=%s candidates=%zu (peers=%zu)",
@@ -160,12 +182,13 @@ void Supernode::on_udp() {
                 peers_.find_by_id(node_id)->cand_addrs.size(), peers_.size());
 
         // REGISTER_ACK：分配的虚拟 IP + supernode 公钥（TOFU 用）+ 地址池网段（改进 12）
+        // [+ v6 地址池（改进 16，配了 --pool-v6 才下发）]
         // + 当前全部已知 peer 列表，由 supernode 签名（改进 3，edge 验签防伪造/篡改）
         std::vector<PeerInfo> infos;
         for (const auto& p : peers_.list()) infos.push_back(peer_to_info(p));
         auto ack_payload =
             build_register_ack(vip, identity_.pk, pool_base_,
-                               static_cast<uint8_t>(prefix_len_), infos);
+                               static_cast<uint8_t>(prefix_len_), pool6_, infos);
         control_sign(identity_, "PVPN-REGACK", kMsgRegisterAck, node_id, now_unix(), nullptr,
                      ack_payload);
         Header ah;
@@ -208,7 +231,7 @@ void Supernode::on_udp() {
 }
 
 void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_t len,
-                                  const sockaddr_in& from) {
+                                  const sockaddr_storage& from) {
     // 控制面保护（改进 3）：查询者必须是已注册节点，用其注册公钥验签 + PSK 门
     const Peer* querier_peer = peers_.find_by_id(h.src);
     if (querier_peer == nullptr) {
@@ -269,7 +292,7 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
 }
 
 void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
-                              const sockaddr_in& from) {
+                              const sockaddr_storage& from) {
     NodeId zero{};
     // dst 是自己或全零：发给 supernode 的控制消息，不认识的类型直接丢
     if (h.dst == identity_.id || h.dst == zero) return;
@@ -295,9 +318,7 @@ void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
         log(LogLevel::Warn, "relay: unknown dst %s, dropped", node_id_hex(h.dst).c_str());
         return;
     }
-    if (target->addr.sin_addr.s_addr == from.sin_addr.s_addr &&
-        target->addr.sin_port == from.sin_port)
-        return;  // 发回来源会形成环路
+    if (addr_equal(target->addr, from)) return;  // 发回来源会形成环路
     buf[33]--;  // ttl-1（外层头部偏移 33，payload 原样不动）
     udp_tx_.push(buf, n, target->addr);
     // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
@@ -320,13 +341,14 @@ void Supernode::on_tick() {
 int Supernode::run() {
     identity_ = load_or_create_identity(cfg_.data_dir);
     bindings_load(bindings_path_, bindings_);  // 改进 13：恢复重启前的地址绑定（不存在则空表）
-    sockaddr_in listen_addr{};
+    sockaddr_storage listen_addr{};
     if (!parse_addr(cfg_.listen, listen_addr))
         throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);
     udp_fd_ = udp_socket_bind(listen_addr);
-    log(LogLevel::Info, "supernode listening on %s, node_id=%s, pool %s (self vip %s)%s",
+    log(LogLevel::Info, "supernode listening on %s, node_id=%s, pool %s (self vip %s)%s%s",
         addr_to_string(listen_addr).c_str(), node_id_hex(identity_.id).c_str(),
         cfg_.pool.c_str(), ip_to_string(self_vip_).c_str(),
+        pool6_.has_value() ? (", pool-v6 " + cfg_.pool_v6).c_str() : "",
         cfg_.psk.has_value() ? ", PSK admission enabled" : "");
 
     loop_.add_fd(udp_fd_, [this] { on_udp(); });

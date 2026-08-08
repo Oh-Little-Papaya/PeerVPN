@@ -7,8 +7,8 @@
 namespace pvpn {
 
 static const char* kUsage = R"(usage:
-  peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--data-dir /var/lib/peervpn] [--psk <hex64>]
-  peervpn edge --supernode <ip>:9000 [--supernode <ip>:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
+  peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--pool-v6 fd00:10::/64] [--data-dir /var/lib/peervpn] [--psk <hex64>]
+  peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
                [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>] [--psk <hex64>]
 )";
 
@@ -53,6 +53,8 @@ Config parse_args(int argc, char** argv) {
             cfg.listen = next("--listen");
         } else if (a == "--pool") {
             cfg.pool = next("--pool");
+        } else if (a == "--pool-v6") {
+            cfg.pool_v6 = next("--pool-v6");
         } else if (a == "--supernode") {
             cfg.supernodes.push_back(next("--supernode"));
         } else if (a == "--tun") {

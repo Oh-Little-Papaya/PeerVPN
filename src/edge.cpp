@@ -61,25 +61,40 @@ uint32_t ctrl_ts_now() { return static_cast<uint32_t>(std::time(nullptr)); }
 
 Edge::Edge(const Config& cfg) : cfg_(cfg) {}
 
-// 改进 6：枚举本机局域网 IPv4 候选地址（排除回环与本 VPN 的 TUN 网卡），
-// 端口取 UDP socket 绑定端口；注册时上报，同网段的 peer 可直接打通局域网地址
+// 改进 6/16：枚举本机局域网候选地址（排除回环与本 VPN 的 TUN 网卡；v6 只取全球单播，
+// 跳过链路本地 fe80::/10——链路本地地址带 scope 无法作为打洞候选），
+// 端口取 UDP socket 绑定端口（双栈 socket 同端口收发 v4/v6）；注册时上报，
+// 同网段的 peer 可直接打通局域网地址
 std::vector<AddrCand> Edge::enum_local_addrs() {
     std::vector<AddrCand> out;
-    sockaddr_in bound{};
+    sockaddr_storage bound{};
     socklen_t blen = sizeof(bound);
     if (getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) < 0) return out;
-    uint16_t port = ntohs(bound.sin_port);
+    uint16_t port = addr_port(bound);
     ifaddrs* ifs = nullptr;
     if (getifaddrs(&ifs) != 0) return out;
     for (ifaddrs* it = ifs; it != nullptr; it = it->ifa_next) {
-        if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) continue;
+        if (it->ifa_addr == nullptr) continue;
         if ((it->ifa_flags & IFF_LOOPBACK) != 0) continue;
         if (cfg_.tun_name == it->ifa_name) continue;  // VPN 虚拟地址不是打洞候选
-        auto* sin = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
-        AddrCand c{ntohl(sin->sin_addr.s_addr), port};
+        AddrCand c;
+        c.port = port;
+        if (it->ifa_addr->sa_family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
+            std::memcpy(c.ip.data(), &sin->sin_addr, 4);
+        } else if (it->ifa_addr->sa_family == AF_INET6) {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(it->ifa_addr);
+            const uint8_t* a = sin6->sin6_addr.s6_addr;
+            if ((a[0] & 0xff) == 0xfe && (a[1] & 0xc0) == 0x80) continue;  // fe80::/10 链路本地
+            if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) continue;
+            c.is_v6 = true;
+            std::memcpy(c.ip.data(), a, 16);
+        } else {
+            continue;
+        }
         bool dup = false;
         for (const auto& e : out) {
-            if (e.ip == c.ip) {
+            if (e.is_v6 == c.is_v6 && e.ip == c.ip) {
                 dup = true;
                 break;
             }
@@ -96,14 +111,7 @@ std::vector<AddrCand> Edge::enum_local_addrs() {
 // 明显快于 45s 心跳超时的被动收敛
 void Edge::check_roaming() {
     auto cur = enum_local_addrs();
-    auto key = [](const AddrCand& c) {
-        return (static_cast<uint64_t>(c.ip) << 16) | c.port;
-    };
-    std::vector<uint64_t> a, b;
-    a.reserve(cur.size());
-    b.reserve(last_local_addrs_.size());
-    for (const auto& c : cur) a.push_back(key(c));
-    for (const auto& c : last_local_addrs_) b.push_back(key(c));
+    auto a = cur, b = last_local_addrs_;
     std::sort(a.begin(), a.end());
     std::sort(b.begin(), b.end());
     if (a == b) return;
@@ -145,7 +153,7 @@ void Edge::send_register() {
 // 改进 3：supernode 控制消息统一校验（TOFU + 签名 + 时间戳）
 bool Edge::check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
                          const Ed25519Pk& sn_pk, const uint8_t* payload, size_t len,
-                         const sockaddr_in& from) {
+                         const sockaddr_storage& from) {
     if (!is_sn_addr(from)) return false;  // 只接受配置的 supernode 发来的控制消息
     // 外层 src 必须是消息内公钥对应的 node_id（防张冠李戴）
     if (node_id_from_pubkey(sn_pk) != h.src) {
@@ -172,13 +180,14 @@ bool Edge::check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
 }
 
 void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t len,
-                               const sockaddr_in& from) {
+                               const sockaddr_storage& from) {
     uint32_t vip;
     Ed25519Pk sn_pk{};
     uint32_t pool_net = 0;
     uint8_t pool_prefix = 0;  // 改进 12：supernode 下发的地址池网段；0 = 未下发（旧版本）
+    std::optional<PoolV6> pool6;  // 改进 16：supernode 下发的 v6 地址池；空 = 未下发（纯 v4）
     std::vector<PeerInfo> peers;
-    if (!parse_register_ack(payload, len, vip, sn_pk, pool_net, pool_prefix, peers)) {
+    if (!parse_register_ack(payload, len, vip, sn_pk, pool_net, pool_prefix, pool6, peers)) {
         log(LogLevel::Warn, "malformed REGISTER_ACK, ignored");
         return;
     }
@@ -187,8 +196,7 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
     // 记录响应时间；中继/查询固定走最近有响应的 supernode
     auto now = std::chrono::steady_clock::now();
     for (size_t i = 0; i < sn_addrs_.size(); i++) {
-        if (sn_addrs_[i].sin_addr.s_addr == from.sin_addr.s_addr &&
-            sn_addrs_[i].sin_port == from.sin_port) {
+        if (addr_equal(sn_addrs_[i], from)) {
             sn_ack_[i] = now;
             if (sn_ack_[i] >= sn_ack_[sn_cur_]) sn_cur_ = i;
         }
@@ -216,8 +224,23 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
         }
         tun_config_addr(cfg_.tun_name, my_vip_, pool_prefix_);
         vip_configured_ = true;
-        log(LogLevel::Info, "registered: vip=%s vpn-net=%s/%d peers=%zu (via %s)",
-            ip_to_string(my_vip_).c_str(), ip_to_string(pool_net_).c_str(), pool_prefix_,
+        // 改进 16：下发了 v6 地址池则派生本节点 v6 虚拟地址（前缀 | v4 vip 低 32 位）并配 TUN。
+        // v6 配置失败只告警（退化为纯 v4），不影响已配好的 v4
+        if (pool6.has_value() && pool6->len >= 8 && pool6->len <= 96) {
+            pool6_net_ = ip6_mask_prefix(pool6->prefix, pool6->len);
+            pool6_prefix_len_ = pool6->len;
+            my_vip6_ = vip6_from_vip4(pool6_net_, my_vip_);
+            try {
+                tun_config_addr6(cfg_.tun_name, my_vip6_, pool6_prefix_len_);
+                pool6_set_ = true;
+            } catch (const std::exception& e) {
+                log(LogLevel::Warn, "v6 overlay disabled: %s", e.what());
+            }
+        }
+        log(LogLevel::Info, "registered: vip=%s%s vpn-net=%s/%d peers=%zu (via %s)",
+            ip_to_string(my_vip_).c_str(),
+            pool6_set_ ? (", vip6=" + ip6_to_string(my_vip6_)).c_str() : "",
+            ip_to_string(pool_net_).c_str(), pool_prefix_,
             peers.size(), addr_to_string(from).c_str());
         // M6：出口/用出口的节点在 TUN 配好后做一次性系统配置
         if (cfg_.exit_node) setup_exit_node();
@@ -247,7 +270,7 @@ bool Edge::covers_vpn_net(uint32_t net, int prefix) const {
     return false;
 }
 
-void Edge::learn_vpn_net(uint32_t net, int prefix, const sockaddr_in& from) {
+void Edge::learn_vpn_net(uint32_t net, int prefix, const sockaddr_storage& from) {
     uint32_t mask = ~0u << (32 - prefix);
     net &= mask;
     if (covers_vpn_net(net, prefix)) return;
@@ -292,10 +315,11 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     if (p.node_id == identity_.id) return nullptr;
     ensure_peer_route(p.vip);  // 改进 12 多 SN：段外 peer 补 /32 TUN 路由
     auto now = std::chrono::steady_clock::now();
-    sockaddr_in addr = make_addr(p.ip, p.port);
-    // 改进 6：打洞候选地址 = supernode 观察到的映射地址（置顶）+ 对端上报的局域网地址等
-    std::vector<sockaddr_in> extra;
-    for (const auto& a : p.addrs) extra.push_back(make_addr(a.ip, a.port));
+    sockaddr_storage addr = addr_from_cand(p.addr);
+    // 改进 6/16：打洞候选地址 = supernode 观察到的映射地址（置顶）+ 对端上报的局域网
+    // 地址等（v4/v6 均可）
+    std::vector<sockaddr_storage> extra;
+    for (const auto& a : p.addrs) extra.push_back(addr_from_cand(a));
     auto cands = merge_candidate_addrs(addr, extra);
     Peer* peer = peers_.find_by_id(p.node_id);
     if (peer == nullptr) {
@@ -315,8 +339,7 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     peer->pk = p.pk;
     peer->last_seen = now;
     peer->cand_addrs = cands;  // 候选地址随 supernode 下发刷新
-    bool addr_changed = peer->addr.sin_addr.s_addr != addr.sin_addr.s_addr ||
-                        peer->addr.sin_port != addr.sin_port;
+    bool addr_changed = !addr_equal(peer->addr, addr);
     // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同。
     // 改进 7：但对端可能漫游（注册地址已变）——向新地址/全部候选发 PUNCH 探测；
     // 对端真漫游时其回包从新地址到达，note_peer_packet 据此立即切换锁定地址
@@ -339,9 +362,9 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     return peer;
 }
 
-bool Edge::is_sn_addr(const sockaddr_in& a) const {
+bool Edge::is_sn_addr(const sockaddr_storage& a) const {
     for (const auto& sn : sn_addrs_) {
-        if (a.sin_addr.s_addr == sn.sin_addr.s_addr && a.sin_port == sn.sin_port) return true;
+        if (addr_equal(a, sn)) return true;
     }
     return false;
 }
@@ -439,7 +462,7 @@ void Edge::query_peer(uint32_t vip) {
 }
 
 void Edge::handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
-                            const sockaddr_in& from) {
+                            const sockaddr_storage& from) {
     Ed25519Pk sn_pk{};
     std::vector<PeerInfo> peers;
     if (!parse_peer_info(payload, len, sn_pk, peers)) return;
@@ -498,30 +521,33 @@ void Edge::send_punch(Peer& peer) {
 // 与普通打洞并行（首轮喷扫突发抢在对端 PUNCH 到达前建立 conntrack，否则元组被抢占形成
 // 死锁）；规模受限（kSprayRounds 轮 × kSprayPortsPerRound 端口，见 peer.h），避免变成端口扫描器。
 void Edge::send_spray(Peer& peer) {
+    // v6 通常无 NAT（映射端口不会被改判），喷扫无意义，只对 v4 peer 喷扫
+    if (addr_is_v6(peer.addr)) return;
     auto& path = peer.path;
     uint32_t seed = (static_cast<uint32_t>(peer.id[0]) << 24) |
                     (static_cast<uint32_t>(peer.id[1]) << 16) |
                     (static_cast<uint32_t>(peer.id[2]) << 8) | peer.id[3];
-    uint16_t base = ntohs(peer.addr.sin_port);
+    uint16_t base = addr_port(peer.addr);
     auto ports = spray_ports(base, path.spray_round, seed);
     Header h;
     h.type = kMsgPunch;
     h.dst = peer.id;
     h.src = identity_.id;
     auto pkt = encode_packet(h, {});
-    sockaddr_in to = peer.addr;  // 喷扫只针对对端被观察到的公网 IP（局域网候选直接 PUNCH 即可）
+    sockaddr_storage to = peer.addr;  // 喷扫只针对对端被观察到的公网 IP（局域网候选直接 PUNCH 即可）
+    auto* to4 = reinterpret_cast<sockaddr_in*>(&to);
     for (uint16_t port : ports) {
-        to.sin_port = htons(port);
+        to4->sin_port = htons(port);
         udp_tx_.push(pkt.data(), pkt.size(), to);
     }
     path.spray_round++;
     path.last_spray = std::chrono::steady_clock::now();
     log(LogLevel::Info, "spray: peer %s round %u/%u, %zu ports near %s:%u",
         node_id_hex(peer.id).c_str(), path.spray_round, kSprayRounds, ports.size(),
-        ip_to_string(ntohl(peer.addr.sin_addr.s_addr)).c_str(), base);
+        addr_to_string(peer.addr).c_str(), base);
 }
 
-void Edge::handle_punch(const Header& h, const sockaddr_in& from) {
+void Edge::handle_punch(const Header& h, const sockaddr_storage& from) {
     if (h.dst != identity_.id) return;
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr) return;  // 只接受 peer 表内节点，防任意 UDP 包冒充打通
@@ -531,14 +557,13 @@ void Edge::handle_punch(const Header& h, const sockaddr_in& from) {
     if (now - peer->path.last_punch >= kPunchInterval) send_punch(*peer);
 }
 
-void Edge::note_peer_packet(Peer& peer, const sockaddr_in& from) {
+void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
     if (cfg_.relay_only) return;
     if (is_sn_addr(from)) return;  // 经中继来的包不能证明直连
     // 来源地址属于另一个已知 peer => 包是经它转发的，不能据此确认与本 peer 直连
     const Peer* fwd = peers_.find_by_addr(from);
     if (fwd != nullptr && fwd->id != peer.id) return;
-    bool addr_changed = peer.addr.sin_addr.s_addr != from.sin_addr.s_addr ||
-                        peer.addr.sin_port != from.sin_port;
+    bool addr_changed = !addr_equal(peer.addr, from);
     peer.addr = from;              // 以实测来源地址为准（NAT 映射地址）
     peer.path.direct_verified = std::chrono::steady_clock::now();
     if (peer.path.state != PathState::Direct) {
@@ -615,7 +640,7 @@ void Edge::maybe_initiate_handshake(Peer& peer) {
 }
 
 void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t len,
-                                 const sockaddr_in& from) {
+                                 const sockaddr_storage& from) {
     HandshakeInitData d;
     if (!verify_handshake_init(payload, len, h.src, identity_.id, d)) {
         log(LogLevel::Warn, "bad HANDSHAKE_INIT from %s (src=%s), ignored",
@@ -702,7 +727,7 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
 }
 
 void Edge::handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
-                                 const sockaddr_in& from) {
+                                 const sockaddr_storage& from) {
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr) return;
     auto& sess = peer->session;
@@ -912,7 +937,7 @@ void Edge::poison_route(const NodeId& dest) {
 }
 
 void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t len,
-                               const sockaddr_in& from) {
+                               const sockaddr_storage& from) {
     Peer* adv = peers_.find_by_id(h.src);
     if (adv == nullptr) return;  // 只接受 peer 表内节点的通告
     uint64_t ts = 0;
@@ -980,7 +1005,7 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
 }
 
 void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
-                       size_t len, const sockaddr_in& from) {
+                       size_t len, const sockaddr_storage& from) {
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr || peer->session.state != SessionState::Established) return;
     auto& sess = peer->session;
@@ -1021,16 +1046,31 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
     sess.last_activity = now;
     // M6 出口：内层 IP 目的不在 VPN 网段 => 写 TUN 后由内核转发+MASQUERADE 出访
     if (cfg_.exit_node && plain.size() >= 20) {
-        uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
-                       (static_cast<uint32_t>(plain[17]) << 16) |
-                       (static_cast<uint32_t>(plain[18]) << 8) | plain[19];
-        if (dst != my_vip_ && !in_vpn_net(dst)) {
-            uint32_t src = (static_cast<uint32_t>(plain[12]) << 24) |
-                           (static_cast<uint32_t>(plain[13]) << 16) |
-                           (static_cast<uint32_t>(plain[14]) << 8) | plain[15];
-            if (exit_fwd_seen_.insert({src, dst}).second)
-                log(LogLevel::Info, "exit: forward %s -> %s via kernel NAT",
-                    ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+        int ver = plain[0] >> 4;
+        if (ver == 4) {
+            uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
+                           (static_cast<uint32_t>(plain[17]) << 16) |
+                           (static_cast<uint32_t>(plain[18]) << 8) | plain[19];
+            if (dst != my_vip_ && !in_vpn_net(dst)) {
+                uint32_t src = (static_cast<uint32_t>(plain[12]) << 24) |
+                               (static_cast<uint32_t>(plain[13]) << 16) |
+                               (static_cast<uint32_t>(plain[14]) << 8) | plain[15];
+                if (exit_fwd_seen_.insert({src, dst}).second)
+                    log(LogLevel::Info, "exit: forward %s -> %s via kernel NAT",
+                        ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+            }
+        } else if (ver == 6 && plain.size() >= 40 && pool6_set_) {
+            // 改进 16：v6 出访——目的不在 v6 池网段 => 写 TUN 由内核转发 + NAT66 出访
+            std::array<uint8_t, 16> dst6{}, src6{};
+            std::memcpy(src6.data(), plain.data() + 8, 16);
+            std::memcpy(dst6.data(), plain.data() + 24, 16);
+            if (dst6 != my_vip6_ && !in_pool6(dst6)) {
+                // 日志去重复用 exit_fwd_seen_（v6 地址折进低 32 位，仅用于日志去重）
+                std::pair<uint32_t, uint32_t> key{vip4_from_vip6(src6), vip4_from_vip6(dst6)};
+                if (exit_fwd_seen_.insert(key).second)
+                    log(LogLevel::Info, "exit: forward6 [%s] -> [%s] via kernel NAT66",
+                        ip6_to_string(src6).c_str(), ip6_to_string(dst6).c_str());
+            }
         }
     }
     if (!plain.empty() && write(tun_fd_, plain.data(), plain.size()) < 0)
@@ -1062,6 +1102,30 @@ void Edge::setup_exit_node() {
         throw std::runtime_error("exit-node: iptables MASQUERADE setup failed（需要 iptables）");
     log(LogLevel::Info, "exit node enabled: ip_forward=1, MASQUERADE src %s/%d",
         ip_to_string(pool_net_).c_str(), pool_prefix_);
+    // 改进 16：v6 池存在时配 v6 出访（NAT66）。best effort——失败只告警，不影响 v4 出口
+    if (pool6_set_) {
+        const char* kFwd6 = "/proc/sys/net/ipv6/conf/all/forwarding";
+        auto read6 = [&] {
+            std::ifstream in(kFwd6);
+            std::string v;
+            in >> v;
+            return v;
+        };
+        if (read6() != "1") {
+            std::ofstream out(kFwd6, std::ios::trunc);
+            out << "1";
+            out.close();
+        }
+        if (read6() != "1")
+            log(LogLevel::Warn,
+                "exit-node: cannot enable ipv6 forwarding（容器请用 --sysctl "
+                "net.ipv6.conf.all.forwarding=1），v6 出访不可用");
+        else if (ensure_masquerade6())
+            log(LogLevel::Info, "exit node v6 enabled: forwarding=1, NAT66 src %s/%d",
+                ip6_to_string(pool6_net_).c_str(), pool6_prefix_len_);
+        else
+            log(LogLevel::Warn, "exit-node: ip6tables MASQUERADE setup failed，v6 出访不可用");
+    }
 }
 
 // 对指定 VPN 网段确保 MASQUERADE 规则存在（幂等：先 -C 检查再 -A 追加）。
@@ -1070,6 +1134,16 @@ bool Edge::ensure_masquerade(uint32_t net, int prefix) {
     std::string cidr = ip_to_string(net) + "/" + std::to_string(prefix);
     std::string check = "iptables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
     std::string add = "iptables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
+    return std::system(check.c_str()) == 0 || std::system(add.c_str()) == 0;
+}
+
+// 改进 16：v6 池网段的 NAT66（ip6tables MASQUERADE），幂等
+bool Edge::ensure_masquerade6() {
+    if (!pool6_set_) return false;
+    std::string cidr = ip6_to_string(pool6_net_) + "/" + std::to_string(pool6_prefix_len_);
+    std::string check =
+        "ip6tables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
+    std::string add = "ip6tables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
     return std::system(check.c_str()) == 0 || std::system(add.c_str()) == 0;
 }
 
@@ -1099,6 +1173,20 @@ void Edge::setup_exit_client() {
         log(LogLevel::Warn, "cannot set rp_filter=2（容器请用 --sysctl net.ipv4.conf.all.rp_filter=2）");
     log(LogLevel::Info, "use-exit: policy routing ready (table %d default dev %s)", kExitTable,
         cfg_.tun_name.c_str());
+    // 改进 16：v6 池存在时补 v6 策略路由（结构同 v4）。best effort——失败只告警，不影响 v4
+    if (pool6_set_) {
+        std::string cidr6 = ip6_to_string(pool6_net_) + "/" + std::to_string(pool6_prefix_len_);
+        std::string cmd6a = "ip -6 rule add fwmark 0x70 priority 100 2>/dev/null";
+        std::string cmd6b = "ip -6 rule add not to " + cidr6 + " lookup " +
+                            std::to_string(kExitTable) + " priority 200 2>/dev/null";
+        std::string cmd6c = "ip -6 route replace default dev " + cfg_.tun_name + " table " +
+                            std::to_string(kExitTable);
+        if (std::system(cmd6a.c_str()) != 0 || std::system(cmd6b.c_str()) != 0 ||
+            std::system(cmd6c.c_str()) != 0)
+            log(LogLevel::Warn, "use-exit: v6 policy routing setup failed，v6 出访不可用");
+        else
+            log(LogLevel::Info, "use-exit: v6 policy routing ready (table %d)", kExitTable);
+    }
 }
 
 // 改进 10：出口连通性自测。周期性非阻塞 TCP connect 到 --exit-probe:53（选 TCP 而非 ICMP：
@@ -1162,9 +1250,10 @@ void Edge::exit_probe_tick() {
     // 与 use-exit 策略路由配套：探测包打 SO_MARK 留在主表，防回环进隧道
     int mark = static_cast<int>(kSelfFwmark);
     setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));  // best effort
-    sockaddr_in to = make_addr(exit_probe_ip_, kExitProbePort);
+    auto to_ss = make_addr(exit_probe_ip_, kExitProbePort);  // v4 探测目标
+    const auto& to = *reinterpret_cast<const sockaddr_in*>(&to_ss);
     exit_probe_fd_ = fd;
-    if (connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0) {
         finish(true);  // 立即连通（本网等）
         return;
     }
@@ -1307,34 +1396,68 @@ void Edge::on_tun() {
         ssize_t n = read(tun_fd_, buf, sizeof(buf));
         if (n <= 0) break;  // EAGAIN
         if (n < 20) continue;
-        if ((buf[0] >> 4) != 4) continue;  // 仅处理 IPv4
+        int ver = buf[0] >> 4;
 
-        // 目的虚拟 IP（IPv4 头部偏移 16）
-        uint32_t dst_vip = (static_cast<uint32_t>(buf[16]) << 24) |
-                           (static_cast<uint32_t>(buf[17]) << 16) |
-                           (static_cast<uint32_t>(buf[18]) << 8) | buf[19];
-        if (dst_vip == my_vip_) continue;
+        Peer* peer = nullptr;
+        if (ver == 4) {
+            // 目的虚拟 IP（IPv4 头部偏移 16）
+            uint32_t dst_vip = (static_cast<uint32_t>(buf[16]) << 24) |
+                               (static_cast<uint32_t>(buf[17]) << 16) |
+                               (static_cast<uint32_t>(buf[18]) << 8) | buf[19];
+            if (dst_vip == my_vip_) continue;
 
-        Peer* peer = peers_.find_by_vip(dst_vip);
-        if (peer == nullptr) {
-            // 目的在 VPN 网段内（supernode 下发的地址池，改进 12）：未知地址向 supernode 查询
-            if (in_vpn_net(dst_vip)) {
-                query_peer(dst_vip);
-                continue;
-            }
-            // 外网流量：走出口节点（M6）
-            if (cfg_.use_exit && exit_selected_ != NodeId{})
-                peer = peers_.find_by_id(exit_selected_);
+            peer = peers_.find_by_vip(dst_vip);
             if (peer == nullptr) {
-                auto now = std::chrono::steady_clock::now();
-                if (now - last_noexit_log_ > std::chrono::seconds(5)) {
-                    last_noexit_log_ = now;
-                    log(LogLevel::Warn, "no exit node for %s, dropped",
-                        ip_to_string(dst_vip).c_str());
+                // 目的在 VPN 网段内（supernode 下发的地址池，改进 12）：未知地址向 supernode 查询
+                if (in_vpn_net(dst_vip)) {
+                    query_peer(dst_vip);
+                    continue;
                 }
-                continue;
+                // 外网流量：走出口节点（M6）
+                if (cfg_.use_exit && exit_selected_ != NodeId{})
+                    peer = peers_.find_by_id(exit_selected_);
+                if (peer == nullptr) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last_noexit_log_ > std::chrono::seconds(5)) {
+                        last_noexit_log_ = now;
+                        log(LogLevel::Warn, "no exit node for %s, dropped",
+                            ip_to_string(dst_vip).c_str());
+                    }
+                    continue;
+                }
             }
+        } else if (ver == 6) {
+            // 改进 16：v6 overlay。v6 虚拟地址 = 池前缀 | v4 vip 低 32 位（确定性派生），
+            // 按低 32 位反查 peer 的 v4 vip 即得路由目标
+            if (n < 40 || !pool6_set_) continue;
+            std::array<uint8_t, 16> dst6{};
+            std::memcpy(dst6.data(), buf + 24, 16);  // IPv6 头部目的地址偏移 24
+            if (dst6 == my_vip6_) continue;
+            if (in_pool6(dst6)) {
+                uint32_t vip4 = vip4_from_vip6(dst6);
+                peer = peers_.find_by_vip(vip4);
+                if (peer == nullptr) {
+                    query_peer(vip4);  // 未知 v6 虚拟地址按内嵌的 v4 vip 向 supernode 查询
+                    continue;
+                }
+            } else {
+                // v6 外网流量：走出口节点（NAT66 出访）
+                if (cfg_.use_exit && exit_selected_ != NodeId{})
+                    peer = peers_.find_by_id(exit_selected_);
+                if (peer == nullptr) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last_noexit_log_ > std::chrono::seconds(5)) {
+                        last_noexit_log_ = now;
+                        log(LogLevel::Warn, "no exit node for [%s], dropped",
+                            ip6_to_string(dst6).c_str());
+                    }
+                    continue;
+                }
+            }
+        } else {
+            continue;  // 非 IPv4/IPv6 包忽略
         }
+
         if (peer->path.state == PathState::Idle) start_punch(*peer);  // 有流量才开始打洞
 
         if (peer->session.state != SessionState::Established) {
@@ -1374,7 +1497,7 @@ void Edge::on_udp() {
     for (size_t i = 0; i < pkts; i++) {
         uint8_t* buf = udp_rx_.data(i);
         size_t n = udp_rx_.len(i);
-        const sockaddr_in& from = udp_rx_.from(i);
+        const sockaddr_storage& from = udp_rx_.from(i);
         Header h;
         if (!decode_header(buf, n, h)) continue;
         const uint8_t* payload = buf + kHeaderLen;
@@ -1413,9 +1536,9 @@ void Edge::on_udp() {
 
 int Edge::run() {
     identity_ = load_or_create_identity(cfg_.data_dir);
-    // 多 supernode（M7）：可配多个，向全部注册
+    // 多 supernode（M7）：可配多个，向全部注册（地址支持 v4/v6，改进 16）
     for (const auto& s : cfg_.supernodes) {
-        sockaddr_in a{};
+        sockaddr_storage a{};
         if (!parse_addr(s, a)) throw std::invalid_argument("invalid --supernode addr: " + s);
         sn_addrs_.push_back(a);
     }
