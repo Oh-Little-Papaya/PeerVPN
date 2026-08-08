@@ -337,13 +337,13 @@ bool derive_session_keys(const X25519Sk& eph_sk, const X25519Pk& peer_eph_pk,
 namespace {
 constexpr size_t kMaxRouteEntries = 64;
 
-// 签名内容：advertiser_id || timestamp(BE) || 0x01 || 路由条目 || 0x02 || 出口条目
-std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint32_t ts,
+// 签名内容：advertiser_id || timestamp(8B BE 毫秒，改进 9) || 0x01 || 路由条目 || 0x02 || 出口条目
+std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint64_t ts,
                                      const std::vector<RouteEntry>& entries,
                                      const std::vector<RouteEntry>& exits) {
     std::vector<uint8_t> m;
     m.insert(m.end(), advertiser.begin(), advertiser.end());
-    put_be32(m, ts);
+    put_be64(m, ts);
     m.push_back(0x01);
     for (const auto& e : entries) {
         m.insert(m.end(), e.dest.begin(), e.dest.end());
@@ -358,7 +358,7 @@ std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint32_t ts,
 }
 } // namespace
 
-std::vector<uint8_t> build_route_update(const Identity& self, uint32_t ts,
+std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
                                         const std::vector<RouteEntry>& entries,
                                         const std::vector<RouteEntry>& exit_entries) {
     ensure_sodium();
@@ -373,7 +373,10 @@ std::vector<uint8_t> build_route_update(const Identity& self, uint32_t ts,
     sign(self.sk, "PVPN-RTU", body, sig);
 
     TlvWriter w;
-    w.put_u32(kTagTimestamp, ts);
+    // 改进 9：时间戳 8B BE 毫秒（旧格式为 4B 秒，不兼容）
+    std::vector<uint8_t> tsb;
+    put_be64(tsb, ts);
+    w.put(kTagTimestamp, tsb.data(), static_cast<uint16_t>(tsb.size()));
     for (const auto& e : es) {
         uint8_t tmp[17];
         std::memcpy(tmp, e.dest.data(), 16);
@@ -391,12 +394,12 @@ std::vector<uint8_t> build_route_update(const Identity& self, uint32_t ts,
 }
 
 bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& expected_pk,
-                         const NodeId& advertiser_id, uint32_t last_accepted_ts,
-                         uint32_t& ts_out, std::vector<RouteEntry>& out,
+                         const NodeId& advertiser_id, uint64_t last_accepted_ts,
+                         uint64_t& ts_out, std::vector<RouteEntry>& out,
                          std::vector<RouteEntry>& exits_out) {
     ensure_sodium();
     bool got_ts = false, got_sig = false;
-    uint32_t ts = 0;
+    uint64_t ts = 0;
     Ed25519Sig sig{};
     out.clear();
     exits_out.clear();
@@ -405,10 +408,8 @@ bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& ex
     const uint8_t* value;
     uint16_t vlen;
     while (r.next(tag, value, vlen)) {
-        if (tag == kTagTimestamp && vlen == 4) {
-            uint32_t be;
-            std::memcpy(&be, value, 4);
-            ts = ntohl(be);
+        if (tag == kTagTimestamp && vlen == 8) {  // 改进 9：8B BE 毫秒
+            for (int i = 0; i < 8; i++) ts = (ts << 8) | value[i];
             got_ts = true;
         } else if ((tag == kTagRouteEntry || tag == kTagExitEntry) && vlen == 17) {
             auto& dst_list = tag == kTagRouteEntry ? out : exits_out;

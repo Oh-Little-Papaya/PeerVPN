@@ -12,7 +12,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-SCENARIOS="m1 m2 m3 m4 m5 m6 m7_multisn m7_failover m8"
+SCENARIOS="m1 m2 m3 m4 m5 m6 m7_multisn m7_failover m8 m9"
 ALL="unit $SCENARIOS"
 FAST=0
 ONLY=()

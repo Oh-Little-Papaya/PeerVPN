@@ -142,5 +142,28 @@ if [ "$relay_n" != "0" ]; then
 fi
 echo "ok: supernode relayed 0 DATA packets (multihop confirmed)"
 
+echo "== 改进 8：杀掉 B，A/C 上到对端的路由应快速清除（触发更新 + 毒化传播，远小于 60s 过期）=="
+A_RM_BEFORE=$(docker logs "$EA" 2>&1 | grep -c "removed" || true)
+C_RM_BEFORE=$(docker logs "$EC" 2>&1 | grep -c "removed" || true)
+T0=$(date +%s)
+docker rm -f "$EB" >/dev/null || { echo "FAIL: kill B"; exit 1; }
+cleared=0
+for _ in $(seq 1 28); do
+    a_rm=$(docker logs "$EA" 2>&1 | grep -c "removed" || true)
+    c_rm=$(docker logs "$EC" 2>&1 | grep -c "removed" || true)
+    [ "$a_rm" -gt "$A_RM_BEFORE" ] && [ "$c_rm" -gt "$C_RM_BEFORE" ] && { cleared=1; break; }
+    sleep 2
+done
+ELAPSED=$(( $(date +%s) - T0 ))
+if [ "$cleared" != 1 ]; then
+    echo "FAIL: routes not removed on A/C within 56s after killing B (elapsed ${ELAPSED}s)"
+    echo "--- A logs ---"; docker logs "$EA" 2>&1 | tail -10
+    echo "--- C logs ---"; docker logs "$EC" 2>&1 | tail -10
+    exit 1
+fi
+echo "ok: routes removed on A and C ${ELAPSED}s after killing B (<60s expiry)"
+docker logs "$EA" 2>&1 | grep "removed" | tail -1
+docker logs "$EC" 2>&1 | grep "removed" | tail -1
+
 echo "M5 TEST PASSED"
 exit 0

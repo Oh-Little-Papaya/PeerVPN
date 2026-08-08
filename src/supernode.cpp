@@ -155,7 +155,12 @@ void Supernode::on_udp() {
             log(LogLevel::Error, "allocate vip failed: %s", e.what());
             continue;
         }
-        bool is_new = peers_.find_by_id(node_id) == nullptr;
+        const Peer* existing = peers_.find_by_id(node_id);
+        bool is_new = existing == nullptr;
+        // 改进 7：注册来源地址变化（节点漫游 / NAT 映射变化）
+        bool addr_changed = existing != nullptr &&
+                            (existing->addr.sin_addr.s_addr != from.sin_addr.s_addr ||
+                             existing->addr.sin_port != from.sin_port);
         peers_.upsert(node_id, vip, from, pk);
         // 候选地址（改进 6）：观察到的注册来源地址置顶 + edge 上报的局域网地址，去重限量；
         // 每次注册刷新（局域网地址可能变化）
@@ -181,6 +186,29 @@ void Supernode::on_udp() {
         ah.src = identity_.id;
         auto pkt = encode_packet(ah, ack_payload);
         udp_send(udp_fd_, pkt.data(), pkt.size(), from);
+
+        // 改进 7：注册地址变化 => 主动把新地址（PEER_INFO）推送给其余在线 peer。
+        // 对端收到后向新地址探测打洞（Direct 保留实测地址、漫游回包到达即切换），
+        // 明显快于 45s 心跳超时的被动收敛
+        if (addr_changed) {
+            PeerInfo pi = peer_to_info(*peers_.find_by_id(node_id));
+            size_t notified = 0;
+            for (const auto& p : peers_.list()) {
+                if (p.id == node_id) continue;
+                auto push = build_peer_info(identity_.pk, {pi});
+                control_sign(identity_, "PVPN-PINFO", kMsgPeerInfo, p.id, now_unix(), nullptr,
+                             push);
+                Header ph;
+                ph.type = kMsgPeerInfo;
+                ph.dst = p.id;
+                ph.src = identity_.id;
+                auto push_pkt = encode_packet(ph, push);
+                udp_send(udp_fd_, push_pkt.data(), push_pkt.size(), p.addr);
+                notified++;
+            }
+            log(LogLevel::Info, "peer %s addr changed -> %s, pushed to %zu peer(s) (roaming?)",
+                node_id_hex(node_id).c_str(), addr_to_string(from).c_str(), notified);
+        }
     }
 }
 

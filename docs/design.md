@@ -65,7 +65,7 @@
 2. **路由通告**：peer 之间周期性交换"我能到达哪些节点、跳数多少"（距离矢量）。A 从 B 得知 B 能到 C，A 就生成 `C -> 下一跳 B` 的路由。这解决"A 通过 B 认识 C"。
 3. **出口路由（默认路由）**：能通外网的节点宣告自己是 exit node（`0.0.0.0/0` 可用）。其他节点按需把默认路由指向某个 exit node 的虚拟 IP。
 
-路由条目带跳数和超时，用于防环（跳数上限，如 16）和故障收敛（超时删除 + 触发更新）。
+路由条目带跳数和超时，用于防环（跳数上限，如 16）和故障收敛（超时删除 + 触发更新）。收敛加速（已实现）：**毒化逆转**——向 peer X 通告时，下一跳为 X 的路由以跳数=16（不可达）回告，X 永远不会把经本节点的路径当作可行路由，防计数到无穷大；**触发更新**——本地路由失效（删除/过期/下一跳失联）立即（1s tick 内）向所有 peer 发不可达通告并持有传播窗口（30s），不等 60s 过期自然消失；收到 hops≥16 的条目视为不可达，当前路由若正是经通告者学到则删除并继续传播。ROUTE_UPDATE 时间戳为墙钟毫秒（签名覆盖），同秒多次通告不会被误拒。
 
 ## 4. 连接建立流程
 
@@ -102,6 +102,7 @@
 
 - 每个 peer 会话有 keepalive（Direct 状态 15s 空闲发 PUNCH 兼作心跳，维持 NAT 映射），45s 无确认回退重打洞或切中继。
 - 网络切换（IP 变化）时重新注册 + 重建会话；局域网候选地址随每次注册（10s）重新枚举刷新。
+- **节点漫游快速收敛（已实现）**：edge 每 5s 枚举本机接口地址，发现地址集变化（漫游/网络切换）立即向所有 supernode 重注册（不等 10s 周期），并对所有 Direct peer 主动发 PUNCH 重建映射；对端视角下，任何来自已知 peer 新地址的合法包（验签/解密通过）都立即更新锁定地址并记日志；supernode 发现节点注册地址变化时主动把新地址 PEER_INFO 推送给其余在线 peer，对端据此向新地址探测打洞（Direct 保留实测地址不盲切，漫游回包到达即切换）。实测漫游后秒级恢复，不再依赖 45s 心跳超时被动收敛。
 
 ## 5. 出口节点（访问外网）
 
@@ -158,10 +159,10 @@
 | PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址（PEER_QUERY 由已注册 edge 签名）；supernode 签名应答，也可主动推送（打洞协助） |
 | PUNCH | edge <-> edge | NAT 打洞包 |
 | HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 发起方时间戳 + 长期密钥签名） |
-| ROUTE_UPDATE | edge <-> edge | 路由通告（可达节点列表 + 跳数 + 出口标志），周期 + 触发式，发布节点签名 |
+| ROUTE_UPDATE | edge <-> edge | 路由通告（可达节点列表 + 跳数 + 出口标志），周期 + 触发式，发布节点签名；时间戳为 8B 墙钟毫秒（TIMESTAMP TLV，签名覆盖，单调防重放）；毒化逆转（下一跳为接收方的路由以跳数=16 回告）+ 失效立即触发不可达通告（见 §3.1） |
 | RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部；转发前做源端认证：src 已注册且注册地址 == 包来源地址） |
 
-控制消息签名相关 TLV（改进 3）：TIMESTAMP（tag 8，4B unix 秒 BE）、SIGNATURE（tag 9，64B Ed25519）、AUTH_MAC（tag 11，32B HMAC-SHA256，仅配 PSK 时）；签名/HMAC 覆盖 `msg_type || dst || src || timestamp || 其余全部 TLV 原文`，由 `control_sign` / `control_verify`（crypto.*）统一处理。
+控制消息签名相关 TLV（改进 3）：TIMESTAMP（tag 8，控制面为 4B unix 秒 BE；ROUTE_UPDATE 为 8B 墙钟毫秒 BE，改进 9）、SIGNATURE（tag 9，64B Ed25519）、AUTH_MAC（tag 11，32B HMAC-SHA256，仅配 PSK 时）；签名/HMAC 覆盖 `msg_type || dst || src || timestamp || 其余全部 TLV 原文`，由 `control_sign` / `control_verify`（crypto.*）统一处理。
 
 多候选地址相关 TLV（改进 5/6）：ADDR（tag 3，6B IPv4+port，REGISTER 中重复出现，edge 上报的本机局域网地址）、PEER_ADDRS（tag 12，`node_id(16B) + addr(6B)*n`，REGISTER_ACK / PEER_INFO 中每 peer 的额外候选地址；主地址仍在 PEER_ENTRY 里）。候选地址在 supernode 侧去重、上限 8 个（观察地址置顶），见 §4.2。
 
@@ -226,7 +227,7 @@ PeerVPN/
   - 注意：Linux netfilter MASQUERADE 是"近似 restricted-cone"——单方先到 NAT 的入向 PUNCH 会占用 conntrack 元组，导致对端出向映射被改判端口形成死锁（靠双方同时打洞 + 中继兜底缓解）；docker 测试场景 A 用入向 DNAT 模拟 full-cone 保证确定性，场景 B 用防火墙规则模拟打洞必失败验证中继回退。
 - **M5 多跳路由**：距离矢量路由交换，A->B->C 三跳 ping 通。✅ 已完成
   - 路由表（routing.{h,cpp}）：`目的 node_id -> 下一跳 node_id, 跳数, 刷新时间`；同下一跳权威更新、异下一跳只接受更优；跳数上限 16；60s 未刷新过期；下一跳失联级联删除。
-  - ROUTE_UPDATE（0x14）：`TIMESTAMP(4B) + ROUTE_ENTRY(17B: node_id+hops)*n + SIGNATURE(64B)`，签名覆盖通告者 id + 时间戳 + 全部条目；时间戳单调防重放；周期 15s + 变化触发（1s tick）；水平分割（从 X 学到的不回发 X）。
+  - ROUTE_UPDATE（0x14）：`TIMESTAMP + ROUTE_ENTRY(17B: node_id+hops)*n + SIGNATURE(64B)`，签名覆盖通告者 id + 时间戳 + 全部条目；时间戳单调防重放；周期 15s + 变化触发（1s tick）。改进 8 起为**毒化逆转**（从 X 学到的以跳数=16 回告 X）+ 失效立即触发不可达通告；改进 9 起时间戳为 8B 毫秒（原 4B 秒，不兼容）。
   - 选路优先级：Direct 直连 > 多跳路由 > supernode 中继。注意 Relayed（经中继可达）不算"1 跳直连"——有多跳路由时照样学，否则回包会错误地走中继。
   - 转发：edge 收到 dst 不是自己的包 ttl-1 后按优先级发下一跳，payload 不触碰（AAD 不含 TTL，中继/多跳不破坏 AEAD）。E2E 握手消息同样按路由表转发，跨多跳建会话验证通过。
   - 邻接 proactive 化：新 peer 入表即打洞（多跳路由要求邻接先于用户流量存在）。
@@ -244,6 +245,10 @@ PeerVPN/
 - **M8 打洞增强**：多候选地址并行打洞 + 端口预测喷扫。✅ 已完成
   - 多候选地址（改进 6）：edge 注册上报本机局域网地址（ADDR TLV）；supernode 注册表每节点维护候选集（观察地址置顶 + 上报地址，去重上限 8，随注册刷新），REGISTER_ACK / PEER_INFO 经 PEER_ADDRS TLV 全量下发；打洞向全部候选并行 PUNCH，同网段走局域网直连（m1 断言日志可见）。
   - 端口预测喷扫（改进 5）：与普通打洞并行，向对端观察 IP 喷扫预测端口（round 0：观察端口 ±1..±32；round 1..4：确定性伪随机 64 端口；每 200ms 一轮最多 5 轮，见 §4.2）。docker 场景 m8 用确定性端口改判 NAT（观察端口 +30 + 改判端口入向 DNAT 模拟宽松过滤）端到端验证"预测窗口命中 -> 锁定真实映射端口 -> 打通"；真·对称 NAT / conntrack 死锁（伪随机改判偏移 + 元组互抢）docker 无法模拟，仅单元测试覆盖端口生成逻辑（tests/test_peer.cpp），未端到端验证。
+- **M9 收敛加速**：漫游快速收敛 + 距离矢量毒化逆转/触发更新 + ROUTE_UPDATE 毫秒时间戳。✅ 已完成
+  - 节点漫游（改进 7）：edge 每 5s 枚举本机接口地址，变化立即重注册 + 对 Direct peer 主动 PUNCH；已知 peer 新地址的合法包立即切换锁定地址；supernode 注册地址变化主动 PEER_INFO 推送其余 peer（见 §4.3）。docker m9：edge 容器换 IP 后 <15s 恢复 ping（实测秒级，旧行为需 45s 心跳超时）。
+  - 毒化逆转 + 触发更新（改进 8）：下一跳为 X 的路由以 hops=16 回告（替代水平分割）；路由失效（删除/过期/下一跳失联）立即触发不可达通告并持有 30s 传播窗口；接收方对 hops>=16 条目仅删除"正是经通告者学到"的路由（见 §3.1）。docker m5 杀 B 后 A/C 路由远小于 60s 清除。
+  - ROUTE_UPDATE 时间戳（改进 9）：4B 秒级改 8B 墙钟毫秒（签名覆盖同步更新），同秒多次通告不再误拒；与旧格式不兼容，直接切换。
 
 每个里程碑都保持可运行、可演示。
 

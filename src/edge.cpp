@@ -34,6 +34,10 @@ constexpr auto kSprayInterval = std::chrono::milliseconds(200);  // 喷扫轮间
 constexpr auto kRouteTick = std::chrono::seconds(1);          // 路由维护 tick 周期
 constexpr auto kRouteAdvertise = std::chrono::seconds(15);    // 周期通告间隔
 constexpr auto kRouteExpire = std::chrono::seconds(60);       // 路由条目过期时间
+// 改进 8：路由失效后不可达通告（hops=kMaxHops）的持有传播窗口（触发更新，不等 60s 过期）
+constexpr auto kPoisonHold = std::chrono::seconds(30);
+// 改进 7：本机接口地址漫游检测周期（发现变化立即重注册 + 对 Direct peer 重打洞）
+constexpr auto kRoamingCheck = std::chrono::seconds(5);
 // M6 出口参数
 constexpr auto kEchoInterval = std::chrono::seconds(5);       // 出口候选 RTT 探测周期
 constexpr int kExitMaxFail = 3;         // ECHO 连续失败这么多次判出口死亡（M7 快速切换）
@@ -85,6 +89,31 @@ std::vector<AddrCand> Edge::enum_local_addrs() {
     }
     freeifaddrs(ifs);
     return out;
+}
+
+// 改进 7：节点漫游主动检测。周期性枚举本机接口地址并与快照比较，发现变化（漫游/
+// 网络切换）立即向所有 supernode 重注册（不等 10s 周期），并对所有 Direct peer 主动
+// 发 PUNCH——对端从本端新地址收到合法包即由 note_peer_packet 更新锁定地址，
+// 明显快于 45s 心跳超时的被动收敛
+void Edge::check_roaming() {
+    auto cur = enum_local_addrs();
+    auto key = [](const AddrCand& c) {
+        return (static_cast<uint64_t>(c.ip) << 16) | c.port;
+    };
+    std::vector<uint64_t> a, b;
+    a.reserve(cur.size());
+    b.reserve(last_local_addrs_.size());
+    for (const auto& c : cur) a.push_back(key(c));
+    for (const auto& c : last_local_addrs_) b.push_back(key(c));
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    if (a == b) return;
+    last_local_addrs_ = cur;
+    log(LogLevel::Info, "local addresses changed (roaming?), re-registering and re-punching");
+    send_register();  // 立即重注册，supernode 侧地址/候选集即时刷新
+    peers_.for_each([this](Peer& p) {
+        if (p.path.state == PathState::Direct) send_punch(p);  // 让对端尽快看到新来源地址
+    });
 }
 
 void Edge::send_register() {
@@ -214,7 +243,21 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     peer->cand_addrs = cands;  // 候选地址随 supernode 下发刷新
     bool addr_changed = peer->addr.sin_addr.s_addr != addr.sin_addr.s_addr ||
                         peer->addr.sin_port != addr.sin_port;
-    // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同
+    // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同。
+    // 改进 7：但对端可能漫游（注册地址已变）——向新地址/全部候选发 PUNCH 探测；
+    // 对端真漫游时其回包从新地址到达，note_peer_packet 据此立即切换锁定地址
+    if (addr_changed && peer->path.state == PathState::Direct) {
+        log(LogLevel::Info, "peer %s registered new address %s, probing (roaming?)",
+            node_id_hex(peer->id).c_str(), addr_to_string(addr).c_str());
+        Header ph;
+        ph.type = kMsgPunch;
+        ph.dst = peer->id;
+        ph.src = identity_.id;
+        auto pkt = encode_packet(ph, {});
+        for (const auto& a : peer->cand_addrs)
+            udp_send(udp_fd_, pkt.data(), pkt.size(), a);
+        return peer;
+    }
     if (addr_changed && peer->path.state != PathState::Direct) {
         peer->addr = addr;
         start_punch(*peer);
@@ -420,12 +463,20 @@ void Edge::note_peer_packet(Peer& peer, const sockaddr_in& from) {
     // 来源地址属于另一个已知 peer => 包是经它转发的，不能据此确认与本 peer 直连
     const Peer* fwd = peers_.find_by_addr(from);
     if (fwd != nullptr && fwd->id != peer.id) return;
+    bool addr_changed = peer.addr.sin_addr.s_addr != from.sin_addr.s_addr ||
+                        peer.addr.sin_port != from.sin_port;
     peer.addr = from;              // 以实测来源地址为准（NAT 映射地址）
     peer.path.direct_verified = std::chrono::steady_clock::now();
     if (peer.path.state != PathState::Direct) {
         peer.path.state = PathState::Direct;
+        poisoned_routes_.erase(peer.id);  // 改进 8：重新一跳可达，停止毒化
         routes_dirty_ = true;  // 可达性变化，触发路由通告
         log(LogLevel::Info, "path to %s: direct (%s)", node_id_hex(peer.id).c_str(),
+            addr_to_string(from).c_str());
+    } else if (addr_changed) {
+        // 改进 7：已知 peer 从新地址发来合法包（验签/解密通过）=> 对端漫游，
+        // 立即更新锁定地址（不等 45s 心跳超时）
+        log(LogLevel::Info, "peer %s roamed, addr -> %s", node_id_hex(peer.id).c_str(),
             addr_to_string(from).c_str());
     }
 }
@@ -439,6 +490,7 @@ void Edge::on_punch_tick() {
             if (now - path.punch_started > kPunchTimeout) {
                 path.state = PathState::Relayed;
                 path.relay_retry = now + kRelayRetry;
+                poisoned_routes_.erase(p.id);  // 改进 8：经中继恢复一跳可达，停止毒化
                 routes_dirty_ = true;  // 变为中继可达，触发路由通告
                 log(LogLevel::Info, "path to %s: relayed (punch timeout)",
                     node_id_hex(p.id).c_str());
@@ -458,7 +510,7 @@ void Edge::on_punch_tick() {
                 path.punch_started = now;
                 path.spray_round = 0;  // 改进 5：喷扫进度复位
                 path.last_spray = {};
-                routes_dirty_ = true;  // 直连失效，触发路由通告
+                poison_route(p.id);  // 改进 8：一跳可达性失效，毒化传播（含触发通告）
                 send_punch(p);
             } else if (now - path.last_tx > kDirectKeepalive) {
                 send_punch(p);  // PUNCH 兼作直连 keepalive，维持 NAT 映射
@@ -679,11 +731,21 @@ void Edge::on_route_tick() {
     }
     for (const auto& d : dead) {
         routes_.remove(d);
-        routes_dirty_ = true;
+        poison_route(d);  // 改进 8：失效立即毒化传播（触发更新，不等 60s 过期）
         log(LogLevel::Info, "route to %s removed (next hop unreachable)",
             node_id_hex(d).c_str());
     }
-    if (routes_.expire(kRouteExpire) > 0) routes_dirty_ = true;
+    std::vector<NodeId> expired;
+    if (routes_.expire(kRouteExpire, &expired) > 0) {
+        for (const auto& d : expired) poison_route(d);  // 改进 8：过期同样毒化传播
+    }
+    // 清理过了持有窗口的毒化条目（不可达通告已充分传播）
+    for (auto it = poisoned_routes_.begin(); it != poisoned_routes_.end();) {
+        if (now >= it->second)
+            it = poisoned_routes_.erase(it);
+        else
+            ++it;
+    }
     select_exit();        // M6：出口自动选择（含候选过期）
     send_echo_probes();   // M6：候选出口 RTT 探测
     if (routes_dirty_ || now - last_advertise_ >= kRouteAdvertise) {
@@ -696,23 +758,22 @@ void Edge::on_route_tick() {
 void Edge::advertise_routes() {
     // 一跳可达的 peer 集合
     std::vector<Peer*> reachable;
+    std::vector<NodeId> one_hop;
     peers_.for_each([&](Peer& p) {
-        if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed)
+        if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed) {
             reachable.push_back(&p);
-    });
-    for (Peer* x : reachable) {
-        std::vector<RouteEntry> entries;
-        // 直连 peer 记 1 跳（水平分割：不把 X 自己通告给 X）
-        peers_.for_each([&](Peer& p) {
-            if (p.id == x->id) return;
-            if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed)
-                entries.push_back({p.id, 1});
-        });
-        // 学到的多跳路由（水平分割：下一跳为 X 的不回发给 X）
-        for (const auto& r : routes_.list()) {
-            if (r.next_hop == x->id || r.dest == x->id) continue;
-            entries.push_back({r.dest, r.hops});
+            one_hop.push_back(p.id);
         }
+    });
+    // 改进 8：持有窗口内的失效目的（触发更新：随本次通告发不可达条目）
+    auto now = std::chrono::steady_clock::now();
+    std::set<NodeId> poisoned;
+    for (const auto& [d, until] : poisoned_routes_) {
+        if (until > now) poisoned.insert(d);
+    }
+    for (Peer* x : reachable) {
+        // 改进 8 毒化逆转：下一跳为 X 的路由以 kMaxHops（不可达）回告（替代水平分割省略）
+        auto entries = route_build_advertisement(identity_.id, x->id, one_hop, routes_, poisoned);
         // 出口条目（M6）：自己是出口则宣告 {self, 0}；学到的出口条目继续传播
         std::vector<RouteEntry> exits;
         if (cfg_.exit_node) exits.push_back({identity_.id, 0});
@@ -726,11 +787,13 @@ void Edge::advertise_routes() {
                 nh = r->next_hop;
             else
                 continue;  // 无路径，不传播
-            if (nh == x->id || xid == x->id) continue;  // 水平分割
-            exits.push_back({xid, c.hops});
+            if (xid == x->id) continue;
+            // 毒化逆转：到出口的路径经 X 时以 kMaxHops 回告（替代水平分割省略）
+            exits.push_back({xid, nh == x->id ? kMaxHops : c.hops});
         }
-        uint32_t ts = static_cast<uint32_t>(std::time(nullptr));
-        if (ts <= route_ts_) ts = route_ts_ + 1;  // 保证单调（接收方据此防重放）
+        // 改进 9：时间戳改墙钟毫秒（8B，签名覆盖同步更新）；保证单调（接收方据此防重放）
+        uint64_t ts = hs_ts_now();
+        if (ts <= route_ts_) ts = route_ts_ + 1;
         route_ts_ = ts;
         auto payload = build_route_update(identity_, ts, entries, exits);
         Header h;
@@ -744,13 +807,20 @@ void Edge::advertise_routes() {
     }
 }
 
+// 改进 8：路由/可达性失效 => 持有不可达通告窗口，下一个 tick 内随通告向所有 peer
+// 传播 hops=kMaxHops（触发更新，不等 60s 过期自然消失）
+void Edge::poison_route(const NodeId& dest) {
+    poisoned_routes_[dest] = std::chrono::steady_clock::now() + kPoisonHold;
+    routes_dirty_ = true;
+}
+
 void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t len,
                                const sockaddr_in& from) {
     Peer* adv = peers_.find_by_id(h.src);
     if (adv == nullptr) return;  // 只接受 peer 表内节点的通告
-    uint32_t ts = 0;
+    uint64_t ts = 0;
     std::vector<RouteEntry> entries, exits;
-    uint32_t last = 0;
+    uint64_t last = 0;
     auto it = route_ts_accepted_.find(h.src);
     if (it != route_ts_accepted_.end()) last = it->second;
     if (!verify_route_update(payload, len, adv->pk, h.src, last, ts, entries, exits)) {
@@ -762,16 +832,24 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
 
     bool changed = false;
     for (const auto& e : entries) {
-        if (e.dest == identity_.id) continue;
-        // 已是 Direct 直连的目的不需要多跳路由；
-        // Relayed（经 supernode 中继）不算——多跳路由优先级高于中继，照样学
-        const Peer* dp = peers_.find_by_id(e.dest);
-        if (dp != nullptr && dp->path.state == PathState::Direct) continue;
-        if (routes_.learn(e.dest, h.src, e.hops + 1)) {
-            changed = true;
+        // 改进 8：hops>=kMaxHops 为不可达通告（毒化逆转/触发更新），
+        // 当前路由若正是经通告者学到则删除并继续传播
+        auto res = route_apply_entry(routes_, identity_.id, h.src, e,
+                                     [this](const NodeId& id) {
+                                         const Peer* dp = peers_.find_by_id(id);
+                                         return dp != nullptr &&
+                                                dp->path.state == PathState::Direct;
+                                     });
+        if (res.removed) {
+            poison_route(e.dest);  // 不可达继续向其余 peer 传播
+            log(LogLevel::Info, "route: %s via %s unreachable (poisoned), removed",
+                node_id_hex(e.dest).c_str(), node_id_hex(h.src).c_str());
+        } else if (res.changed) {
+            poisoned_routes_.erase(e.dest);  // 重新学到路由，停止毒化
             log(LogLevel::Info, "route: %s via %s hops=%d", node_id_hex(e.dest).c_str(),
-                node_id_hex(h.src).c_str(), e.hops + 1);
+                node_id_hex(h.src).c_str(), res.hops);
         }
+        if (res.changed) changed = true;
     }
     // 出口候选（M6）：key 为出口节点 id，跳数随传播 +1
     for (const auto& e : exits) {
@@ -1160,6 +1238,8 @@ int Edge::run() {
     loop_.add_timer(kRegisterInterval, [this] { send_register(); });
     loop_.add_timer(kPunchTick, [this] { on_punch_tick(); });
     loop_.add_timer(kRouteTick, [this] { on_route_tick(); });
+    loop_.add_timer(kRoamingCheck, [this] { check_roaming(); });  // 改进 7：漫游主动检测
+    last_local_addrs_ = enum_local_addrs();  // 改进 7：漫游检测基线快照
     send_register();  // 首次立即注册
     loop_.run();
 

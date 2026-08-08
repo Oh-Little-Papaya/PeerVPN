@@ -53,6 +53,10 @@ private:
     void advertise_routes();
     void handle_route_update(const Header& h, const uint8_t* payload, size_t len,
                              const sockaddr_in& from);
+    // 改进 8：路由/可达性失效 => 持有不可达通告（hops=kMaxHops）传播窗口，触发更新
+    void poison_route(const NodeId& dest);
+    // 改进 7：周期性检查本机接口地址集变化（漫游），变化则立即重注册 + 对 Direct peer 重打洞
+    void check_roaming();
     // 出口节点
     void setup_exit_node();    // --exit-node：ip_forward + MASQUERADE
     void setup_exit_client();  // --use-exit：策略路由
@@ -97,9 +101,13 @@ private:
     PeerTable peers_;
     RouteTable routes_;
     bool routes_dirty_ = false;                        // 有路由变化待通告
-    uint32_t route_ts_ = 0;                            // 本端通告时间戳（单调递增）
-    std::map<NodeId, uint32_t> route_ts_accepted_;     // 各通告者最近接受的时间戳
+    uint64_t route_ts_ = 0;                            // 本端通告时间戳（墙钟毫秒，单调递增，改进 9）
+    std::map<NodeId, uint64_t> route_ts_accepted_;     // 各通告者最近接受的时间戳（毫秒）
+    // 改进 8：失效目的 -> 不可达通告持有截止时间（触发更新：窗口内随通告以 hops=kMaxHops 传播）
+    std::map<NodeId, std::chrono::steady_clock::time_point> poisoned_routes_;
     std::chrono::steady_clock::time_point last_advertise_{};
+    // 改进 7：上次枚举到的本机接口地址集快照（漫游检测基线）
+    std::vector<AddrCand> last_local_addrs_;
     // 多 supernode（M7）：向全部注册，中继/查询用最近有响应的一个
     std::vector<sockaddr_in> sn_addrs_;
     std::vector<std::chrono::steady_clock::time_point> sn_ack_;
