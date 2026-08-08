@@ -1,6 +1,7 @@
 // M5 路由单元测试：距离矢量路由表学习/替换/过期/级联 + ROUTE_UPDATE 签名校验。
 // 改进 8：毒化逆转通告内容、不可达通告删除路由、断链后防环收敛模拟。
 // 改进 9：ROUTE_UPDATE 时间戳毫秒级——同秒不同毫秒都接受、回退拒绝。
+// 改进 11：多路径记录——最优消失回填次优、撤回只影响该通告者的记录、ExitPathBook。
 
 #include <cassert>
 #include <cstdio>
@@ -49,6 +50,46 @@ static void test_route_learn() {
     assert(!t.learn(a, b, kMaxHops));
     assert(!t.learn(a, b, kMaxHops + 1));
     assert(t.find(a) == nullptr);
+}
+
+// 改进 11：多路径记录——同一目的从不同下一跳学到的记录全部保留，
+// 最优生效；最优消失（撤回/级联/过期）时次优自动回填
+static void test_route_backup_backfill() {
+    RouteTable t;
+    NodeId b = make_id(0x0b), c = make_id(0x0c), d = make_id(0x0d);
+
+    // 同一目的从两个下一跳学到：最优生效，次优保留（最优不变 => 无变化）
+    assert(t.learn(d, b, 2));
+    assert(!t.learn(d, c, 5));
+    assert(t.find(d)->next_hop == b && t.find(d)->hops == 2);
+    assert(!t.learn(d, c, 5));  // 次优刷新：最优不变 => 无变化
+    // 最优下一跳撤回 => 次优回填（最优变化、目的未消失）
+    bool gone = true;
+    assert(t.remove_path(d, b, gone) && !gone);
+    assert(t.find(d)->next_hop == c && t.find(d)->hops == 5);
+    // 再撤回 => 目的完全不可达
+    assert(t.remove_path(d, c, gone) && gone);
+    assert(t.find(d) == nullptr);
+    // remove_path 不存在的记录：无变化
+    assert(!t.remove_path(d, b, gone) && !gone);
+
+    // 级联删除：最优经 b、次优经 c，b 失联只回填不判死
+    assert(t.learn(d, b, 2));
+    assert(!t.learn(d, c, 5));  // 次优学习：最优不变 => 无变化
+    std::vector<NodeId> removed, changed;
+    assert(t.remove_via(b, &removed, &changed) == 1);
+    assert(removed.empty() && changed.size() == 1 && changed[0] == d);
+    assert(t.find(d)->next_hop == c && t.find(d)->hops == 5);
+
+    // 过期：最优记录过期后次优回填（各记录按自身刷新时间分别过期）
+    RouteTable t2;
+    assert(t2.learn(d, b, 2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    assert(!t2.learn(d, c, 5));  // 刷新次优（时间戳更新）
+    std::vector<NodeId> removed2, changed2;
+    t2.expire(std::chrono::milliseconds(10), &removed2, &changed2);
+    assert(removed2.empty() && changed2.size() == 1 && changed2[0] == d);
+    assert(t2.find(d)->next_hop == c && t2.find(d)->hops == 5);
 }
 
 static void test_route_remove_and_expire() {
@@ -175,6 +216,43 @@ static void test_unreachable_withdrawal() {
     // dest == self / dest == adv：忽略
     assert(!route_apply_entry(t, self, b, {self, 1}, no_direct).changed);
     assert(!route_apply_entry(t, self, b, {b, 1}, no_direct).changed);
+
+    // 改进 11：最优被撤回但存在次优 => 次优回填（backup），不判死不传播毒化
+    RouteTable t2;
+    assert(t2.learn(d, b, 2));
+    assert(!t2.learn(d, c, 5));
+    auto r6 = route_apply_entry(t2, self, b, {d, kMaxHops}, no_direct);
+    assert(r6.changed && !r6.removed && r6.backup && r6.hops == 5);
+    assert(t2.find(d)->next_hop == c && t2.find(d)->hops == 5);
+    // 非最优下一跳的撤回：最优不受影响（无变化）
+    assert(t2.learn(d, b, 2));
+    auto r7 = route_apply_entry(t2, self, c, {d, kMaxHops}, no_direct);
+    assert(!r7.changed && !r7.removed && !r7.backup);
+    assert(t2.find(d)->next_hop == b && t2.find(d)->hops == 2);
+}
+
+// 改进 11：ExitPathBook——出口候选按通告者分别记录跳数，有效跳数取最小
+static void test_exit_path_book() {
+    NodeId x = make_id(0x0b), y = make_id(0x0c);
+    ExitPathBook book;
+    assert(book.empty() && book.best_hops() == kMaxHops);
+    book.update(x, 3);
+    book.update(y, 5);
+    assert(book.best_hops() == 3 && book.size() == 2);
+    // 后到的更差宣告不覆盖更优（修复 last-writer-wins）
+    book.update(y, 5);
+    assert(book.best_hops() == 3);
+    // 最优通告者撤回 => 次优回填；重复撤回返回 false
+    assert(book.remove_via(x));
+    assert(book.best_hops() == 5);
+    assert(!book.remove_via(x));
+    // 过期：只清超时记录
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    book.update(y, 4);
+    assert(book.expire(std::chrono::milliseconds(10)) == 0);
+    assert(book.best_hops() == 4);
+    assert(book.expire(std::chrono::milliseconds(0)) == 1);
+    assert(book.empty() && book.best_hops() == kMaxHops);
 }
 
 // 改进 8：防环收敛模拟——链式拓扑 A-B-C-X，C 失去 X 后毒化逆转 + 触发更新
@@ -249,10 +327,12 @@ static void test_loop_convergence() {
 
 int main() {
     test_route_learn();
+    test_route_backup_backfill();
     test_route_remove_and_expire();
     test_route_update_sign();
     test_poison_reverse_advertisement();
     test_unreachable_withdrawal();
+    test_exit_path_book();
     test_loop_convergence();
     std::printf("all routing tests passed\n");
     return 0;

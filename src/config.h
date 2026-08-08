@@ -25,6 +25,7 @@ struct Config {
     bool exit_node = false;                // 本节点作为出口节点（宣告 0.0.0.0/0，配 ip_forward+MASQUERADE）
     bool use_exit = false;                 // 非 VPN 网段流量经自动选择的出口节点出访
     std::string exit_via;                  // 手动指定出口节点虚拟 IP（覆盖自动选择，隐含 use_exit）
+    std::string exit_probe = "114.114.114.114";  // --exit-probe：出口连通性自测目标（TCP/53，改进 10）
 
     // edge / supernode 共用
     std::string data_dir = "/var/lib/peervpn";  // 身份密钥（identity.key）持久化目录

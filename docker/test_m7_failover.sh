@@ -52,14 +52,16 @@ docker run -d --name "$EA" --network "$NETAB" --ip 172.40.0.11 --cap-add NET_ADM
 docker run -d --name "$EB" --network "$NETAB" --ip 172.40.0.12 --cap-add NET_ADMIN --device /dev/net/tun \
     "$IMAGE" edge --supernode 172.40.0.2:9000 --tun pvpn0 --name B --data-dir /data >/dev/null || exit 1
 docker network connect --ip 172.41.0.12 "$NETBC" "$EB" || exit 1
-# 两个出口节点 C、D
+# 两个出口节点 C、D（--exit-probe 指向模拟外网，改进 10）
 docker run -d --name "$EC" --network "$NETBC" --ip 172.41.0.13 --cap-add NET_ADMIN --device /dev/net/tun \
     --sysctl net.ipv4.ip_forward=1 \
-    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name C --data-dir /data --exit-node >/dev/null || exit 1
+    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name C --data-dir /data \
+    --exit-node --exit-probe 203.0.113.1 >/dev/null || exit 1
 docker network connect --ip 203.0.113.2 "$NETINET" "$EC" || exit 1
 docker run -d --name "$ED" --network "$NETBC" --ip 172.41.0.14 --cap-add NET_ADMIN --device /dev/net/tun \
     --sysctl net.ipv4.ip_forward=1 \
-    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name D --data-dir /data --exit-node >/dev/null || exit 1
+    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name D --data-dir /data \
+    --exit-node --exit-probe 203.0.113.1 >/dev/null || exit 1
 docker network connect --ip 203.0.113.3 "$NETINET" "$ED" || exit 1
 docker run -d --name "$INET" --network "$NETINET" --ip 203.0.113.1 \
     --entrypoint sh "$IMAGE" -c 'sleep infinity' >/dev/null || exit 1

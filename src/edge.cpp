@@ -9,6 +9,7 @@
 #include <fstream>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -43,6 +44,11 @@ constexpr auto kEchoInterval = std::chrono::seconds(5);       // 出口候选 RT
 constexpr int kExitMaxFail = 3;         // ECHO 连续失败这么多次判出口死亡（M7 快速切换）
 constexpr uint32_t kSelfFwmark = 0x70;  // peervpn 自身 UDP 的 SO_MARK（策略路由例外）
 constexpr int kExitTable = 100;         // use-exit 策略路由表号
+// 改进 10：出口连通性自测参数（TCP connect 到 --exit-probe，不依赖 raw socket）
+constexpr auto kExitProbeInterval = std::chrono::seconds(10);  // 自测周期
+constexpr auto kExitProbeTimeout = std::chrono::seconds(3);    // 单次探测超时
+constexpr int kExitProbeMaxFail = 2;      // 连续失败这么多次停止宣告出口
+constexpr uint16_t kExitProbePort = 53;   // 探测端口（公共 DNS 均开 TCP/53）
 // M7 加固参数
 constexpr auto kRekeyInterval = std::chrono::seconds(120);  // 会话密钥定期更换
 constexpr uint64_t kRekeyCounter = 1ull << 60;              // 计数器接近上限也触发 rekey
@@ -721,23 +727,44 @@ void Edge::on_route_tick() {
         log(LogLevel::Info, "rekey: re-handshaking with %s (attempt %d)",
             node_id_hex(p.id).c_str(), s.rekey_attempts);
     });
-    // 级联删除：下一跳不再一跳可达（非 Direct/Relayed）的路由
-    std::vector<NodeId> dead;
-    for (const auto& r : routes_.list()) {
-        const Peer* p = peers_.find_by_id(r.next_hop);
-        bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
-                                          p->path.state == PathState::Relayed);
-        if (!reachable) dead.push_back(r.dest);
+    // 级联删除：下一跳不再一跳可达的路径记录全部删除（改进 11：最优消失时次优回填，
+    // 该目的记录全部消失才判不可达并毒化传播）
+    {
+        std::set<NodeId> dead_nh;
+        for (const auto& r : routes_.list_all()) {
+            const Peer* p = peers_.find_by_id(r.next_hop);
+            bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
+                                              p->path.state == PathState::Relayed);
+            if (!reachable) dead_nh.insert(r.next_hop);
+        }
+        for (const auto& nh : dead_nh) {
+            std::vector<NodeId> gone, changed;
+            routes_.remove_via(nh, &gone, &changed);
+            for (const auto& d : gone) {
+                poison_route(d);  // 改进 8：失效立即毒化传播（触发更新，不等 60s 过期）
+                log(LogLevel::Info, "route to %s removed (next hop %s unreachable)",
+                    node_id_hex(d).c_str(), node_id_hex(nh).c_str());
+            }
+            for (const auto& d : changed) {
+                const Route* nr = routes_.find(d);
+                routes_dirty_ = true;  // 次优回填，重新通告最优
+                log(LogLevel::Info, "route to %s: next hop %s unreachable, backup via %s hops=%d",
+                    node_id_hex(d).c_str(), node_id_hex(nh).c_str(),
+                    nr != nullptr ? node_id_hex(nr->next_hop).c_str() : "?",
+                    nr != nullptr ? nr->hops : 0);
+            }
+        }
     }
-    for (const auto& d : dead) {
-        routes_.remove(d);
-        poison_route(d);  // 改进 8：失效立即毒化传播（触发更新，不等 60s 过期）
-        log(LogLevel::Info, "route to %s removed (next hop unreachable)",
-            node_id_hex(d).c_str());
-    }
-    std::vector<NodeId> expired;
-    if (routes_.expire(kRouteExpire, &expired) > 0) {
-        for (const auto& d : expired) poison_route(d);  // 改进 8：过期同样毒化传播
+    std::vector<NodeId> expired, exp_changed;
+    routes_.expire(kRouteExpire, &expired, &exp_changed);
+    for (const auto& d : expired) poison_route(d);  // 改进 8：过期同样毒化传播
+    for (const auto& d : exp_changed) {
+        const Route* nr = routes_.find(d);
+        routes_dirty_ = true;  // 最优过期、次优回填，重新通告
+        log(LogLevel::Info, "route to %s: best expired, backup via %s hops=%d",
+            node_id_hex(d).c_str(),
+            nr != nullptr ? node_id_hex(nr->next_hop).c_str() : "?",
+            nr != nullptr ? nr->hops : 0);
     }
     // 清理过了持有窗口的毒化条目（不可达通告已充分传播）
     for (auto it = poisoned_routes_.begin(); it != poisoned_routes_.end();) {
@@ -746,6 +773,14 @@ void Edge::on_route_tick() {
         else
             ++it;
     }
+    // 改进 10/11：出口撤回持有窗口同样清理
+    for (auto it = poisoned_exits_.begin(); it != poisoned_exits_.end();) {
+        if (now >= it->second)
+            it = poisoned_exits_.erase(it);
+        else
+            ++it;
+    }
+    if (cfg_.exit_node) exit_probe_tick();  // 改进 10：出口连通性自测
     select_exit();        // M6：出口自动选择（含候选过期）
     send_echo_probes();   // M6：候选出口 RTT 探测
     if (routes_dirty_ || now - last_advertise_ >= kRouteAdvertise) {
@@ -776,7 +811,11 @@ void Edge::advertise_routes() {
         auto entries = route_build_advertisement(identity_.id, x->id, one_hop, routes_, poisoned);
         // 出口条目（M6）：自己是出口则宣告 {self, 0}；学到的出口条目继续传播
         std::vector<RouteEntry> exits;
-        if (cfg_.exit_node) exits.push_back({identity_.id, 0});
+        if (cfg_.exit_node) {
+            // 改进 10：连通性自测通过才宣告出口；未通过则以 kMaxHops 主动宣告不可达（撤回），
+            // 下游收到后删除经本节点的出口记录并继续传播，客户端快速切换而非干等 60s 过期
+            exits.push_back({identity_.id, exit_self_ok_ ? static_cast<uint8_t>(0) : kMaxHops});
+        }
         for (const auto& [xid, c] : exit_cands_) {
             NodeId nh{};
             const Peer* p = peers_.find_by_id(xid);
@@ -788,8 +827,15 @@ void Edge::advertise_routes() {
             else
                 continue;  // 无路径，不传播
             if (xid == x->id) continue;
-            // 毒化逆转：到出口的路径经 X 时以 kMaxHops 回告（替代水平分割省略）
-            exits.push_back({xid, nh == x->id ? kMaxHops : c.hops});
+            // 毒化逆转：到出口的路径经 X 时以 kMaxHops 回告（替代水平分割省略）；
+            // 改进 11：跳数取该 origin 各通告者记录的最优（最小）值
+            exits.push_back({xid, nh == x->id ? kMaxHops : c.paths.best_hops()});
+        }
+        // 改进 10/11：出口撤回在持有窗口内随通告传播不可达（触发更新，不等 60s 过期）
+        for (const auto& [xid, until] : poisoned_exits_) {
+            if (until <= now || xid == x->id || xid == identity_.id) continue;
+            if (exit_cands_.count(xid) > 0) continue;  // 已重新学到有效路径（一致性兜底）
+            exits.push_back({xid, kMaxHops});
         }
         // 改进 9：时间戳改墙钟毫秒（8B，签名覆盖同步更新）；保证单调（接收方据此防重放）
         uint64_t ts = hs_ts_now();
@@ -832,8 +878,8 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
 
     bool changed = false;
     for (const auto& e : entries) {
-        // 改进 8：hops>=kMaxHops 为不可达通告（毒化逆转/触发更新），
-        // 当前路由若正是经通告者学到则删除并继续传播
+        // 改进 8/11：hops>=kMaxHops 为不可达通告（毒化逆转/触发更新），只删经通告者
+        // 学到的记录——全部消失才判目的不可达并继续传播；最优被删但有次优则回填
         auto res = route_apply_entry(routes_, identity_.id, h.src, e,
                                      [this](const NodeId& id) {
                                          const Peer* dp = peers_.find_by_id(id);
@@ -844,6 +890,12 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
             poison_route(e.dest);  // 不可达继续向其余 peer 传播
             log(LogLevel::Info, "route: %s via %s unreachable (poisoned), removed",
                 node_id_hex(e.dest).c_str(), node_id_hex(h.src).c_str());
+        } else if (res.backup) {
+            poisoned_routes_.erase(e.dest);  // 仍有有效路径，停止毒化
+            const Route* nr = routes_.find(e.dest);
+            log(LogLevel::Info, "route: %s via %s withdrawn, backup via %s hops=%d",
+                node_id_hex(e.dest).c_str(), node_id_hex(h.src).c_str(),
+                nr != nullptr ? node_id_hex(nr->next_hop).c_str() : "?", res.hops);
         } else if (res.changed) {
             poisoned_routes_.erase(e.dest);  // 重新学到路由，停止毒化
             log(LogLevel::Info, "route: %s via %s hops=%d", node_id_hex(e.dest).c_str(),
@@ -851,13 +903,27 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
         }
         if (res.changed) changed = true;
     }
-    // 出口候选（M6）：key 为出口节点 id，跳数随传播 +1
+    // 出口候选（M6 + 改进 11）：key 为出口节点 id（origin），按通告者分别记录跳数，
+    // 有效跳数取最小（多路径通告不再 last-writer-wins）；
+    // 不可达宣告（改进 10 撤回/毒化逆转）只删经该通告者的记录，全部消失则继续传播撤回
     for (const auto& e : exits) {
         if (e.dest == identity_.id) continue;
-        if (e.hops + 1 > kMaxHops) continue;
-        auto& c = exit_cands_[e.dest];
-        c.hops = e.hops + 1;
-        c.updated = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        if (e.hops >= kMaxHops) {
+            auto it = exit_cands_.find(e.dest);
+            if (it != exit_cands_.end() && it->second.paths.remove_via(h.src) &&
+                it->second.paths.empty()) {
+                exit_cands_.erase(it);
+                poisoned_exits_[e.dest] = now + kPoisonHold;  // 撤回继续传播（触发更新）
+                routes_dirty_ = true;
+                log(LogLevel::Info, "exit: %s via %s withdrawn, removed",
+                    node_id_hex(e.dest).c_str(), node_id_hex(h.src).c_str());
+            }
+            continue;
+        }
+        if (e.hops + 1 >= kMaxHops) continue;  // 跳数随传播 +1 后超限，不学
+        exit_cands_[e.dest].paths.update(h.src, e.hops + 1);
+        poisoned_exits_.erase(e.dest);  // 重新学到有效宣告，停止撤回传播
     }
     if (changed) routes_dirty_ = true;
 }
@@ -977,6 +1043,81 @@ void Edge::setup_exit_client() {
         cfg_.tun_name.c_str());
 }
 
+// 改进 10：出口连通性自测。周期性非阻塞 TCP connect 到 --exit-probe:53（选 TCP 而非 ICMP：
+// 不依赖 raw socket/CAP_NET_RAW；公共 DNS 均开 TCP/53）。connect 成功或对端 RST
+// （ECONNREFUSED）都证明到目标的双向 IP 连通；超时/无路由等算失败。
+// 连续 kExitProbeMaxFail 次失败 => 停止宣告出口（advertise_routes 改发 kMaxHops 主动撤回），
+// 恢复成功后立即重新宣告。由 1s 路由 tick 驱动（poll 0 超时，不阻塞事件循环）。
+void Edge::exit_probe_tick() {
+    auto now = std::chrono::steady_clock::now();
+    // 一次探测结束：更新连续失败计数与宣告状态，状态切换时触发路由通告
+    auto finish = [this, now](bool ok) {
+        if (exit_probe_fd_ >= 0) {
+            close(exit_probe_fd_);
+            exit_probe_fd_ = -1;
+        }
+        last_exit_probe_ = now;
+        if (ok) {
+            exit_probe_fails_ = 0;
+            if (!exit_self_ok_) {
+                exit_self_ok_ = true;
+                routes_dirty_ = true;  // 立即重新宣告出口
+                log(LogLevel::Info, "exit probe %s ok, advertising exit capability",
+                    ip_to_string(exit_probe_ip_).c_str());
+            }
+        } else {
+            exit_probe_fails_++;
+            log(LogLevel::Warn, "exit probe %s failed (%d/%d)",
+                ip_to_string(exit_probe_ip_).c_str(), exit_probe_fails_, kExitProbeMaxFail);
+            if (exit_self_ok_ && exit_probe_fails_ >= kExitProbeMaxFail) {
+                exit_self_ok_ = false;
+                routes_dirty_ = true;  // 立即触发通告，向全网撤回出口
+                log(LogLevel::Warn, "exit probe failed x%d, withdrawing exit advertisement",
+                    kExitProbeMaxFail);
+            }
+        }
+    };
+    if (exit_probe_fd_ >= 0) {
+        // 探测在途：检查是否完成/超时
+        pollfd pfd{};
+        pfd.fd = exit_probe_fd_;
+        pfd.events = POLLOUT;
+        if (poll(&pfd, 1, 0) > 0) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            if (getsockopt(exit_probe_fd_, SOL_SOCKET, SO_ERROR, &err, &elen) == 0)
+                finish(err == 0 || err == ECONNREFUSED);
+            else
+                finish(false);
+        } else if (now - exit_probe_started_ > kExitProbeTimeout) {
+            finish(false);
+        }
+        return;
+    }
+    if (now - last_exit_probe_ < kExitProbeInterval) return;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        log(LogLevel::Warn, "exit probe: socket failed: %s", std::strerror(errno));
+        last_exit_probe_ = now;
+        return;
+    }
+    // 与 use-exit 策略路由配套：探测包打 SO_MARK 留在主表，防回环进隧道
+    int mark = static_cast<int>(kSelfFwmark);
+    setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));  // best effort
+    sockaddr_in to = make_addr(exit_probe_ip_, kExitProbePort);
+    exit_probe_fd_ = fd;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
+        finish(true);  // 立即连通（本网等）
+        return;
+    }
+    if (errno != EINPROGRESS) {
+        int err = errno;  // 同步失败（如 ENETUNREACH）；RST 拒绝也证明连通
+        finish(err == ECONNREFUSED);
+        return;
+    }
+    exit_probe_started_ = now;  // EINPROGRESS：后续 tick 检查
+}
+
 bool Edge::has_path_to(const NodeId& id) const {
     const Peer* p = peers_.find_by_id(id);
     if (p != nullptr && (p->path.state == PathState::Direct ||
@@ -1002,12 +1143,17 @@ void Edge::select_exit() {
         return;
     }
 
-    // 候选过期
+    // 候选路径过期（改进 11：各通告者记录分别过期；全部过期候选消失并传播撤回）
     for (auto it = exit_cands_.begin(); it != exit_cands_.end();) {
-        if (now - it->second.updated > kRouteExpire)
+        it->second.paths.expire(kRouteExpire);
+        if (it->second.paths.empty()) {
+            log(LogLevel::Info, "exit candidate %s expired", node_id_hex(it->first).c_str());
+            poisoned_exits_[it->first] = now + kPoisonHold;  // 撤回继续传播（触发更新）
+            routes_dirty_ = true;
             it = exit_cands_.erase(it);
-        else
+        } else {
             ++it;
+        }
     }
     // 当前出口仍有效则不切换（故障才切次优，恢复不主动切回）
     if (exit_selected_ != zero && exit_cands_.count(exit_selected_) > 0 &&
@@ -1019,13 +1165,14 @@ void Edge::select_exit() {
     float best_rtt = 0;
     for (const auto& [xid, c] : exit_cands_) {
         if (!has_path_to(xid)) continue;
+        uint8_t hops = c.paths.best_hops();  // 改进 11：该 origin 各通告者记录的最优值
         float rtt = c.rtt_valid ? c.rtt_ms : 1e8f;
-        bool better = best == zero || c.hops < best_hops ||
-                      (c.hops == best_hops && rtt < best_rtt) ||
-                      (c.hops == best_hops && rtt == best_rtt && xid < best);
+        bool better = best == zero || hops < best_hops ||
+                      (hops == best_hops && rtt < best_rtt) ||
+                      (hops == best_hops && rtt == best_rtt && xid < best);
         if (better) {
             best = xid;
-            best_hops = c.hops;
+            best_hops = hops;
             best_rtt = rtt;
         }
     }
@@ -1216,6 +1363,8 @@ int Edge::run() {
     started_ = std::chrono::steady_clock::now();
     if (!cfg_.exit_via.empty() && !ip_from_string(cfg_.exit_via, exit_via_vip_))
         throw std::invalid_argument("invalid --exit-via vip: " + cfg_.exit_via);
+    if (!ip_from_string(cfg_.exit_probe, exit_probe_ip_))
+        throw std::invalid_argument("invalid --exit-probe ip: " + cfg_.exit_probe);
 
     tun_fd_ = tun_open(cfg_.tun_name);
     // edge 的 UDP 端口无需固定：supernode 按 REGISTER 来源地址记录并下发给其他 peer

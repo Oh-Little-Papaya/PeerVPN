@@ -64,6 +64,8 @@ private:
     void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
     void handle_echo(const Header& h, const uint8_t* payload, size_t len);
     void handle_echo_reply(const Header& h, const uint8_t* payload, size_t len);
+    // 改进 10：出口连通性自测 tick（探测失败停止宣告，恢复重新宣告）
+    void exit_probe_tick();
     // 是否有通往 id 的路径（Direct/Relayed peer 或多跳路由）
     bool has_path_to(const NodeId& id) const;
     // 按需查询 vip 对应的 peer（每 vip 限速 2s）
@@ -121,16 +123,25 @@ private:
 
     // M6 出口
     struct ExitCand {
-        uint8_t hops = 0;
-        std::chrono::steady_clock::time_point updated{};
+        // 改进 11：按通告者分别记录到该出口的路径（有效跳数取最小，不再 last-writer-wins）
+        ExitPathBook paths;
         float rtt_ms = 0;
         bool rtt_valid = false;
         uint64_t outstanding = 0;  // 未应答的 ECHO cookie（0 = 无），连续未应答判死
         int fail_count = 0;
     };
-    std::map<NodeId, ExitCand> exit_cands_;  // 候选出口（key = 出口节点 id）
+    std::map<NodeId, ExitCand> exit_cands_;  // 候选出口（key = 出口节点 id / origin）
+    // 改进 10/11：出口撤回（origin -> 不可达宣告持有截止时间），触发更新传播窗口
+    std::map<NodeId, std::chrono::steady_clock::time_point> poisoned_exits_;
     NodeId exit_selected_{};                 // 全零 = 未选
     uint32_t exit_via_vip_ = 0;              // --exit-via 解析结果（主机序），0 = 无
+    // 改进 10：出口连通性自测（TCP connect 到 --exit-probe:53，非阻塞，1s tick 驱动）
+    uint32_t exit_probe_ip_ = 0;             // --exit-probe 解析结果（主机序）
+    bool exit_self_ok_ = false;              // 最近自测结果（false = 不宣告出口/主动撤回）
+    int exit_probe_fd_ = -1;                 // 进行中的探测 socket（-1 = 空闲）
+    std::chrono::steady_clock::time_point exit_probe_started_{};
+    std::chrono::steady_clock::time_point last_exit_probe_{};
+    int exit_probe_fails_ = 0;               // 连续失败次数
     std::chrono::steady_clock::time_point last_noexit_log_{};
     uint64_t echo_cookie_ = 0;
     std::map<uint64_t, std::chrono::steady_clock::time_point> echo_pending_;  // cookie -> 发出时间

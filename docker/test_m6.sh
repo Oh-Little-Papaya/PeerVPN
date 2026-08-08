@@ -56,10 +56,12 @@ docker run -d --name "$EA" --network "$NETAB" --ip 172.40.0.11 --cap-add NET_ADM
 docker run -d --name "$EB" --network "$NETAB" --ip 172.40.0.12 --cap-add NET_ADMIN --device /dev/net/tun \
     "$IMAGE" edge --supernode 172.40.0.2:9000 --tun pvpn0 --name B --data-dir /data >/dev/null || { echo "FAIL: run B"; exit 1; }
 docker network connect --ip 172.41.0.12 "$NETBC" "$EB" || { echo "FAIL: connect B"; exit 1; }
-# C：出口节点（ip_forward 用 --sysctl 预置，容器内 /proc/sys 只读）
+# C：出口节点（ip_forward 用 --sysctl 预置，容器内 /proc/sys 只读）；
+# --exit-probe 指向模拟外网（改进 10：默认 114.114.114.114 在测试拓扑里不可达，必须覆盖）
 docker run -d --name "$EC" --network "$NETBC" --ip 172.41.0.13 --cap-add NET_ADMIN --device /dev/net/tun \
     --sysctl net.ipv4.ip_forward=1 \
-    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name C --data-dir /data --exit-node >/dev/null || { echo "FAIL: run C"; exit 1; }
+    "$IMAGE" edge --supernode 172.41.0.2:9000 --tun pvpn0 --name C --data-dir /data \
+    --exit-node --exit-probe 203.0.113.1 >/dev/null || { echo "FAIL: run C"; exit 1; }
 docker network connect --ip 203.0.113.2 "$NETINET" "$EC" || { echo "FAIL: connect C to inet"; exit 1; }
 # inet 服务器：只需要内核能回 ICMP（ping 通即证明出口链路工作）
 docker run -d --name "$INET" --network "$NETINET" --ip 203.0.113.1 \

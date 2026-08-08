@@ -7,7 +7,11 @@
 // 改进 8：毒化逆转（poison reverse）+ 触发更新，加速故障收敛、防计数到无穷大：
 // - 向 peer X 通告时，下一跳为 X 的路由以跳数=kMaxHops（不可达）回告（替代水平分割省略）；
 // - 本地路由失效（删除/过期/下一跳失联）立即以不可达通告向所有 peer 传播，不等 60s 过期；
-// - 收到 hops>=kMaxHops 的条目视为不可达：当前路由若正是经通告者学到则删除并继续传播。
+// - 收到 hops>=kMaxHops 的条目视为不可达：仅删除经该通告者学到的记录。
+//
+// 改进 11：同一目的的多路径记录全部保留（按下一跳分别记录），对外生效跳数最小者
+// （不再 last-writer-wins）；最优记录消失（撤回/过期/下一跳失联）时次优自动回填，
+// 不可达通告只影响经该通告者的记录，全部消失才算目的不可达（才继续传播毒化）。
 
 #include <chrono>
 #include <cstdint>
@@ -31,43 +35,77 @@ struct Route {
 
 class RouteTable {
 public:
-    // 学习路由 dest via next_hop（hops 跳）。规则：新目的收下；同一下一跳总是刷新
-    // （跳数变差也接受，视为该下一跳的权威更新）；不同下一跳只在更优（跳数更少）时替换。
-    // 返回 true 表示表有变化（触发式通告用）。
+    // 学习路由 dest via next_hop（hops 跳）。规则：各下一跳的记录分别保存、权威更新
+    // （同一下一跳跳数变差也接受）；对外生效的是跳数最小的记录。
+    // 返回 true 表示最优路由有变化（触发式通告用）。
     bool learn(const NodeId& dest, const NodeId& next_hop, uint8_t hops);
-    const Route* find(const NodeId& dest) const;
-    bool remove(const NodeId& dest);
-    // 删除下一跳为 next_hop 的全部路由（级联删除），返回删除数
-    size_t remove_via(const NodeId& next_hop);
-    // 删除超过 timeout 未刷新的路由，返回删除数；removed 非空时回填被删目的（毒化传播用）
-    size_t expire(std::chrono::seconds timeout, std::vector<NodeId>* removed = nullptr);
-    std::vector<Route> list() const;
+    const Route* find(const NodeId& dest) const;  // 当前最优（最小跳数，并列取下一跳小者）
+    bool remove(const NodeId& dest);              // 删除该目的的全部路径记录
+    // 删除经 next_hop 的该目的路径记录；dest_gone 返回该目的是否因此完全不可达。
+    // 返回 true 表示最优路由有变化（次优回填或目的消失）
+    bool remove_path(const NodeId& dest, const NodeId& next_hop, bool& dest_gone);
+    // 删除下一跳为 next_hop 的全部记录（级联删除），返回删除记录数；
+    // fully_removed 回填因此完全不可达的目的，changed 回填最优变化（次优回填）的目的
+    size_t remove_via(const NodeId& next_hop, std::vector<NodeId>* fully_removed = nullptr,
+                      std::vector<NodeId>* changed = nullptr);
+    // 删除超过 timeout 未刷新的记录，返回删除记录数；
+    // removed 回填完全不可达的目的（毒化传播用），changed 回填最优变化（次优回填）的目的
+    size_t expire(std::chrono::milliseconds timeout, std::vector<NodeId>* removed = nullptr,
+                  std::vector<NodeId>* changed = nullptr);
+    std::vector<Route> list() const;      // 每个目的的最优路由（通告用）
+    std::vector<Route> list_all() const;  // 全部路径记录（级联删除用）
     size_t size() const { return routes_.size(); }
 
 private:
-    std::map<NodeId, Route> routes_;
+    // dest -> (next_hop -> 记录)。同一目的的多路径记录全部保留，生效最优者（改进 11）
+    std::map<NodeId, std::map<NodeId, Route>> routes_;
+    // 最优记录：跳数最小；map 按 next_hop 有序，严格 < 比较使并列时取下一跳小者（确定性）
+    static const Route* best_of(const std::map<NodeId, Route>& paths);
 };
 
-// 一条通告条目的应用结果（改进 8）
+// 一条通告条目的应用结果（改进 8/11）
 struct RouteApply {
-    bool changed = false;  // 路由表有变化（触发式通告用）
-    bool removed = false;  // 因不可达通告删除了路由（调用方应继续传播毒化）
-    uint8_t hops = 0;      // 学习成功时的本地跳数（removed 时无意义）
+    bool changed = false;  // 最优路由有变化（触发式通告用）
+    bool removed = false;  // 目的完全不可达（调用方应继续传播毒化）
+    bool backup = false;   // 最优被撤回但次优回填（重通告即可，勿毒化）
+    uint8_t hops = 0;      // 当前最优跳数（学习成功或 backup 时有效）
 };
 
-// 处理来自通告者 adv 的单条通告条目（改进 8）。
+// 处理来自通告者 adv 的单条通告条目（改进 8/11）。
 // dest==self / dest==adv / is_direct(dest)（已 Direct 直连）的条目忽略；
-// hops>=kMaxHops 为不可达通告：仅当现有路由正是经 adv 学到才删除（防误伤等价路径）。
+// hops>=kMaxHops 为不可达通告：只删除经 adv 学到的记录（改进 11，防误伤其他路径），
+// 该目的记录全部消失才算不可达（removed=true，调用方继续传播毒化）；最优被删但有
+// 次优时 backup=true（次优回填）。
 RouteApply route_apply_entry(RouteTable& t, const NodeId& self, const NodeId& adv,
                              const RouteEntry& e,
                              const std::function<bool(const NodeId&)>& is_direct);
 
 // 构造发给 peer X 的路由通告条目（改进 8，毒化逆转）：
-// one_hop 中一跳可达节点记 1 跳；路由表条目照常通告、但下一跳为 X 的以 kMaxHops 毒化回告；
+// one_hop 中一跳可达节点记 1 跳；路由表最优条目照常通告、但下一跳为 X 的以 kMaxHops 毒化回告；
 // poisoned 中的失效目的以 kMaxHops 通告给所有人（触发更新）。X 自身与 self 省略。
 std::vector<RouteEntry> route_build_advertisement(const NodeId& self, const NodeId& x,
                                                   const std::vector<NodeId>& one_hop,
                                                   const RouteTable& routes,
                                                   const std::set<NodeId>& poisoned);
+
+// 改进 11：某个出口候选（按 origin）的按通告者路径记录。
+// 多路径通告下取各通告者跳数最小值为有效跳数（不再 last-writer-wins）；
+// 某通告者撤回（不可达宣告）/过期只影响其自身记录。
+class ExitPathBook {
+public:
+    void update(const NodeId& adv, uint8_t hops);  // 学到/刷新经 adv 的记录
+    bool remove_via(const NodeId& adv);            // 删除经 adv 的记录，返回是否有删除
+    size_t expire(std::chrono::milliseconds timeout);  // 过期清理，返回删除记录数
+    uint8_t best_hops() const;                     // 有效跳数（无记录返回 kMaxHops）
+    bool empty() const { return paths_.empty(); }
+    size_t size() const { return paths_.size(); }
+
+private:
+    struct Path {
+        uint8_t hops = 0;
+        std::chrono::steady_clock::time_point updated{};
+    };
+    std::map<NodeId, Path> paths_;  // key = 通告者 node_id
+};
 
 } // namespace pvpn

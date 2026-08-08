@@ -11,7 +11,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；**多候选地址并行打洞**（edge 注册上报局域网地址，supernode 下发每节点最多 8 个候选，同网段直接局域网直连）；**端口预测喷扫**（打洞期间固定源端口，向对端观察端口 ±32 窗口 + 伪随机端口段限量喷扫，缓解端口被改判的受限/顺序分配型 NAT）；打洞失败自动回退 supernode 中继，打通自动切回直连。
 - **节点漫游快速收敛**：edge 每 5s 枚举本机接口地址，发现变化立即重注册并对所有 Direct peer 主动 PUNCH 重建映射；收到已知 peer 新地址的合法包立即更新锁定地址；supernode 在节点注册地址变化时主动把新地址推送给其余 peer。漫游后秒级恢复，不再依赖 45s 心跳超时。
 - **多跳路由**：签名距离矢量路由交换（ROUTE_UPDATE，毫秒级时间戳防重放 + **毒化逆转**（下一跳为接收方的路由以跳数=16 回告）+ **失效立即触发不可达通告**），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
-- **出口节点（exit node）**：节点可宣告为出口；其他节点自动选择出口（跳数优先，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
+- **出口节点（exit node）**：节点可宣告为出口（带**连通性自测**：周期 TCP 探测 `--exit-probe` 目标，连续失败自动撤回宣告、恢复自动重新宣告）；其他节点自动选择出口（跳数优先——多路径通告按出口节点分别记录取最优，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
 - **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
 
@@ -38,6 +38,8 @@ peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
 
 # 3. 出口节点（需要能通外网 + 系统有 iptables；容器内需 --sysctl net.ipv4.ip_forward=1）
 peervpn edge --supernode 1.2.3.4:9000 --exit-node
+#   --exit-probe 8.8.8.8  连通性自测目标（默认 114.114.114.114，TCP 探测 53 端口；
+#                         连续 2 次失败自动撤回出口宣告，恢复后重新宣告）
 
 # 4. 使用出口的节点（自动选择最优出口，或手动指定）
 peervpn edge --supernode 1.2.3.4:9000 --use-exit
@@ -56,7 +58,7 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
 ```bash
-docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 10 个 docker 场景
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 11 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
 docker/run_tests.sh m5 m6           # 只跑指定场景
 docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
@@ -76,7 +78,7 @@ docker/run_tests.sh --list          # 列出所有测试名
 unit           PASS   35s
 m1             PASS   41s
 ...
-总计: 11  通过: 11  失败: 0
+总计: 12  通过: 12  失败: 0
 ALL TESTS PASSED
 ```
 
@@ -95,12 +97,13 @@ ALL TESTS PASSED
 | `m7_failover` | 出口故障快速切换（ECHO 探测判死，<30s 切换恢复） |
 | `m8` | 端口预测喷扫打洞：确定性端口改判 NAT（观察端口 +30）下普通打洞必失败，喷扫命中改判端口打通并锁定直连 |
 | `m9` | 节点漫游快速收敛：edge 容器换 IP（network disconnect/connect）后 <15s 恢复 ping（漫游检测日志 + SN 地址推送 + 对端地址切换断言） |
+| `m10` | 出口连通性自测：断开 exit 的"外网"后探测失败、主动撤回宣告（A 侧出口消失、ping 失败）；恢复后重新宣告、A 重新选中 |
 
 ## 已知限制
 
 - **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由场景）。
-- 路由协议是距离矢量：已有毒化逆转 + 触发更新加速收敛，但故障检测本身仍靠 45s 心跳超时（检测到后传播收敛为秒级）；出口候选的跳数指标在多路径通告下是近似值（last-writer-wins）。
+- 路由协议是距离矢量：已有毒化逆转 + 触发更新加速收敛，但故障检测本身仍靠 45s 心跳超时（检测到后传播收敛为秒级）。
 - restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包抢占 conntrack 元组导致 NAT 把出向端口伪随机改判，双方目标端口永远错位）；已实现端口预测喷扫（观察端口 ±32 窗口 + 伪随机段，与普通打洞并行），可打通**顺序分配/小步长改判**型 NAT（docker m8 端到端验证），但伪随机改判 + 元组互抢的真·死锁场景 ±N 窗口无法稳定覆盖，仍靠同时打洞 + 中继兜底；真·对称 NAT 环境未做端到端验证（docker 的 Linux NAT 模拟不了）。
 - supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）；supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
-- 出口节点无连通性自测（`--exit-node` 配置即宣告）。
+- 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

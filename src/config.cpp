@@ -9,7 +9,7 @@ namespace pvpn {
 static const char* kUsage = R"(usage:
   peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--data-dir /var/lib/peervpn] [--psk <hex64>]
   peervpn edge --supernode <ip>:9000 [--supernode <ip>:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
-               [--exit-node] [--use-exit | --exit-via <vip>] [--psk <hex64>]
+               [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>] [--psk <hex64>]
 )";
 
 // 64 个 hex 字符 -> 32B PSK
@@ -65,6 +65,8 @@ Config parse_args(int argc, char** argv) {
             cfg.relay_only = true;
         } else if (a == "--exit-node") {
             cfg.exit_node = true;
+        } else if (a == "--exit-probe") {
+            cfg.exit_probe = next("--exit-probe");
         } else if (a == "--use-exit") {
             cfg.use_exit = true;
         } else if (a == "--exit-via") {

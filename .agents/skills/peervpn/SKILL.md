@@ -16,8 +16,8 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - 数据面：E2E 加密（X25519 握手 + ChaCha20-Poly1305，外层头部做 AAD，**TTL 字节在 AAD 中置 0**——它会被转发节点递减）。中间节点/relay 看不到明文。
 - 转包统一外层头部 `type(1B)|dst_id(16B)|src_id(16B)|ttl(1B)`，控制消息 payload 是 TLV。转发节点只读头部、ttl-1。
 - 选路优先级：**Direct 直连 > 多跳路由 > supernode 中继**。打洞状态机 Idle/Punching/Direct/Relayed 只决定"到下一跳 peer 的真实地址怎么发"。
-- 路由：签名距离矢量（ROUTE_UPDATE，水平分割，跳数上限 16，60s 过期，下一跳失联级联删除）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口。
-- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
+- 路由：签名距离矢量（ROUTE_UPDATE，毒化逆转，跳数上限 16，60s 过期，下一跳失联级联删除；**多路径记录**——同一目的各下一跳记录全保留，最优消失次优回填）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口；出口候选按 origin 分通告者记录跳数取最优。
+- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
 
 ## 代码地图（src/）
 
@@ -58,7 +58,7 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 
 ## 调试技巧
 
-- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`spray:`（端口预测喷扫轮次）、`learned peer ... candidates=N`（候选地址数）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）。
+- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`spray:`（端口预测喷扫轮次）、`learned peer ... candidates=N`（候选地址数）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）、`exit probe ... ok/failed`、`withdrawing exit advertisement` / `advertising exit capability`（出口自测状态切换）。
 - 判路径是否正确：数 supernode 的中继 DATA 数——直连/多跳场景应为 0。
 - 进容器看状态：`docker exec <c> ip -4 -o addr show dev pvpn0`、`ip rule`、`ip route show table 100`、conntrack 表查打洞映射。
 - 转发类日志已限速（LogThrottle，+N suppressed 是正常计数不是丢包）。
@@ -69,7 +69,7 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ```bash
 peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
 peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
-peervpn edge --supernode 1.2.3.4:9000 --exit-node   # 出口节点（需系统 iptables）
+peervpn edge --supernode 1.2.3.4:9000 --exit-node   # 出口节点（需系统 iptables；--exit-probe <ip> 改探测目标）
 peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自动选）
 # 可选：--psk <hex64> 双向一致才准入（supernode/edge 都配）
 ```
@@ -82,5 +82,6 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口无连通性自测；节点漫游靠 45s 心跳收敛；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
-- 后续增强候选：毒化逆转、exit 连通性自测。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
+- docker 出口场景（m6/m7_failover/m10）必须给 exit 容器传 `--exit-probe 203.0.113.1`（默认探测目标在测试拓扑不可达，不传则 exit 永不宣告）。
+- 后续增强候选：子网路由、exit 多探测点表决。

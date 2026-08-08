@@ -2,61 +2,106 @@
 
 namespace pvpn {
 
+const Route* RouteTable::best_of(const std::map<NodeId, Route>& paths) {
+    const Route* best = nullptr;
+    for (const auto& [nh, r] : paths) {
+        (void)nh;
+        if (best == nullptr || r.hops < best->hops) best = &r;
+    }
+    return best;
+}
+
 bool RouteTable::learn(const NodeId& dest, const NodeId& next_hop, uint8_t hops) {
     if (hops >= kMaxHops) return false;  // >= 上限即不可达，不学（改进 8 收紧，原为 >）
     auto now = std::chrono::steady_clock::now();
-    auto it = routes_.find(dest);
-    if (it == routes_.end()) {
-        routes_[dest] = Route{dest, next_hop, hops, now};
-        return true;
-    }
-    Route& r = it->second;
-    if (r.next_hop == next_hop) {
-        bool changed = r.hops != hops;
-        r.hops = hops;
-        r.updated = now;
-        return changed;
-    }
-    if (hops < r.hops) {
-        r.next_hop = next_hop;
-        r.hops = hops;
-        r.updated = now;
-        return true;
-    }
-    return false;
+    auto& paths = routes_[dest];
+    // 记录更新前的最优，更新后对比判断"最优路由是否变化"（触发式通告依据）
+    const Route* old_best = best_of(paths);
+    Route before{};
+    bool had_best = old_best != nullptr;
+    if (had_best) before = *old_best;
+    // 改进 11：各下一跳的记录分别保存、权威更新（同一下一跳跳数变差也接受）；
+    // 更差的其他下一跳不再拒绝，作为备用路径保留（最优消失时回填）
+    paths[next_hop] = Route{dest, next_hop, hops, now};
+    const Route* nb = best_of(paths);
+    return !had_best || nb->next_hop != before.next_hop || nb->hops != before.hops;
 }
 
 const Route* RouteTable::find(const NodeId& dest) const {
     auto it = routes_.find(dest);
-    return it == routes_.end() ? nullptr : &it->second;
+    if (it == routes_.end()) return nullptr;
+    return best_of(it->second);
 }
 
 bool RouteTable::remove(const NodeId& dest) {
     return routes_.erase(dest) > 0;
 }
 
-size_t RouteTable::remove_via(const NodeId& next_hop) {
-    size_t removed = 0;
+bool RouteTable::remove_path(const NodeId& dest, const NodeId& next_hop, bool& dest_gone) {
+    dest_gone = false;
+    auto it = routes_.find(dest);
+    if (it == routes_.end()) return false;
+    const Route* old_best = best_of(it->second);
+    bool was_best = old_best != nullptr && old_best->next_hop == next_hop;
+    if (it->second.erase(next_hop) == 0) return false;
+    if (it->second.empty()) {
+        routes_.erase(it);
+        dest_gone = true;
+        return true;
+    }
+    return was_best;  // 最优被删 => 次优回填（改进 11），最优路由变化
+}
+
+size_t RouteTable::remove_via(const NodeId& next_hop, std::vector<NodeId>* fully_removed,
+                              std::vector<NodeId>* changed) {
+    size_t n = 0;
     for (auto it = routes_.begin(); it != routes_.end();) {
-        if (it->second.next_hop == next_hop) {
+        auto& paths = it->second;
+        const Route* old_best = best_of(paths);
+        bool was_best = old_best != nullptr && old_best->next_hop == next_hop;
+        if (paths.erase(next_hop) == 0) {
+            ++it;
+            continue;
+        }
+        n++;
+        if (paths.empty()) {
+            if (fully_removed != nullptr) fully_removed->push_back(it->first);
             it = routes_.erase(it);
-            removed++;
         } else {
+            if (was_best && changed != nullptr) changed->push_back(it->first);
             ++it;
         }
     }
-    return removed;
+    return n;
 }
 
-size_t RouteTable::expire(std::chrono::seconds timeout, std::vector<NodeId>* removed) {
+size_t RouteTable::expire(std::chrono::milliseconds timeout, std::vector<NodeId>* removed,
+                          std::vector<NodeId>* changed) {
     auto now = std::chrono::steady_clock::now();
     size_t n = 0;
     for (auto it = routes_.begin(); it != routes_.end();) {
-        if (now - it->second.updated > timeout) {
+        auto& paths = it->second;
+        const Route* old_best = best_of(paths);
+        Route before{};
+        bool had_best = old_best != nullptr;
+        if (had_best) before = *old_best;
+        // 各路径记录按自身刷新时间分别过期（改进 11）
+        for (auto pit = paths.begin(); pit != paths.end();) {
+            if (now - pit->second.updated > timeout) {
+                pit = paths.erase(pit);
+                n++;
+            } else {
+                ++pit;
+            }
+        }
+        if (paths.empty()) {
             if (removed != nullptr) removed->push_back(it->first);
             it = routes_.erase(it);
-            n++;
         } else {
+            const Route* nb = best_of(paths);
+            if (changed != nullptr &&
+                (!had_best || nb->next_hop != before.next_hop || nb->hops != before.hops))
+                changed->push_back(it->first);
             ++it;
         }
     }
@@ -66,9 +111,22 @@ size_t RouteTable::expire(std::chrono::seconds timeout, std::vector<NodeId>* rem
 std::vector<Route> RouteTable::list() const {
     std::vector<Route> out;
     out.reserve(routes_.size());
-    for (const auto& [dest, r] : routes_) {
+    for (const auto& [dest, paths] : routes_) {
         (void)dest;
-        out.push_back(r);
+        const Route* best = best_of(paths);
+        if (best != nullptr) out.push_back(*best);
+    }
+    return out;
+}
+
+std::vector<Route> RouteTable::list_all() const {
+    std::vector<Route> out;
+    for (const auto& [dest, paths] : routes_) {
+        (void)dest;
+        for (const auto& [nh, r] : paths) {
+            (void)nh;
+            out.push_back(r);
+        }
     }
     return out;
 }
@@ -84,12 +142,14 @@ RouteApply route_apply_entry(RouteTable& t, const NodeId& self, const NodeId& ad
     // Relayed（经 supernode 中继）不算——多跳路由优先级高于中继，照样学
     if (is_direct(e.dest)) return res;
     if (e.hops >= kMaxHops) {
-        // 不可达通告（毒化逆转/触发更新）：当前路由正是经通告者学到才删除
-        const Route* r = t.find(e.dest);
-        if (r != nullptr && r->next_hop == adv) {
-            t.remove(e.dest);
+        // 不可达通告（毒化逆转/触发更新）：只删经通告者学到的记录（改进 11，防误伤其他路径）；
+        // 记录全部消失才算目的不可达（removed），最优被删但有次优则回填（backup）
+        bool gone = false;
+        if (t.remove_path(e.dest, adv, gone)) {
             res.changed = true;
-            res.removed = true;
+            res.removed = gone;
+            res.backup = !gone;
+            if (res.backup) res.hops = t.find(e.dest)->hops;
         }
         return res;
     }
@@ -108,7 +168,7 @@ std::vector<RouteEntry> route_build_advertisement(const NodeId& self, const Node
         if (id == x || id == self) continue;
         entries.push_back({id, 1});
     }
-    // 学到的多跳路由；毒化逆转：下一跳为 X 的以 kMaxHops（不可达）回告，
+    // 学到的多跳路由（最优条目）；毒化逆转：下一跳为 X 的以 kMaxHops（不可达）回告，
     // X 便永远不会把经本节点的路径当作去往这些目的的可行路由（防计数到无穷大）
     for (const auto& r : routes.list()) {
         if (r.dest == x || r.dest == self) continue;
@@ -132,6 +192,39 @@ std::vector<RouteEntry> route_build_advertisement(const NodeId& self, const Node
         entries.push_back({d, kMaxHops});
     }
     return entries;
+}
+
+// ---------- 改进 11：出口候选的按通告者路径记录 ----------
+
+void ExitPathBook::update(const NodeId& adv, uint8_t hops) {
+    paths_[adv] = Path{hops, std::chrono::steady_clock::now()};
+}
+
+bool ExitPathBook::remove_via(const NodeId& adv) {
+    return paths_.erase(adv) > 0;
+}
+
+size_t ExitPathBook::expire(std::chrono::milliseconds timeout) {
+    auto now = std::chrono::steady_clock::now();
+    size_t n = 0;
+    for (auto it = paths_.begin(); it != paths_.end();) {
+        if (now - it->second.updated > timeout) {
+            it = paths_.erase(it);
+            n++;
+        } else {
+            ++it;
+        }
+    }
+    return n;
+}
+
+uint8_t ExitPathBook::best_hops() const {
+    uint8_t best = kMaxHops;
+    for (const auto& [adv, p] : paths_) {
+        (void)adv;
+        if (p.hops < best) best = p.hops;
+    }
+    return best;
 }
 
 } // namespace pvpn
