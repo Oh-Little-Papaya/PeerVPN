@@ -72,4 +72,13 @@ std::vector<Peer> PeerTable::list() const {
     return out;
 }
 
+bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_in& from) {
+    const Peer* p = peers.find_by_id(src);
+    if (p == nullptr) return false;  // 未注册的 node_id
+    // 发给 supernode 的中继包永远来自 edge 与 supernode 的注册通道：
+    // 注册表里的地址必须与包来源地址一致（打洞后 peer 间地址变化不影响这条通道）
+    return p->addr.sin_addr.s_addr == from.sin_addr.s_addr &&
+           p->addr.sin_port == from.sin_port;
+}
+
 } // namespace pvpn

@@ -47,6 +47,9 @@ uint64_t hs_ts_now() {
                                      std::chrono::system_clock::now().time_since_epoch())
                                      .count());
 }
+
+// 控制消息时间戳（unix 秒，supernode 侧校验偏差窗口，见 crypto.h 改进 3）
+uint32_t ctrl_ts_now() { return static_cast<uint32_t>(std::time(nullptr)); }
 } // namespace
 
 Edge::Edge(const Config& cfg) : cfg_(cfg) {}
@@ -59,21 +62,64 @@ void Edge::send_register() {
     h.type = kMsgRegister;
     h.dst.fill(0);  // 控制消息发往 supernode，dst 全零
     h.src = identity_.id;
+    // 控制面保护（改进 3）：签名 + 时间戳；配了 PSK 则附带 AUTH_MAC 准入门
+    control_sign(identity_, "PVPN-REG", kMsgRegister, h.dst, ctrl_ts_now(),
+                 cfg_.psk.has_value() ? cfg_.psk->data() : nullptr, payload);
     auto pkt = encode_packet(h, payload);
     // 向全部 supernode 注册（M7 容灾）；未分配 IP 时第一个响应的 SN 即分配 SN
     for (const auto& sn : sn_addrs_) {
         if (udp_send(udp_fd_, pkt.data(), pkt.size(), sn) < 0)
             log(LogLevel::Warn, "send REGISTER to %s failed", addr_to_string(sn).c_str());
     }
+    // 注册迟迟无应答：多半是 supernode 拒绝（PSK 不一致会明确记录在 supernode 日志）
+    auto now = std::chrono::steady_clock::now();
+    if (my_vip_ == 0 && now - started_ > std::chrono::seconds(30) &&
+        now - last_noack_log_ > std::chrono::seconds(30)) {
+        last_noack_log_ = now;
+        log(LogLevel::Warn,
+            "no REGISTER_ACK from any supernode yet (check address / PSK match on both sides)");
+    }
 }
 
-void Edge::handle_register_ack(const uint8_t* payload, size_t len, const sockaddr_in& from) {
+// 改进 3：supernode 控制消息统一校验（TOFU + 签名 + 时间戳）
+bool Edge::check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
+                         const Ed25519Pk& sn_pk, const uint8_t* payload, size_t len,
+                         const sockaddr_in& from) {
+    if (!is_sn_addr(from)) return false;  // 只接受配置的 supernode 发来的控制消息
+    // 外层 src 必须是消息内公钥对应的 node_id（防张冠李戴）
+    if (node_id_from_pubkey(sn_pk) != h.src) {
+        log(LogLevel::Warn, "%s from %s: pubkey hash != src node_id, rejected", domain,
+            addr_to_string(from).c_str());
+        return false;
+    }
+    // TOFU：首次信任并持久化；之后公钥不一致 = 可能的中间人，拒绝并告警
+    if (!tofu_->check(addr_to_string(from), sn_pk)) {
+        log(LogLevel::Error,
+            "supernode %s pubkey CHANGED (possible MITM), rejecting its messages",
+            addr_to_string(from).c_str());
+        return false;
+    }
+    uint32_t ts = 0;
+    auto auth = control_verify(domain, msg_type, identity_.id, h.src, sn_pk, nullptr, payload,
+                               len, ctrl_ts_now(), ts);
+    if (auth != CtrlAuth::Ok) {
+        log(LogLevel::Warn, "%s from %s rejected: %s", domain, addr_to_string(from).c_str(),
+            ctrl_auth_str(auth));
+        return false;
+    }
+    return true;
+}
+
+void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t len,
+                               const sockaddr_in& from) {
     uint32_t vip;
+    Ed25519Pk sn_pk{};
     std::vector<PeerInfo> peers;
-    if (!parse_register_ack(payload, len, vip, peers)) {
+    if (!parse_register_ack(payload, len, vip, sn_pk, peers)) {
         log(LogLevel::Warn, "malformed REGISTER_ACK, ignored");
         return;
     }
+    if (!check_sn_auth(h, "PVPN-REGACK", kMsgRegisterAck, sn_pk, payload, len, from)) return;
 
     // 记录响应时间；中继/查询固定走最近有响应的 supernode
     auto now = std::chrono::steady_clock::now();
@@ -226,14 +272,20 @@ void Edge::query_peer(uint32_t vip) {
     h.type = kMsgPeerQuery;
     h.dst.fill(0);  // 控制消息发往 supernode
     h.src = identity_.id;
+    // 控制面保护（改进 3）：签名 + 时间戳；配了 PSK 则附带 AUTH_MAC
+    control_sign(identity_, "PVPN-PQUERY", kMsgPeerQuery, h.dst, ctrl_ts_now(),
+                 cfg_.psk.has_value() ? cfg_.psk->data() : nullptr, payload);
     auto pkt = encode_packet(h, payload);
     udp_send(udp_fd_, pkt.data(), pkt.size(), sn_addr());
     log(LogLevel::Info, "querying supernode for vip %s", ip_to_string(vip).c_str());
 }
 
-void Edge::handle_peer_info(const uint8_t* payload, size_t len) {
+void Edge::handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
+                            const sockaddr_in& from) {
+    Ed25519Pk sn_pk{};
     std::vector<PeerInfo> peers;
-    if (!parse_peer_info(payload, len, peers)) return;
+    if (!parse_peer_info(payload, len, sn_pk, peers)) return;
+    if (!check_sn_auth(h, "PVPN-PINFO", kMsgPeerInfo, sn_pk, payload, len, from)) return;
     if (peers.empty()) {
         log(LogLevel::Info, "PEER_INFO: peer not found / offline");
         return;
@@ -961,9 +1013,9 @@ void Edge::on_udp() {
         }
 
         if (h.type == kMsgRegisterAck) {
-            handle_register_ack(payload, plen, from);
+            handle_register_ack(h, payload, plen, from);
         } else if (h.type == kMsgPeerInfo) {
-            handle_peer_info(payload, plen);
+            handle_peer_info(h, payload, plen, from);
         } else if (h.type == kMsgRouteUpdate) {
             handle_route_update(h, payload, plen, from);
         } else if (h.type == kMsgEcho) {
@@ -993,6 +1045,8 @@ int Edge::run() {
     }
     if (sn_addrs_.empty()) throw std::invalid_argument("edge requires --supernode");
     sn_ack_.assign(sn_addrs_.size(), std::chrono::steady_clock::time_point{});
+    tofu_.emplace(cfg_.data_dir);  // supernode 公钥 TOFU 存储（改进 3）
+    started_ = std::chrono::steady_clock::now();
     if (!cfg_.exit_via.empty() && !ip_from_string(cfg_.exit_via, exit_via_vip_))
         throw std::invalid_argument("invalid --exit-via vip: " + cfg_.exit_via);
 
@@ -1007,10 +1061,10 @@ int Edge::run() {
 
     std::string sns;
     for (const auto& a : sn_addrs_) sns += (sns.empty() ? "" : ",") + addr_to_string(a);
-    log(LogLevel::Info, "edge %sstarting: node_id=%s tun=%s supernodes=%s%s",
+    log(LogLevel::Info, "edge %sstarting: node_id=%s tun=%s supernodes=%s%s%s",
         cfg_.name.empty() ? "" : ("'" + cfg_.name + "' ").c_str(),
         node_id_hex(identity_.id).c_str(), cfg_.tun_name.c_str(), sns.c_str(),
-        cfg_.relay_only ? " relay-only" : "");
+        cfg_.relay_only ? " relay-only" : "", cfg_.psk.has_value() ? " psk" : "");
 
     loop_.add_fd(tun_fd_, [this] { on_tun(); });
     loop_.add_fd(udp_fd_, [this] { on_udp(); });

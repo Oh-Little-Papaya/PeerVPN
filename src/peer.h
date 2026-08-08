@@ -68,4 +68,8 @@ private:
     std::map<NodeId, Peer> peers_;
 };
 
+// 改进 4：中继源端认证——src 必须已注册，且其注册 UDP 地址 == 包来源地址
+// （防伪造外层头部注入定向垃圾流量；supernode 中继转发前调用）
+bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_in& from);
+
 } // namespace pvpn

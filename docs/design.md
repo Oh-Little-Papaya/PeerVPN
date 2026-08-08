@@ -126,7 +126,9 @@
 - **数据加密**：ChaCha20-Poly1305 AEAD，收发方向各一把密钥；nonce 为单调递增计数器，接收方滑动窗口防重放。外层头部（源/目的节点 ID、TTL 等）作为 AEAD 的 AAD 绑定进认证标签，防止转发节点篡改路由元数据。
 - **rekey 与平滑切换**：会话定期（120s）或计数器接近上限时由 node_id 小的一方重新握手更换密钥，提供前向安全性。rekey 期间旧会话保持可用（对端无响应不中断通信，按指数退避 1s~30s 重试）；新会话建立后发送立即切换新密钥，旧接收密钥保留 15s 宽限期仅用于解密在途包——接收方按 DATA 的 session_index 区分新旧会话选密钥，宽限期过后旧密钥安全擦除。切钥瞬间的在途包不再被丢弃。
 - **路由通告认证**：ROUTE_UPDATE 由发布节点用长期密钥签名，防止恶意节点伪造路由把流量引向自己。v1 先做签名 + 跳数限制，完整防路由投毒（如路径验证）留作后续增强。
-- **网络级准入**：可选预共享密钥（PSK），supernode 拒绝未授权节点注册。
+- **控制面签名（已实现）**：REGISTER / PEER_QUERY 由发送 edge 用长期密钥签名，REGISTER_ACK / PEER_INFO 由 supernode 签名；签名覆盖消息类型、外层 dst/src、时间戳（unix 秒）与全部 TLV 字段，接收方校验时间戳偏差（±300s 窗口）防旧消息重放。supernode 验签通过才处理注册/查询（PEER_QUERY 还要求发送者是已注册节点）。edge 对 supernode 公钥做 TOFU：首次注册响应时记下其公钥并持久化到 `<data-dir>/tofu_supernodes`，之后同一地址公钥不一致即拒绝并告警（防中间人替换 supernode）。
+- **网络级准入（已实现，可选）**：`--psk <hex64>` 配置 32B 预共享密钥后，REGISTER/PEER_QUERY 追加 AUTH_MAC = HMAC-SHA256(psk, 签名覆盖内容)；supernode 配了 PSK 才强制校验（缺门/不匹配拒绝并记录明确日志），未配则保持开放注册。edge 侧收不到 ACK 会周期性提示检查 PSK。
+- **中继源端认证（已实现）**：supernode 中继转发前校验外层 src node_id 已注册、且其最近注册的 UDP 地址 == 包来源地址，不符丢弃 + 限速日志——伪造外层头部的定向垃圾流量不再消耗中继带宽。打洞后 peer 间真实地址会变化，但发给 supernode 的中继包永远来自 edge 与 supernode 的注册通道，校验不受影响。
 - **库选型**：libsodium（提供 X25519/Ed25519/ChaCha20-Poly1305/HKDF，API 简单不易误用）。
 
 ## 7. 协议设计（草案）
@@ -146,12 +148,14 @@
 
 | 类型 | 方向 | 说明 |
 |---|---|---|
-| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、虚拟 IP、地址集、能力标志（exit node 等），长期密钥签名 |
-| PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址；supernode 也可主动推送 |
+| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、长期公钥、希望续用的虚拟 IP；REGISTER 由 edge 签名（+时间戳，可选 PSK 的 AUTH_MAC），REGISTER_ACK 由 supernode 签名并带其公钥（edge TOFU） |
+| PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址（PEER_QUERY 由已注册 edge 签名）；supernode 签名应答，也可主动推送（打洞协助） |
 | PUNCH | edge <-> edge | NAT 打洞包 |
 | HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 发起方时间戳 + 长期密钥签名） |
 | ROUTE_UPDATE | edge <-> edge | 路由通告（可达节点列表 + 跳数 + 出口标志），周期 + 触发式，发布节点签名 |
-| RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部） |
+| RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部；转发前做源端认证：src 已注册且注册地址 == 包来源地址） |
+
+控制消息签名相关 TLV（改进 3）：TIMESTAMP（tag 8，4B unix 秒 BE）、SIGNATURE（tag 9，64B Ed25519）、AUTH_MAC（tag 11，32B HMAC-SHA256，仅配 PSK 时）；签名/HMAC 覆盖 `msg_type || dst || src || timestamp || 其余全部 TLV 原文`，由 `control_sign` / `control_verify`（crypto.*）统一处理。
 
 数据消息：
 

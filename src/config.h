@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +28,7 @@ struct Config {
 
     // edge / supernode 共用
     std::string data_dir = "/var/lib/peervpn";  // 身份密钥（identity.key）持久化目录
+    std::optional<std::array<uint8_t, 32>> psk;  // --psk <64hex>：控制面 PSK 准入门（改进 3，双向一致才准入）
 };
 
 // 解析命令行；非法参数抛 std::invalid_argument（消息中含用法说明）

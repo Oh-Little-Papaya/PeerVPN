@@ -25,11 +25,11 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - `tun.*`：TUN 创建 + **ioctl 配置地址**（SIOCSIFADDR 等，不依赖 ip 命令）
 - `transport.*`：UDP socket + epoll 事件循环
 - `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp）
-- `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）
+- `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）、控制面签名 control_sign/verify（含 PSK 门）、supernode 公钥 TofuStore
 - `peer.*`：peer 表 + PathState 打洞状态
 - `routing.*`：距离矢量路由表
 - `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）
-- `supernode.*`：注册表、地址分配、PEER_QUERY 协助、中继转发
+- `supernode.*`：注册表（验签 + 可选 PSK 准入）、地址分配、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
 - `log.h`：日志 + LogThrottle 限速
 
 ## 构建与测试
@@ -71,6 +71,7 @@ peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/p
 peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
 peervpn edge --supernode 1.2.3.4:9000 --exit-node   # 出口节点（需系统 iptables）
 peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自动选）
+# 可选：--psk <hex64> 双向一致才准入（supernode/edge 都配）
 ```
 
 - 多 supernode 容灾：`--supernode` 重复指定，**各 SN 地址段必须预划分不重叠**（如 /25 各半）；edge 的 IP 由第一个响应的 SN 分配，WANT_IP 让其余 SN 记录同一绑定。
@@ -81,5 +82,5 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；REGISTER 明文；SN 绑定不持久化；出口无连通性自测；节点漫游靠 45s 心跳收敛。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口无连通性自测；节点漫游靠 45s 心跳收敛。
 - 后续增强候选：毒化逆转、对称 NAT 端口预测、exit 连通性自测。

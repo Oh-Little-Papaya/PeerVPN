@@ -7,10 +7,27 @@
 namespace pvpn {
 
 static const char* kUsage = R"(usage:
-  peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--data-dir /var/lib/peervpn]
+  peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--data-dir /var/lib/peervpn] [--psk <hex64>]
   peervpn edge --supernode <ip>:9000 [--supernode <ip>:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
-               [--exit-node] [--use-exit | --exit-via <vip>]
+               [--exit-node] [--use-exit | --exit-via <vip>] [--psk <hex64>]
 )";
+
+// 64 个 hex 字符 -> 32B PSK
+static bool parse_psk(const std::string& hex, std::array<uint8_t, 32>& out) {
+    if (hex.size() != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < out.size(); i++) {
+        int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
 
 Config parse_args(int argc, char** argv) {
     if (argc < 2) throw std::invalid_argument(kUsage);
@@ -53,6 +70,12 @@ Config parse_args(int argc, char** argv) {
         } else if (a == "--exit-via") {
             cfg.exit_via = next("--exit-via");
             cfg.use_exit = true;  // 手动指定隐含使用出口
+        } else if (a == "--psk") {
+            std::array<uint8_t, 32> key{};
+            std::string v = next("--psk");
+            if (!parse_psk(v, key))
+                throw std::invalid_argument("invalid --psk (expect 64 hex chars): " + v);
+            cfg.psk = key;
         } else {
             throw std::invalid_argument("unknown argument: " + a + "\n" + kUsage);
         }

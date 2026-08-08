@@ -59,7 +59,17 @@ add_executable(test_routing
 target_include_directories(test_routing PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(test_routing PRIVATE ${SODIUM_LIBRARY})
 
+add_executable(test_ctrlsec
+    tests/test_ctrlsec.cpp
+    src/crypto.cpp
+    src/proto.cpp
+    src/peer.cpp
+)
+target_include_directories(test_ctrlsec PRIVATE ${SODIUM_INCLUDE_DIR})
+target_link_libraries(test_ctrlsec PRIVATE ${SODIUM_LIBRARY})
+
 enable_testing()
 add_test(NAME proto COMMAND test_proto)
 add_test(NAME crypto COMMAND test_crypto)
 add_test(NAME routing COMMAND test_routing)
+add_test(NAME ctrlsec COMMAND test_ctrlsec)

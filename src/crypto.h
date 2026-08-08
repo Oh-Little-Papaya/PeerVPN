@@ -28,6 +28,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -139,6 +140,56 @@ bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& ex
                          const NodeId& advertiser_id, uint32_t last_accepted_ts,
                          uint32_t& ts_out, std::vector<RouteEntry>& out,
                          std::vector<RouteEntry>& exits_out);
+
+// ---------- 控制面签名 + PSK 准入 + supernode 公钥 TOFU（改进 3）----------
+//
+// REGISTER / PEER_QUERY 由发送 edge 签名，REGISTER_ACK / PEER_INFO 由 supernode 签名。
+// 签名（及 PSK 的 HMAC）覆盖：msg_type(1B) || dst(16B) || src(16B) || timestamp(4B BE)
+//   || 原 payload 全部 TLV 原文——全部字段与时间戳都在覆盖范围内，防篡改、防跨消息类型混淆。
+// 时间戳为 unix 秒，接收方要求与本端时钟偏差 <= kControlTsSkew（防旧消息重放窗口）。
+// PSK 准入（可选）：双方配置同一 32B PSK 时，REGISTER/PEER_QUERY 追加
+//   AUTH_MAC = HMAC-SHA256(psk, 上述覆盖内容)；supernode 配了 PSK 才强制校验，
+//   未配则开放注册（同现状）。
+
+// 控制消息时间戳允许的最大偏差（秒，防重放窗口）
+constexpr uint32_t kControlTsSkew = 300;
+
+// 控制消息校验结果（用于区分日志）
+enum class CtrlAuth {
+    Ok,           // 校验通过
+    BadFormat,    // 缺 TIMESTAMP/SIGNATURE 或 TLV 畸形（含旧版无签名消息）
+    StaleTs,      // 时间戳偏差超限（旧消息重放/时钟偏移）
+    BadSig,       // 签名验不过（篡改/冒名）
+    PskMissing,   // 本端配置了 PSK 但消息没有 AUTH_MAC
+    PskMismatch,  // AUTH_MAC 不匹配（双方 PSK 不一致）
+};
+
+const char* ctrl_auth_str(CtrlAuth r);
+
+// 给控制消息 payload 追加 [AUTH_MAC] + TIMESTAMP + SIGNATURE（就地 append）。
+// msg_type/dst 与发送方身份 self 绑定进签名；psk 非空（32B）时追加 AUTH_MAC 准入门。
+void control_sign(const Identity& self, const char* domain, uint8_t msg_type, const NodeId& dst,
+                  uint32_t ts, const uint8_t* psk, std::vector<uint8_t>& payload);
+
+// 校验控制消息：psk 非空时先验 AUTH_MAC，再查时间戳偏差（now 为本地 unix 秒），
+// 最后用 signer_pk 验签。通过返回 CtrlAuth::Ok 且 ts_out 输出消息时间戳；
+// payload 原样交上层解析（TIMESTAMP/SIGNATURE/AUTH_MAC 作为未知 tag 被跳过）。
+CtrlAuth control_verify(const char* domain, uint8_t msg_type, const NodeId& dst,
+                        const NodeId& src, const Ed25519Pk& signer_pk, const uint8_t* psk,
+                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out);
+
+// supernode 公钥 TOFU 存储：持久化在 <dir>/tofu_supernodes（每行 "<ip:port> <64hex>"）。
+// 首次见到的地址信任其公钥并落盘；之后同一地址公钥不一致返回 false（调用方拒绝并告警）。
+class TofuStore {
+public:
+    explicit TofuStore(const std::string& dir);
+    bool check(const std::string& addr, const Ed25519Pk& pk);
+
+private:
+    std::string path_;
+    std::map<std::string, Ed25519Pk> known_;
+    void save() const;
+};
 
 // ---------- DATA 加解密 ----------
 

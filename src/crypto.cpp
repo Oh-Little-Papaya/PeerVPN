@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -428,6 +429,153 @@ bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& ex
     auto body = rtu_signed_body(advertiser_id, ts, out, exits_out);
     if (!verify_sig(expected_pk, "PVPN-RTU", body, sig.data())) return false;
     ts_out = ts;
+    return true;
+}
+
+// ---------- 控制面签名 + PSK 准入 + TOFU（改进 3）----------
+
+namespace {
+
+// 拆分控制消息：提取 TIMESTAMP/SIGNATURE/AUTH_MAC，body_out = 其余 TLV 原文（保持顺序）。
+// 缺 TIMESTAMP 或 SIGNATURE（含旧版无签名消息）返回 false。
+bool control_split(const uint8_t* payload, size_t len, uint32_t& ts, Ed25519Sig& sig,
+                   bool& has_mac, std::array<uint8_t, 32>& mac, std::vector<uint8_t>& body_out) {
+    bool got_ts = false, got_sig = false;
+    has_mac = false;
+    body_out.clear();
+    TlvReader r(payload, len);
+    uint8_t tag;
+    const uint8_t* value;
+    uint16_t vlen;
+    while (r.next(tag, value, vlen)) {
+        if (tag == kTagTimestamp && vlen == 4) {
+            uint32_t be;
+            std::memcpy(&be, value, 4);
+            ts = ntohl(be);
+            got_ts = true;
+        } else if (tag == kTagSignature && vlen == 64) {
+            std::memcpy(sig.data(), value, 64);
+            got_sig = true;
+        } else if (tag == kTagAuthMac && vlen == 32) {
+            std::memcpy(mac.data(), value, 32);
+            has_mac = true;
+        } else {
+            // 其余 TLV 原样进签名覆盖（含 tag/len 头，共 3B）
+            body_out.push_back(tag);
+            body_out.push_back(static_cast<uint8_t>(vlen >> 8));
+            body_out.push_back(static_cast<uint8_t>(vlen & 0xff));
+            body_out.insert(body_out.end(), value, value + vlen);
+        }
+    }
+    return got_ts && got_sig;
+}
+
+// 签名/HMAC 共同覆盖的内容：msg_type || dst || src || ts(BE) || body
+std::vector<uint8_t> control_signed_body(uint8_t msg_type, const NodeId& dst, const NodeId& src,
+                                         uint32_t ts, const uint8_t* body, size_t body_len) {
+    std::vector<uint8_t> m;
+    m.reserve(1 + 16 + 16 + 4 + body_len);
+    m.push_back(msg_type);
+    m.insert(m.end(), dst.begin(), dst.end());
+    m.insert(m.end(), src.begin(), src.end());
+    put_be32(m, ts);
+    m.insert(m.end(), body, body + body_len);
+    return m;
+}
+
+} // namespace
+
+const char* ctrl_auth_str(CtrlAuth r) {
+    switch (r) {
+        case CtrlAuth::Ok: return "ok";
+        case CtrlAuth::BadFormat: return "missing/invalid TIMESTAMP or SIGNATURE";
+        case CtrlAuth::StaleTs: return "timestamp out of window (replay?)";
+        case CtrlAuth::BadSig: return "bad signature";
+        case CtrlAuth::PskMissing: return "PSK required but AUTH_MAC missing";
+        case CtrlAuth::PskMismatch: return "PSK mismatch";
+    }
+    return "?";
+}
+
+void control_sign(const Identity& self, const char* domain, uint8_t msg_type, const NodeId& dst,
+                  uint32_t ts, const uint8_t* psk, std::vector<uint8_t>& payload) {
+    ensure_sodium();
+    auto body = control_signed_body(msg_type, dst, self.id, ts, payload.data(), payload.size());
+    TlvWriter w;
+    if (psk != nullptr) {
+        uint8_t mac[32];
+        hmac_sha256(psk, 32, body.data(), body.size(), mac);
+        w.put(kTagAuthMac, mac, sizeof(mac));
+        sodium_memzero(mac, sizeof(mac));
+    }
+    Ed25519Sig sig;
+    sign(self.sk, domain, body, sig);
+    w.put_u32(kTagTimestamp, ts);
+    w.put(kTagSignature, sig.data(), static_cast<uint16_t>(sig.size()));
+    payload.insert(payload.end(), w.buf().begin(), w.buf().end());
+}
+
+CtrlAuth control_verify(const char* domain, uint8_t msg_type, const NodeId& dst,
+                        const NodeId& src, const Ed25519Pk& signer_pk, const uint8_t* psk,
+                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out) {
+    ensure_sodium();
+    uint32_t ts = 0;
+    Ed25519Sig sig{};
+    bool has_mac = false;
+    std::array<uint8_t, 32> mac{};
+    std::vector<uint8_t> body;
+    if (!control_split(payload, len, ts, sig, has_mac, mac, body)) return CtrlAuth::BadFormat;
+
+    auto signed_body = control_signed_body(msg_type, dst, src, ts, body.data(), body.size());
+    // PSK 准入门：本端配了 PSK 才强制；验完即擦除期望 MAC
+    if (psk != nullptr) {
+        if (!has_mac) return CtrlAuth::PskMissing;
+        uint8_t expect[32];
+        hmac_sha256(psk, 32, signed_body.data(), signed_body.size(), expect);
+        bool ok = sodium_memcmp(expect, mac.data(), sizeof(expect)) == 0;
+        sodium_memzero(expect, sizeof(expect));
+        if (!ok) return CtrlAuth::PskMismatch;
+    }
+    uint32_t skew = now >= ts ? now - ts : ts - now;
+    if (skew > kControlTsSkew) return CtrlAuth::StaleTs;
+    if (!verify_sig(signer_pk, domain, signed_body, sig.data())) return CtrlAuth::BadSig;
+    ts_out = ts;
+    return CtrlAuth::Ok;
+}
+
+// ---------- supernode 公钥 TOFU ----------
+
+TofuStore::TofuStore(const std::string& dir) {
+    namespace fs = std::filesystem;
+    fs::create_directories(dir);
+    path_ = (fs::path(dir) / "tofu_supernodes").string();
+    std::ifstream in(path_);
+    std::string addr, hex;
+    while (in >> addr >> hex) {
+        Ed25519Pk pk{};
+        if (hex_decode(hex, pk.data(), pk.size())) known_[addr] = pk;
+    }
+}
+
+void TofuStore::save() const {
+    std::ofstream out(path_, std::ios::trunc);
+    for (const auto& [addr, pk] : known_) {
+        std::string hex;
+        hex_encode(pk.data(), pk.size(), hex);
+        out << addr << " " << hex << "\n";
+    }
+    out.close();
+    chmod(path_.c_str(), 0600);
+}
+
+bool TofuStore::check(const std::string& addr, const Ed25519Pk& pk) {
+    auto it = known_.find(addr);
+    if (it != known_.end()) return it->second == pk;
+    // 首次见到：信任并持久化（TOFU）
+    known_[addr] = pk;
+    save();
+    log(LogLevel::Info, "TOFU: trusting supernode %s, pubkey %s... (persisted to %s)",
+        addr.c_str(), node_id_hex(node_id_from_pubkey(pk)).c_str(), path_.c_str());
     return true;
 }
 

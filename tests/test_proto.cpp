@@ -71,6 +71,10 @@ static void test_register_ack_roundtrip() {
     assert(ip_from_string("172.30.0.11", ip1));
     assert(ip_from_string("172.30.0.12", ip2));
 
+    // supernode 长期公钥（改进 3 起随 ACK 下发，TOFU 用）
+    Ed25519Pk sn_pk{};
+    for (size_t i = 0; i < sn_pk.size(); i++) sn_pk[i] = static_cast<uint8_t>(0x70 + i);
+
     std::vector<PeerInfo> peers;
     PeerInfo a;
     a.node_id = make_id(0x11);
@@ -87,12 +91,14 @@ static void test_register_ack_roundtrip() {
     peers.push_back(a);
     peers.push_back(b);
 
-    auto payload = build_register_ack(vip, peers);
+    auto payload = build_register_ack(vip, sn_pk, peers);
 
     uint32_t vip2 = 0;
+    Ed25519Pk sn_pk2{};
     std::vector<PeerInfo> peers2;
-    assert(parse_register_ack(payload.data(), payload.size(), vip2, peers2));
+    assert(parse_register_ack(payload.data(), payload.size(), vip2, sn_pk2, peers2));
     assert(vip2 == vip);
+    assert(sn_pk2 == sn_pk);
     assert(peers2.size() == 2);
     assert(peers2[0].node_id == a.node_id && peers2[0].vip == a.vip && peers2[0].ip == a.ip &&
            peers2[0].port == a.port && peers2[0].pk == a.pk);
@@ -151,9 +157,13 @@ static void test_peer_query_info_roundtrip() {
     assert(!parse_peer_query(q1.data(), 0, qid, qvip));
 
     // PEER_INFO：空列表合法（未找到）
+    Ed25519Pk sn_pk{};
+    for (size_t i = 0; i < sn_pk.size(); i++) sn_pk[i] = static_cast<uint8_t>(0x70 + i);
+    Ed25519Pk sn_pk2{};
     std::vector<PeerInfo> out;
-    auto i0 = build_peer_info({});
-    assert(parse_peer_info(i0.data(), i0.size(), out));
+    auto i0 = build_peer_info(sn_pk, {});
+    assert(parse_peer_info(i0.data(), i0.size(), sn_pk2, out));
+    assert(sn_pk2 == sn_pk);
     assert(out.empty());
 
     // 带一条记录
@@ -165,8 +175,9 @@ static void test_peer_query_info_roundtrip() {
     p.ip = ip;
     p.port = 40000;
     for (size_t i = 0; i < p.pk.size(); i++) p.pk[i] = static_cast<uint8_t>(0x50 + i);
-    auto i1 = build_peer_info({p});
-    assert(parse_peer_info(i1.data(), i1.size(), out));
+    auto i1 = build_peer_info(sn_pk, {p});
+    assert(parse_peer_info(i1.data(), i1.size(), sn_pk2, out));
+    assert(sn_pk2 == sn_pk);
     assert(out.size() == 1);
     assert(out[0].node_id == p.node_id && out[0].vip == p.vip && out[0].ip == p.ip &&
            out[0].port == p.port && out[0].pk == p.pk);

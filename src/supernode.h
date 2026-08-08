@@ -17,6 +17,8 @@ namespace pvpn {
 // M2 supernode：注册中心 + peer 列表下发。持有长期 Ed25519 身份（持久化在 data-dir），
 // 校验 REGISTER 中公钥哈希 == node_id 防冒名。不做加解密，只读外层头部。
 // 自身占用地址池第一个地址；node_id -> 虚拟 IP 映射内存中持久化（重启即丢失，M2 不写盘）。
+// 改进 3：控制消息验签（REGISTER/PEER_QUERY 由 edge 签，ACK/PEER_INFO 由本节点签）+ 可选
+// PSK 准入门；改进 4：中继转发前做源端认证（src 已注册且注册地址 == 包来源地址）。
 class Supernode {
 public:
     explicit Supernode(const Config& cfg);
@@ -42,6 +44,7 @@ private:
     PeerTable peers_;                    // 在线 peer（60s 过期）
     std::map<NodeId, uint32_t> bindings_;  // node_id -> 虚拟 IP（不过期）
     LogThrottle relay_log_throttle_;       // 中继日志限速（M7）
+    LogThrottle relay_drop_throttle_;      // 中继源端认证丢弃日志限速（改进 4）
 };
 
 } // namespace pvpn

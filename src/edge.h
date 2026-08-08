@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -32,7 +33,13 @@ private:
     void on_punch_tick();  // 200ms 打洞/保活 tick
     void on_route_tick();  // 1s 路由维护 tick（过期/级联删除/通告/出口选择/探测）
     void send_register();
-    void handle_register_ack(const uint8_t* payload, size_t len, const sockaddr_in& from);
+    void handle_register_ack(const Header& h, const uint8_t* payload, size_t len,
+                             const sockaddr_in& from);
+    // 改进 3：校验 supernode 控制消息——来源是配置的 SN 地址、TOFU 公钥一致（首次信任并
+    // 持久化）、签名 + 时间戳合法。通过返回 true。
+    bool check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
+                       const Ed25519Pk& sn_pk, const uint8_t* payload, size_t len,
+                       const sockaddr_in& from);
     // 学习 peer（REGISTER_ACK 只入表；PEER_INFO 推送另由调用方触发打洞）。
     // 返回表内条目；是自己是 nullptr。
     Peer* learn_peer(const PeerInfo& p);
@@ -57,7 +64,8 @@ private:
     bool has_path_to(const NodeId& id) const;
     // 按需查询 vip 对应的 peer（每 vip 限速 2s）
     void query_peer(uint32_t vip);
-    void handle_peer_info(const uint8_t* payload, size_t len);
+    void handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
+                          const sockaddr_in& from);
     // 打洞
     void start_punch(Peer& peer);
     void send_punch(Peer& peer);
@@ -95,6 +103,9 @@ private:
     uint32_t my_vip_ = 0;        // 主机字节序；0 表示尚未分配
     bool vip_configured_ = false;
     std::map<uint32_t, std::chrono::steady_clock::time_point> last_query_;  // vip 查询限速
+    std::optional<TofuStore> tofu_;                    // supernode 公钥 TOFU（改进 3）
+    std::chrono::steady_clock::time_point started_{};  // 启动时间（注册无应答告警用）
+    std::chrono::steady_clock::time_point last_noack_log_{};  // 注册无应答告警限速
 
     // M6 出口
     struct ExitCand {

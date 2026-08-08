@@ -12,6 +12,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **多跳路由**：距离矢量路由交换（ROUTE_UPDATE，签名 + 时间戳防重放 + 水平分割），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
 - **出口节点（exit node）**：节点可宣告为出口；其他节点自动选择出口（跳数优先，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
+- **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
 
 ## 构建
 
@@ -44,6 +45,7 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 # 其他常用开关
 #   --relay-only   强制所有流量经 supernode 中继（打洞失败的兜底/调试用）
 #   --name edge1   节点名（仅日志）
+#   --psk <hex64>  预共享密钥准入（supernode 与 edge 双向配置一致才准入；不配则开放注册）
 ```
 
 完整参数见 `peervpn`（无参数运行输出 usage）。
@@ -81,7 +83,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 |
+| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 / 控制面签名与 PSK |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |
@@ -96,6 +98,6 @@ ALL TESTS PASSED
 - **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由场景）。
 - 路由协议是基础距离矢量：无毒化逆转，计数到无穷大只靠跳数上限 16 + 60s 过期收敛；出口候选的跳数指标在多路径通告下是近似值（last-writer-wins）。
 - restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包占用 conntrack 元组导致 NAT 改判端口），靠同时打洞 + 中继兜底缓解；无对称 NAT 的端口预测/喷扫。
-- REGISTER/REGISTER_ACK 控制面明文（supernode 本就是控制面参与方）；supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）。
+- supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）；supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
 - 出口节点无连通性自测（`--exit-node` 配置即宣告）；节点漫游（IP 变化）靠 45s 心跳超时收敛。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

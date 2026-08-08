@@ -107,16 +107,18 @@ bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519
 
 // ---------- REGISTER_ACK ----------
 
-std::vector<uint8_t> build_register_ack(uint32_t vip, const std::vector<PeerInfo>& peers) {
+std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
+                                        const std::vector<PeerInfo>& peers) {
     TlvWriter w;
     w.put_u32(kTagVirtualIp, vip);
+    w.put(kTagPubkey, sn_pk.data(), static_cast<uint16_t>(sn_pk.size()));
     for (const auto& p : peers) w.put_peer_entry(p);
     return w.buf();
 }
 
-bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip,
+bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed25519Pk& sn_pk,
                         std::vector<PeerInfo>& peers) {
-    bool got_vip = false;
+    bool got_vip = false, got_pk = false;
     peers.clear();
     TlvReader r(payload, len);
     uint8_t tag;
@@ -128,6 +130,9 @@ bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip,
             std::memcpy(&be, value, 4);
             vip = ntohl(be);
             got_vip = true;
+        } else if (tag == kTagPubkey && vlen == 32) {
+            std::memcpy(sn_pk.data(), value, 32);
+            got_pk = true;
         } else if (tag == kTagPeerEntry && vlen == 58) {
             PeerInfo p;
             std::memcpy(p.node_id.data(), value, 16);
@@ -143,7 +148,7 @@ bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip,
             peers.push_back(p);
         }
     }
-    return got_vip;
+    return got_vip && got_pk;
 }
 
 // ---------- PEER_QUERY / PEER_INFO ----------
@@ -183,20 +188,26 @@ bool parse_peer_query(const uint8_t* payload, size_t len, std::optional<NodeId>&
     return id.has_value() || vip.has_value();
 }
 
-std::vector<uint8_t> build_peer_info(const std::vector<PeerInfo>& peers) {
+std::vector<uint8_t> build_peer_info(const Ed25519Pk& sn_pk, const std::vector<PeerInfo>& peers) {
     TlvWriter w;
+    w.put(kTagPubkey, sn_pk.data(), static_cast<uint16_t>(sn_pk.size()));
     for (const auto& p : peers) w.put_peer_entry(p);
     return w.buf();
 }
 
-bool parse_peer_info(const uint8_t* payload, size_t len, std::vector<PeerInfo>& peers) {
+bool parse_peer_info(const uint8_t* payload, size_t len, Ed25519Pk& sn_pk,
+                     std::vector<PeerInfo>& peers) {
+    bool got_pk = false;
     peers.clear();
     TlvReader r(payload, len);
     uint8_t tag;
     const uint8_t* value;
     uint16_t vlen;
     while (r.next(tag, value, vlen)) {
-        if (tag == kTagPeerEntry && vlen == 58) {
+        if (tag == kTagPubkey && vlen == 32) {
+            std::memcpy(sn_pk.data(), value, 32);
+            got_pk = true;
+        } else if (tag == kTagPeerEntry && vlen == 58) {
             PeerInfo p;
             std::memcpy(p.node_id.data(), value, 16);
             uint32_t be_vip, be_ip;
@@ -212,7 +223,7 @@ bool parse_peer_info(const uint8_t* payload, size_t len, std::vector<PeerInfo>& 
         }
         // 未知 tag 跳过
     }
-    return true;  // 空列表是合法的"未找到"应答
+    return got_pk;  // 空列表是合法的"未找到"应答
 }
 
 // ---------- 工具 ----------

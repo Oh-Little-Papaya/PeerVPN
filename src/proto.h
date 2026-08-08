@@ -51,6 +51,7 @@ constexpr uint8_t kTagRouteEntry = 7;  // 17B：node_id(16B) + hops(1B)
 constexpr uint8_t kTagTimestamp = 8;   // 4B unix 秒（BE，ROUTE_UPDATE 防重放，签名覆盖）
 constexpr uint8_t kTagSignature = 9;   // 64B Ed25519 签名
 constexpr uint8_t kTagExitEntry = 10;  // 17B：出口节点 node_id(16B) + hops(1B)（宣告 0.0.0.0/0）
+constexpr uint8_t kTagAuthMac = 11;    // 32B HMAC-SHA256(psk, ...)，PSK 准入门（改进 3）
 
 constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
 constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
@@ -114,9 +115,11 @@ std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
 bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519Pk& pk,
                     std::optional<uint32_t>& want_ip);
 
-// REGISTER_ACK：payload = VIRTUAL_IP + PEER_ENTRY * n
-std::vector<uint8_t> build_register_ack(uint32_t vip, const std::vector<PeerInfo>& peers);
-bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip,
+// REGISTER_ACK：payload = VIRTUAL_IP + PUBKEY(supernode 长期公钥，TOFU 用) + PEER_ENTRY * n
+// [+ AUTH_MAC + TIMESTAMP + SIGNATURE，由 control_sign 追加]
+std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
+                                        const std::vector<PeerInfo>& peers);
+bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed25519Pk& sn_pk,
                         std::vector<PeerInfo>& peers);
 
 // PEER_QUERY：payload = NODE_ID 或 VIRTUAL_IP（二选一）
@@ -125,9 +128,11 @@ std::vector<uint8_t> build_peer_query(uint32_t vip);
 bool parse_peer_query(const uint8_t* payload, size_t len, std::optional<NodeId>& id,
                       std::optional<uint32_t>& vip);
 
-// PEER_INFO：payload = PEER_ENTRY * n（n=0 表示未找到/不在线）
-std::vector<uint8_t> build_peer_info(const std::vector<PeerInfo>& peers);
-bool parse_peer_info(const uint8_t* payload, size_t len, std::vector<PeerInfo>& peers);
+// PEER_INFO：payload = PUBKEY(supernode 长期公钥) + PEER_ENTRY * n（n=0 表示未找到/不在线）
+// [+ TIMESTAMP + SIGNATURE，由 control_sign 追加]
+std::vector<uint8_t> build_peer_info(const Ed25519Pk& sn_pk, const std::vector<PeerInfo>& peers);
+bool parse_peer_info(const uint8_t* payload, size_t len, Ed25519Pk& sn_pk,
+                     std::vector<PeerInfo>& peers);
 
 // IPv4 字符串 <-> 主机字节序 u32；失败返回 false / 空串由调用方检查
 bool ip_from_string(const std::string& s, uint32_t& out_host_order);
