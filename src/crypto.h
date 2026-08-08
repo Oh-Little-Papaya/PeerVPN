@@ -5,15 +5,21 @@
 // 身份：每个节点一对长期 Ed25519 密钥（持久化在 data-dir），node_id = SHA-256(公钥) 前 16B。
 //
 // 握手（payload 定长二进制）：
-//   HANDSHAKE_INIT（152B）：eph_x25519_pk(32) | ed25519_pk(32) | nonce(24) | sig(64)
-//     sig 覆盖："PVPN-HS-INIT" || eph_pk || ed_pk || nonce || initiator_id || responder_id
+//   HANDSHAKE_INIT（160B）：eph_x25519_pk(32) | ed25519_pk(32) | nonce(24) |
+//                           timestamp(8B BE，发起方墙钟毫秒) | sig(64)
+//     sig 覆盖："PVPN-HS-INIT" || eph_pk || ed_pk || nonce || timestamp || initiator_id || responder_id
+//     timestamp 由发起方单调递增生成；响应方已建会话时只接受时间戳更新的 INIT，
+//     旧的（不同的）INIT 直接忽略——防握手重放重置已建会话（DoS 收紧）。
 //   HANDSHAKE_RESP（188B）：eph_x25519_pk(32) | ed25519_pk(32) | nonce(24) |
 //                           session_index(4B BE) | initiator_eph_pk 回显(32) | sig(64)
 //     sig 覆盖："PVPN-HS-RESP" || 以上全部字段 || initiator_id || responder_id
 //   双方各自 crypto_scalarmult(自己 eph_sk, 对方 eph_pk) 得共享密钥，
 //   HKDF-HMAC-SHA256（salt = initiator_id || responder_id）导出两把会话密钥：
 //     info "pvpn-key-i2r" = 发起方 -> 响应方，info "pvpn-key-r2i" = 响应方 -> 发起方。
-//   session_index 由响应方随机生成，标识本次会话（DATA 里携带，重握手后旧包即失效）。
+//   session_index 由响应方随机生成，标识本次会话（DATA 里携带）。
+//
+// rekey 平滑切换：新会话建立后旧接收密钥保留短暂宽限期（仅用于解密在途包），
+//   发送立即用新密钥；按 DATA 的 session_index 区分新旧会话选密钥；宽限期过后旧密钥安全擦除。
 //
 // DATA payload：4B session_index(BE) | 8B counter(BE) | AEAD 密文；
 //   外层头部作为 AAD，但 TTL 会被中继节点递减（传输中可变），
@@ -30,6 +36,7 @@
 namespace pvpn {
 
 constexpr size_t kHandshakeNonceLen = 24;
+constexpr size_t kHandshakeTsLen = 8;  // INIT 时间戳（墙钟毫秒，BE）
 constexpr size_t kSessionIndexLen = 4;
 constexpr size_t kDataCounterLen = 8;
 constexpr size_t kAeadTagLen = 16;  // chacha20poly1305_ietf tag
@@ -38,7 +45,7 @@ using HandshakeNonce = std::array<uint8_t, kHandshakeNonceLen>;
 using SessionKey = std::array<uint8_t, 32>;
 using Ed25519Sig = std::array<uint8_t, 64>;
 
-constexpr size_t kHandshakeInitLen = 32 + 32 + kHandshakeNonceLen + 64;
+constexpr size_t kHandshakeInitLen = 32 + 32 + kHandshakeNonceLen + kHandshakeTsLen + 64;
 constexpr size_t kHandshakeRespLen = 32 + 32 + kHandshakeNonceLen + kSessionIndexLen + 32 + 64;
 constexpr size_t kDataPrefixLen = kSessionIndexLen + kDataCounterLen;
 
@@ -67,6 +74,7 @@ struct HandshakeInitData {
     X25519Pk eph_pk;
     Ed25519Pk ed_pk;
     HandshakeNonce nonce;
+    uint64_t ts = 0;  // 发起方时间戳（墙钟毫秒，签名覆盖）
 };
 
 struct HandshakeRespData {
@@ -76,10 +84,11 @@ struct HandshakeRespData {
     uint32_t session_index = 0;
 };
 
-// 发起方：构造 HANDSHAKE_INIT payload，输出临时密钥对（私钥需保存到收到 RESP 为止）
+// 发起方：构造 HANDSHAKE_INIT payload，输出临时密钥对（私钥需保存到收到 RESP 为止）。
+// ts 为发起方时间戳（墙钟毫秒），调用方需保证对同一 peer 单调递增。
 std::vector<uint8_t> build_handshake_init(const Identity& self, const NodeId& responder_id,
-                                          X25519Pk& eph_pk_out, X25519Sk& eph_sk_out,
-                                          HandshakeNonce& nonce_out);
+                                          uint64_t ts, X25519Pk& eph_pk_out,
+                                          X25519Sk& eph_sk_out, HandshakeNonce& nonce_out);
 
 // 响应方：校验 INIT（签名 + 公钥哈希 == src_id + 双方 node_id 匹配）；成功解析出对端信息
 bool verify_handshake_init(const uint8_t* payload, size_t len, const NodeId& src_id,
@@ -100,6 +109,22 @@ bool verify_handshake_resp(const uint8_t* payload, size_t len, const NodeId& src
 bool derive_session_keys(const X25519Sk& eph_sk, const X25519Pk& peer_eph_pk,
                          const NodeId& initiator_id, const NodeId& responder_id,
                          bool i_am_initiator, SessionKey& tx_out, SessionKey& rx_out);
+
+// ---------- 握手 DoS 收紧（INIT 受理决策） ----------
+
+enum class SessionState { None, Handshaking, Established };
+
+enum class InitAction {
+    Accept,  // 无已建会话，或时间戳更新的新 INIT：走完整握手（rekey）
+    Replay,  // 逐字节相同的 INIT 重传：幂等重放缓存的 RESP，不重建会话
+    Reject,  // 旧的、不同的 INIT：直接忽略，已建会话不受干扰
+};
+
+// 响应方收到验签通过的 INIT 后的受理决策。
+// state/last_init_ts/last_init 为当前会话状态；ts/raw/len 为收到的 INIT。
+InitAction classify_handshake_init(SessionState state, uint64_t last_init_ts, uint64_t ts,
+                                   const std::vector<uint8_t>& last_init, const uint8_t* raw,
+                                   size_t len);
 
 // ---------- ROUTE_UPDATE（距离矢量通告，长期密钥签名） ----------
 
@@ -143,8 +168,6 @@ private:
 
 // ---------- peer 会话状态 ----------
 
-enum class SessionState { None, Handshaking, Established };
-
 struct PeerSession {
     SessionState state = SessionState::None;
     Ed25519Pk peer_pk{};  // 对端长期公钥（REGISTER_ACK 或握手消息中学到）
@@ -153,6 +176,7 @@ struct PeerSession {
     X25519Pk eph_pk{};
     X25519Sk eph_sk{};
     std::chrono::steady_clock::time_point hs_started{};
+    uint64_t last_hs_ts = 0;  // 本端发起握手最近使用的 INIT 时间戳（保证单调递增）
 
     // 已建立的会话
     SessionKey tx_key{};
@@ -163,9 +187,37 @@ struct PeerSession {
     std::chrono::steady_clock::time_point last_activity{};
     std::chrono::steady_clock::time_point established_at{};  // 会话建立时间（M7 rekey 依据）
 
+    // rekey 在途标记：旧会话保持 Established 继续使用（对端无响应不中断通信），
+    // 由 route tick 按指数退避重试握手
+    bool rekey_pending = false;
+    int rekey_attempts = 0;
+
+    // rekey 平滑切换：旧会话接收密钥宽限期保留，仅用于解密在途包（发送立即用新密钥）；
+    // 到期由 expire_old_rx 安全擦除
+    bool has_old = false;
+    SessionKey old_rx_key{};
+    uint32_t old_session_index = 0;
+    ReplayWindow old_rx_window;
+    std::chrono::steady_clock::time_point old_expire{};
+
+    // 握手 DoS 收紧：本端作为响应方已接受的最大 INIT 时间戳（旧 INIT 重放不重置会话）
+    uint64_t last_init_ts = 0;
+
     // 响应方幂等重放缓存：相同 INIT 原文重发相同 RESP，不重建会话（防握手重放打乱已建会话）
     std::vector<uint8_t> last_init;
     std::vector<uint8_t> last_resp;
+
+    // 安装新会话密钥（初始握手或 rekey 完成）。已建会话时旧接收密钥转入宽限期，
+    // 旧发送密钥立即安全擦除；临时私钥一并擦除。
+    void rotate_session(const SessionKey& tx, const SessionKey& rx, uint32_t new_index,
+                        std::chrono::steady_clock::time_point now,
+                        std::chrono::steady_clock::duration grace);
+    // 宽限期到期则安全擦除旧接收密钥
+    void expire_old_rx(std::chrono::steady_clock::time_point now);
+    // 按 DATA 的 session_index 选解密密钥与防重放窗口：当前会话优先，
+    // 其次宽限期内的旧会话；都不可用返回 false
+    bool select_rx(uint32_t si, std::chrono::steady_clock::time_point now,
+                   const SessionKey*& key_out, ReplayWindow*& win_out);
 };
 
 } // namespace pvpn

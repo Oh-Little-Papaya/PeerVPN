@@ -7,7 +7,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 
 - **虚拟 IP 统一分配**：supernode 持有地址池，edge 注册时分配并持久化绑定（节点 ID → IP）。
 - **节点身份**：每个节点一对长期 Ed25519 密钥（持久化在 data-dir），节点 ID = SHA-256(公钥) 前 16 字节；supernode 校验公钥哈希防冒名注册。
-- **端到端加密**：X25519 临时密钥握手 + Ed25519 签名双向认证，HKDF 导出双向会话密钥；DATA 用 ChaCha20-Poly1305 AEAD 加密，外层头部作为 AAD，滑动窗口防重放；定期 rekey（120s）。中间节点（relay / 多跳转发者）看不到明文。
+- **端到端加密**：X25519 临时密钥握手 + Ed25519 签名双向认证，HKDF 导出双向会话密钥；DATA 用 ChaCha20-Poly1305 AEAD 加密，外层头部作为 AAD，滑动窗口防重放；定期 rekey（120s，平滑切换：旧接收密钥保留 15s 宽限期解密在途包；INIT 带签名时间戳，旧 INIT 重放不会重置会话）。中间节点（relay / 多跳转发者）看不到明文。
 - **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；打洞失败自动回退 supernode 中继，打通自动切回直连。
 - **多跳路由**：距离矢量路由交换（ROUTE_UPDATE，签名 + 时间戳防重放 + 水平分割），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
 - **出口节点（exit node）**：节点可宣告为出口；其他节点自动选择出口（跳数优先，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
@@ -96,7 +96,6 @@ ALL TESTS PASSED
 - **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由场景）。
 - 路由协议是基础距离矢量：无毒化逆转，计数到无穷大只靠跳数上限 16 + 60s 过期收敛；出口候选的跳数指标在多路径通告下是近似值（last-writer-wins）。
 - restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包占用 conntrack 元组导致 NAT 改判端口），靠同时打洞 + 中继兜底缓解；无对称 NAT 的端口预测/喷扫。
-- rekey 切换瞬间丢包（新会话建立即切换，不保留旧密钥解密在途包）。
 - REGISTER/REGISTER_ACK 控制面明文（supernode 本就是控制面参与方）；supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）。
 - 出口节点无连通性自测（`--exit-node` 配置即宣告）；节点漫游（IP 变化）靠 45s 心跳超时收敛。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

@@ -121,9 +121,10 @@
 - **身份**：每个节点一对长期 Ed25519 密钥，**节点 ID = 公钥的 SHA-256 哈希截断至 128 bit（16B，已确定）**。supernode 用节点 ID 做注册认证；节点 ID 同时充当 overlay 转发地址（见 §3.1）。握手时双方交换完整公钥，各自校验公钥哈希与对端节点 ID 一致，截断不构成认证弱化。
 - **会话建立（任意两节点间，含不直连的情况）**：
   - 握手消息作为控制包，按目的节点 ID 经 overlay 多跳路由送达（此时双方可能还没有会话）。握手的安全性不依赖传输路径，因为消息用双方长期密钥签名认证，中间节点无法伪造。
-  - 握手流程（简化 Noise-IK 思路）：发起方发送临时 X25519 公钥 + 长期 Ed25519 签名；响应方同样回复。双方 ECDH 后经 HKDF 导出双向会话密钥，同时完成双向身份认证；带随机数/时间戳防握手重放。
+  - 握手流程（简化 Noise-IK 思路）：发起方发送临时 X25519 公钥 + 长期 Ed25519 签名；响应方同样回复。双方 ECDH 后经 HKDF 导出双向会话密钥，同时完成双向身份认证；带随机数防握手重放。
+  - **握手 DoS 收紧**：HANDSHAKE_INIT 携带发起方时间戳（墙钟毫秒，签名覆盖，对同一 peer 单调递增）。响应方已有会话时，只接受时间戳更新的 INIT——旧的、不同的 INIT（验签合法但为重放）直接忽略，不重置已建会话；逐字节相同的 INIT 重传保持幂等（重放缓存的 RESP，不重建会话）。
 - **数据加密**：ChaCha20-Poly1305 AEAD，收发方向各一把密钥；nonce 为单调递增计数器，接收方滑动窗口防重放。外层头部（源/目的节点 ID、TTL 等）作为 AEAD 的 AAD 绑定进认证标签，防止转发节点篡改路由元数据。
-- **rekey**：会话定期（如 2 分钟）或计数器接近上限时重新握手更换密钥，提供前向安全性。
+- **rekey 与平滑切换**：会话定期（120s）或计数器接近上限时由 node_id 小的一方重新握手更换密钥，提供前向安全性。rekey 期间旧会话保持可用（对端无响应不中断通信，按指数退避 1s~30s 重试）；新会话建立后发送立即切换新密钥，旧接收密钥保留 15s 宽限期仅用于解密在途包——接收方按 DATA 的 session_index 区分新旧会话选密钥，宽限期过后旧密钥安全擦除。切钥瞬间的在途包不再被丢弃。
 - **路由通告认证**：ROUTE_UPDATE 由发布节点用长期密钥签名，防止恶意节点伪造路由把流量引向自己。v1 先做签名 + 跳数限制，完整防路由投毒（如路径验证）留作后续增强。
 - **网络级准入**：可选预共享密钥（PSK），supernode 拒绝未授权节点注册。
 - **库选型**：libsodium（提供 X25519/Ed25519/ChaCha20-Poly1305/HKDF，API 简单不易误用）。
@@ -148,7 +149,7 @@
 | REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、虚拟 IP、地址集、能力标志（exit node 等），长期密钥签名 |
 | PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址；supernode 也可主动推送 |
 | PUNCH | edge <-> edge | NAT 打洞包 |
-| HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 长期密钥签名） |
+| HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 发起方时间戳 + 长期密钥签名） |
 | ROUTE_UPDATE | edge <-> edge | 路由通告（可达节点列表 + 跳数 + 出口标志），周期 + 触发式，发布节点签名 |
 | RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部） |
 
@@ -198,7 +199,7 @@ PeerVPN/
 - **M1 最小骨架**：两个节点 + 一个 supernode，全在同一局域网。TUN 互通 ping。无加密、无打洞、无中继。✅ 已完成
 - **M2 加密**：会话握手 + AEAD，节点身份认证。✅ 已完成
   - 身份：Ed25519 长期密钥持久化在 `<data-dir>/identity.key`（hex 私钥，0600），node_id = SHA-256(公钥) 前 16B；REGISTER 携带公钥，supernode 校验公钥哈希 == node_id 防冒名。
-  - 握手：HANDSHAKE_INIT（152B：临时 X25519 公钥 32B + Ed25519 公钥 32B + nonce 24B + 签名 64B），HANDSHAKE_RESP 同构并多带 4B session index + 32B 发起方临时公钥回显；ECDH 后 HKDF-HMAC-SHA256 导出双向会话密钥（`pvpn-key-i2r` / `pvpn-key-r2i`）。双向认证，签名覆盖双方 node_id 防重放/防中间人。
+  - 握手：HANDSHAKE_INIT（160B：临时 X25519 公钥 32B + Ed25519 公钥 32B + nonce 24B + 时间戳 8B + 签名 64B），HANDSHAKE_RESP 同构并多带 4B session index + 32B 发起方临时公钥回显；ECDH 后 HKDF-HMAC-SHA256 导出双向会话密钥（`pvpn-key-i2r` / `pvpn-key-r2i`）。双向认证，签名覆盖双方 node_id 与 INIT 时间戳防重放/防中间人。
   - DATA：`4B session index | 8B counter | AEAD 密文`（chacha20poly1305-ietf，外层 34B 头部作 AAD），64 位滑动窗口防重放。无"明文模式"，未建会话的 peer 先发握手、期间数据包丢弃。
 - **M3 注册/发现/中继**：跨 NAT 经 supernode 中继互通。✅ 已完成
   - 中继：不加 RELAY 包装，直接复用外层头部——supernode 收到 dst 不是自己（且非全零控制消息）的包就 ttl-1 后按注册表 node_id→地址转发，只读外层头部（§7 的既定转发规则）；握手消息与 DATA 同样走中继，端到端加密保证 supernode 看不到明文。防环：TTL 耗尽丢弃 + 不发回来源地址。
@@ -223,7 +224,7 @@ PeerVPN/
   - 客户端策略路由：`ip rule fwmark 0x70 -> main`（peervpn 自身 UDP 打 SO_MARK，防回环进隧道）+ `ip rule not to <vpn>/24 -> 表 100` + 表 100 `default dev pvpn0`；rp_filter 置宽松。
   - 出口转发：解密后内层 IP 目的不在 VPN 网段的包直接写 TUN，内核转发 + MASQUERADE 出访；回包反向。多跳出口由 M5 选路天然支持（DATA dst=出口节点 id，经 route_send 按 Direct>多跳>中继选路）。
 - **M7 加固**：rekey、故障收敛、多 supernode 容灾、配置完善、文档。✅ 已完成
-  - rekey：会话满 120s 或发送计数器接近上限时由 node_id 小的一方重新握手，新会话建立即切换（允许瞬间丢包）。
+  - rekey：会话满 120s 或发送计数器接近上限时由 node_id 小的一方重新握手。平滑切换：rekey 期间旧会话保持可用（失败按 1s~30s 指数退避重试不中断），新会话建立后旧接收密钥保留 15s 宽限期解密在途包后安全擦除；INIT 带签名时间戳，旧 INIT 重放不再重置已建会话（见 §6）。
   - 故障收敛：出口候选 ECHO 探测周期 5s，连续 3 次无应答判死立即切换（不等 60s 路由过期）。
   - 多 supernode：`--supernode` 可重复，edge 向全部注册；未分配 IP 时第一个响应的 SN 即分配 SN，之后携带 WANT_IP 注册，非分配 SN 对池外 WANT_IP 只记录不分配（含绑定纠偏）；中继/查询走最近有响应的 SN。
   - 日志限速：转发/中继逐包日志 1s 窗口最多一条 + 抑制计数汇总。

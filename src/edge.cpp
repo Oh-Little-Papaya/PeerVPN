@@ -1,5 +1,6 @@
 #include "edge.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -37,6 +38,15 @@ constexpr int kExitTable = 100;         // use-exit 策略路由表号
 // M7 加固参数
 constexpr auto kRekeyInterval = std::chrono::seconds(120);  // 会话密钥定期更换
 constexpr uint64_t kRekeyCounter = 1ull << 60;              // 计数器接近上限也触发 rekey
+constexpr auto kRekeyGrace = std::chrono::seconds(15);      // rekey 后旧接收密钥宽限期
+constexpr auto kRekeyRetryMax = std::chrono::seconds(30);   // rekey 失败重试退避上限
+
+// INIT 时间戳：墙钟毫秒（响应方据此拒绝旧 INIT 重放，见 crypto.h）
+uint64_t hs_ts_now() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+}
 } // namespace
 
 Edge::Edge(const Config& cfg) : cfg_(cfg) {}
@@ -334,9 +344,14 @@ void Edge::maybe_initiate_handshake(Peer& peer) {
         return;  // 握手在途，等 RESP（M2 简化：期间数据包直接丢弃）
 
     auto& sess = peer.session;
+    if (sess.state == SessionState::Handshaking)
+        secure_zero(sess.eph_sk.data(), sess.eph_sk.size());  // 重试：擦除上一轮临时私钥
     HandshakeNonce nonce;
+    uint64_t ts = hs_ts_now();
+    if (ts <= sess.last_hs_ts) ts = sess.last_hs_ts + 1;  // 保证对同一 peer 单调递增
     auto payload =
-        build_handshake_init(identity_, peer.id, sess.eph_pk, sess.eph_sk, nonce);
+        build_handshake_init(identity_, peer.id, ts, sess.eph_pk, sess.eph_sk, nonce);
+    sess.last_hs_ts = ts;
     sess.state = SessionState::Handshaking;
     sess.hs_started = now;
 
@@ -365,8 +380,9 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
             node_id_hex(h.src).c_str());
         return;
     }
+    auto now = std::chrono::steady_clock::now();
     note_peer_packet(*peer, from);  // 合法握手包来自直连地址则确认直连
-    peer->last_seen = std::chrono::steady_clock::now();
+    peer->last_seen = now;
     peer->pk = d.ed_pk;
     auto& sess = peer->session;
 
@@ -374,16 +390,34 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
     // 大的一方放弃自己的握手、转为响应方，双方最终收敛到同一条会话。
     if (sess.state == SessionState::Handshaking && identity_.id < h.src) return;
 
-    // 相同 INIT 重传：直接重放上次的 RESP，不重建会话（防握手重放打乱已建会话）
-    std::vector<uint8_t> init_raw(payload, payload + len);
-    if (sess.state == SessionState::Established && init_raw == sess.last_init) {
-        Header rh;
-        rh.type = kMsgHandshakeResp;
-        rh.dst = h.src;
-        rh.src = identity_.id;
-        auto pkt = encode_packet(rh, sess.last_resp);
-        route_send(h.src, pkt.data(), pkt.size(), false);
-        return;
+    // 握手 DoS 收紧：已建会话时，逐字节相同的 INIT 幂等重放 RESP；
+    // 旧的、不同的 INIT 直接忽略（不重置会话）；只有时间戳更新的新 INIT 才重建
+    switch (classify_handshake_init(sess.state, sess.last_init_ts, d.ts, sess.last_init,
+                                    payload, len)) {
+        case InitAction::Reject:
+            log(LogLevel::Warn, "stale HANDSHAKE_INIT from %s (ts=%llu <= %llu), ignored",
+                node_id_hex(h.src).c_str(), (unsigned long long)d.ts,
+                (unsigned long long)sess.last_init_ts);
+            return;
+        case InitAction::Replay: {
+            Header rh;
+            rh.type = kMsgHandshakeResp;
+            rh.dst = h.src;
+            rh.src = identity_.id;
+            auto pkt = encode_packet(rh, sess.last_resp);
+            route_send(h.src, pkt.data(), pkt.size(), false);
+            return;
+        }
+        case InitAction::Accept:
+            break;
+    }
+
+    // 本端正 rekey 在途而对端发来更新的 INIT（如对端重启丢了会话）：
+    // 对端的握手优先，取消本端 rekey，等下轮 rekey 周期再发起
+    if (sess.rekey_pending) {
+        sess.rekey_pending = false;
+        sess.rekey_attempts = 0;
+        secure_zero(sess.eph_sk.data(), sess.eph_sk.size());
     }
 
     X25519Pk eph_pk;
@@ -401,15 +435,10 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
     }
     secure_zero(eph_sk.data(), eph_sk.size());
 
-    sess = PeerSession{};  // 重置旧会话（计数器/窗口清零）
-    sess.state = SessionState::Established;
+    sess.rotate_session(tx, rx, session_index, now, kRekeyGrace);  // 旧接收密钥转入宽限期
     sess.peer_pk = d.ed_pk;
-    sess.tx_key = tx;
-    sess.rx_key = rx;
-    sess.session_index = session_index;
-    sess.last_activity = std::chrono::steady_clock::now();
-    sess.established_at = sess.last_activity;
-    sess.last_init = std::move(init_raw);
+    sess.last_init_ts = d.ts;
+    sess.last_init.assign(payload, payload + len);
     sess.last_resp = resp;
 
     Header rh;
@@ -425,8 +454,12 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
 void Edge::handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
                                  const sockaddr_in& from) {
     Peer* peer = peers_.find_by_id(h.src);
-    if (peer == nullptr || peer->session.state != SessionState::Handshaking) return;
+    if (peer == nullptr) return;
     auto& sess = peer->session;
+    // 受理两种在途握手：初始握手（Handshaking）与 rekey（Established + rekey_pending，
+    // 期间旧会话保持可用）
+    bool is_rekey = sess.state == SessionState::Established && sess.rekey_pending;
+    if (sess.state != SessionState::Handshaking && !is_rekey) return;
 
     HandshakeRespData d;
     if (!verify_handshake_resp(payload, len, h.src, identity_.id, sess.eph_pk, d)) {
@@ -441,24 +474,17 @@ void Edge::handle_handshake_resp(const Header& h, const uint8_t* payload, size_t
             node_id_hex(h.src).c_str());
         return;
     }
-    secure_zero(sess.eph_sk.data(), sess.eph_sk.size());
 
+    auto now = std::chrono::steady_clock::now();
     note_peer_packet(*peer, from);  // 合法 RESP 来自直连地址则确认直连
-    peer->last_seen = std::chrono::steady_clock::now();
+    peer->last_seen = now;
     peer->pk = d.ed_pk;
-    sess.state = SessionState::Established;
+    sess.rotate_session(tx, rx, d.session_index, now, kRekeyGrace);  // 旧接收密钥转入宽限期
     sess.peer_pk = d.ed_pk;
-    sess.tx_key = tx;
-    sess.rx_key = rx;
-    sess.session_index = d.session_index;
-    sess.tx_counter = 0;
-    sess.rx_window = ReplayWindow{};
-    sess.last_activity = std::chrono::steady_clock::now();
-    sess.established_at = sess.last_activity;
     sess.last_init.clear();
     sess.last_resp.clear();
-    log(LogLevel::Info, "session established with %s (initiator, index=%08x)",
-        node_id_hex(h.src).c_str(), d.session_index);
+    log(LogLevel::Info, "session established with %s (initiator%s, index=%08x)",
+        node_id_hex(h.src).c_str(), is_rekey ? ", rekey" : "", d.session_index);
 }
 
 // ---------- 数据收发 ----------
@@ -467,16 +493,40 @@ void Edge::handle_handshake_resp(const Header& h, const uint8_t* payload, size_t
 
 void Edge::on_route_tick() {
     auto now = std::chrono::steady_clock::now();
-    // M7 rekey：会话满 kRekeyInterval 或发送计数器接近上限时，由 node_id 小的一方重新握手
-    // （新会话建立即切换，允许瞬间丢包；防双方同时发起靠 id 定责 + M2 的 glare 消解）
+    // M7 rekey：会话满 kRekeyInterval 或发送计数器接近上限时，由 node_id 小的一方重新握手。
+    // 平滑切换：rekey 期间旧会话保持 Established 继续使用，对端无响应不中断通信，
+    // 按指数退避重试（1s/2s/4s/...，上限 kRekeyRetryMax）；新会话建立后旧接收密钥
+    // 保留 kRekeyGrace 宽限期解密在途包（rotate_session / select_rx，见 crypto.h）。
     peers_.for_each([this, now](Peer& p) {
         auto& s = p.session;
+        s.expire_old_rx(now);  // 宽限期到，安全擦除旧接收密钥
         if (s.state != SessionState::Established) return;
-        if ((now - s.established_at > kRekeyInterval || s.tx_counter > kRekeyCounter) &&
-            identity_.id < p.id) {
-            log(LogLevel::Info, "rekey: re-handshaking with %s", node_id_hex(p.id).c_str());
-            maybe_initiate_handshake(p);
+        if (identity_.id >= p.id) return;  // rekey 发起方固定为 node_id 小的一方（防双方同时发起）
+        bool due = now - s.established_at > kRekeyInterval || s.tx_counter > kRekeyCounter;
+        if (!due && !s.rekey_pending) return;
+        if (s.rekey_pending) {
+            // rekey 失败（对端无响应）：旧会话继续用，退避后重试
+            auto backoff = kHandshakeRetry * (1 << std::min(s.rekey_attempts, 5));
+            if (backoff > kRekeyRetryMax) backoff = kRekeyRetryMax;
+            if (now - s.hs_started < backoff) return;
+            secure_zero(s.eph_sk.data(), s.eph_sk.size());  // 擦除上一轮临时私钥
         }
+        HandshakeNonce nonce;
+        uint64_t ts = hs_ts_now();
+        if (ts <= s.last_hs_ts) ts = s.last_hs_ts + 1;
+        auto payload = build_handshake_init(identity_, p.id, ts, s.eph_pk, s.eph_sk, nonce);
+        s.last_hs_ts = ts;
+        s.rekey_pending = true;
+        s.rekey_attempts++;
+        s.hs_started = now;
+        Header h;
+        h.type = kMsgHandshakeInit;
+        h.dst = p.id;
+        h.src = identity_.id;
+        auto pkt = encode_packet(h, payload);
+        route_send(p.id, pkt.data(), pkt.size(), false);  // 握手控制消息可走中继/多跳
+        log(LogLevel::Info, "rekey: re-handshaking with %s (attempt %d)",
+            node_id_hex(p.id).c_str(), s.rekey_attempts);
     });
     // 级联删除：下一跳不再一跳可达（非 Direct/Relayed）的路由
     std::vector<NodeId> dead;
@@ -598,6 +648,21 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr || peer->session.state != SessionState::Established) return;
     auto& sess = peer->session;
+    auto now = std::chrono::steady_clock::now();
+
+    if (len < kDataPrefixLen) return;
+    uint32_t si = (static_cast<uint32_t>(payload[0]) << 24) |
+                  (static_cast<uint32_t>(payload[1]) << 16) |
+                  (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
+    // rekey 平滑切换：按 session_index 区分新旧会话——新会话包用新密钥，
+    // 宽限期内的旧会话在途包用旧接收密钥解密，其余（过期/未知 index）拒绝
+    const SessionKey* rx_key = nullptr;
+    ReplayWindow* rx_window = nullptr;
+    if (!sess.select_rx(si, now, rx_key, rx_window)) {
+        log(LogLevel::Warn, "DATA from %s with stale/unknown session index %08x, dropped",
+            node_id_hex(h.src).c_str(), si);
+        return;
+    }
 
     uint64_t counter;
     std::vector<uint8_t> plain;
@@ -605,20 +670,19 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
     uint8_t aad[kHeaderLen];
     std::memcpy(aad, raw_header, kHeaderLen);
     aad[kHeaderTtlOffset] = 0;
-    if (!parse_data_payload(payload, len, sess.rx_key, sess.session_index, aad, sizeof(aad),
-                            counter, plain)) {
+    if (!parse_data_payload(payload, len, *rx_key, si, aad, sizeof(aad), counter, plain)) {
         log(LogLevel::Warn, "undecryptable DATA from %s, dropped",
             node_id_hex(h.src).c_str());
         return;
     }
-    if (!sess.rx_window.check_and_update(counter)) {
+    if (!rx_window->check_and_update(counter)) {
         log(LogLevel::Warn, "replayed/duplicate DATA from %s (counter=%llu), dropped",
             node_id_hex(h.src).c_str(), (unsigned long long)counter);
         return;
     }
     note_peer_packet(*peer, from);  // 解密成功且来自直连地址则确认直连
-    peer->last_seen = std::chrono::steady_clock::now();
-    sess.last_activity = peer->last_seen;
+    peer->last_seen = now;
+    sess.last_activity = now;
     // M6 出口：内层 IP 目的不在 VPN 网段 => 写 TUN 后由内核转发+MASQUERADE 出访
     if (cfg_.exit_node && plain.size() >= 20) {
         uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |

@@ -42,13 +42,14 @@ static void test_handshake_and_keys() {
     X25519Pk a_eph_pk;
     X25519Sk a_eph_sk;
     HandshakeNonce a_nonce;
-    auto init = build_handshake_init(a, b.id, a_eph_pk, a_eph_sk, a_nonce);
+    auto init = build_handshake_init(a, b.id, 1000, a_eph_pk, a_eph_sk, a_nonce);
     assert(init.size() == kHandshakeInitLen);
 
-    // B 验证 INIT
+    // B 验证 INIT（时间戳随签名一起校验）
     HandshakeInitData di;
     assert(verify_handshake_init(init.data(), init.size(), a.id, b.id, di));
     assert(di.ed_pk == a.pk);
+    assert(di.ts == 1000);
     // 负向用例用独立输出参数（失败的校验会部分覆写 out）
     HandshakeInitData dj;
     // 公钥哈希不匹配（用别人的 node_id）必须失败
@@ -105,7 +106,7 @@ static void test_data_aead() {
     X25519Pk a_eph_pk, b_eph_pk;
     X25519Sk a_eph_sk, b_eph_sk;
     HandshakeNonce n1, n2;
-    auto init = build_handshake_init(a, b.id, a_eph_pk, a_eph_sk, n1);
+    auto init = build_handshake_init(a, b.id, 1000, a_eph_pk, a_eph_sk, n1);
     HandshakeInitData di;
     assert(verify_handshake_init(init.data(), init.size(), a.id, b.id, di));
     uint32_t si;
@@ -196,13 +197,14 @@ static void test_replay_window() {
 static void test_rekey() {
     Identity a = generate_identity();
     Identity b = generate_identity();
+    uint64_t hs_ts = 2000;
 
     auto do_handshake = [&](SessionKey& a_tx, SessionKey& a_rx, SessionKey& b_tx,
                             SessionKey& b_rx, uint32_t& si_out) {
         X25519Pk a_pk, b_pk;
         X25519Sk a_sk, b_sk;
         HandshakeNonce n1, n2;
-        auto init = build_handshake_init(a, b.id, a_pk, a_sk, n1);
+        auto init = build_handshake_init(a, b.id, ++hs_ts, a_pk, a_sk, n1);
         HandshakeInitData di;
         assert(verify_handshake_init(init.data(), init.size(), a.id, b.id, di));
         auto resp = build_handshake_resp(b, a.id, di.eph_pk, b_pk, b_sk, n2, si_out);
@@ -242,12 +244,210 @@ static void test_rekey() {
                                hdr.size(), counter, plain));
 }
 
+// 做一次完整握手并导出双方会话密钥（ts 由调用方递增），返回响应方生成的 session_index
+static void full_handshake(const Identity& a, const Identity& b, uint64_t ts, SessionKey& a_tx,
+                           SessionKey& a_rx, SessionKey& b_tx, SessionKey& b_rx, uint32_t& si_out,
+                           std::vector<uint8_t>* init_out = nullptr) {
+    X25519Pk a_pk, b_pk;
+    X25519Sk a_sk, b_sk;
+    HandshakeNonce n1, n2;
+    auto init = build_handshake_init(a, b.id, ts, a_pk, a_sk, n1);
+    HandshakeInitData di;
+    assert(verify_handshake_init(init.data(), init.size(), a.id, b.id, di));
+    assert(di.ts == ts);
+    auto resp = build_handshake_resp(b, a.id, di.eph_pk, b_pk, b_sk, n2, si_out);
+    HandshakeRespData dr;
+    assert(verify_handshake_resp(resp.data(), resp.size(), b.id, a.id, a_pk, dr));
+    assert(derive_session_keys(a_sk, dr.eph_pk, a.id, b.id, true, a_tx, a_rx));
+    assert(derive_session_keys(b_sk, di.eph_pk, a.id, b.id, false, b_tx, b_rx));
+    secure_zero(a_sk.data(), a_sk.size());
+    secure_zero(b_sk.data(), b_sk.size());
+    if (init_out != nullptr) *init_out = std::move(init);
+}
+
+static std::vector<uint8_t> data_header(const Identity& a, const Identity& b) {
+    Header h;
+    h.type = kMsgData;
+    h.dst = b.id;
+    h.src = a.id;
+    auto hdr = encode_packet(h, {});
+    hdr[kHeaderTtlOffset] = 0;  // TTL 不参与 AAD
+    return hdr;
+}
+
+// 改进1：rekey 平滑切换——切钥后旧密钥加密的在途包宽限期内可解密、
+// 宽限期后拒绝并被安全擦除；新包用新密钥正常
+static void test_rekey_grace() {
+    using Clock = std::chrono::steady_clock;
+    Identity a = generate_identity();
+    Identity b = generate_identity();
+    const auto grace = std::chrono::seconds(15);
+    const Clock::time_point t0{};
+
+    SessionKey a_tx1, a_rx1, b_tx1, b_rx1, a_tx2, a_rx2, b_tx2, b_rx2;
+    uint32_t si1, si2;
+    full_handshake(a, b, 3000, a_tx1, a_rx1, b_tx1, b_rx1, si1);
+    full_handshake(a, b, 3001, a_tx2, a_rx2, b_tx2, b_rx2, si2);
+    assert(si1 != si2);
+
+    // B 侧会话：先建立会话 1，再 rekey 到会话 2（旧接收密钥 b_rx1 转入宽限期）
+    PeerSession sess;
+    sess.rotate_session(b_tx1, b_rx1, si1, t0, grace);
+    assert(!sess.has_old);
+    sess.rotate_session(b_tx2, b_rx2, si2, t0, grace);
+    assert(sess.has_old && sess.session_index == si2);
+    assert(sess.tx_key == b_tx2);  // 发送立即用新密钥
+
+    auto hdr = data_header(a, b);
+    const char* old_msg = "in-flight packet before rekey";
+    const char* new_msg = "packet after rekey";
+    // A 在 rekey 前发出、切钥后才到达的在途包（旧密钥 + 旧 session_index）
+    auto old_pkt = build_data_payload(a_tx1, si1, 1, hdr.data(), hdr.size(),
+                                      reinterpret_cast<const uint8_t*>(old_msg),
+                                      std::strlen(old_msg));
+    auto new_pkt = build_data_payload(a_tx2, si2, 1, hdr.data(), hdr.size(),
+                                      reinterpret_cast<const uint8_t*>(new_msg),
+                                      std::strlen(new_msg));
+
+    uint64_t counter = 0;
+    std::vector<uint8_t> plain;
+    const SessionKey* key = nullptr;
+    ReplayWindow* win = nullptr;
+
+    // 宽限期内：旧包按旧 session_index 选到旧密钥，可解密
+    assert(sess.select_rx(si1, t0 + std::chrono::seconds(1), key, win));
+    assert(key == &sess.old_rx_key);
+    assert(parse_data_payload(old_pkt.data(), old_pkt.size(), *key, si1, hdr.data(), hdr.size(),
+                              counter, plain));
+    assert(plain.size() == std::strlen(old_msg) &&
+           std::memcmp(plain.data(), old_msg, plain.size()) == 0);
+    assert(win->check_and_update(counter));
+    assert(!win->check_and_update(counter));  // 旧会话窗口同样防重放
+
+    // 新包用新密钥正常
+    assert(sess.select_rx(si2, t0 + std::chrono::seconds(1), key, win));
+    assert(key == &sess.rx_key);
+    assert(parse_data_payload(new_pkt.data(), new_pkt.size(), *key, si2, hdr.data(), hdr.size(),
+                              counter, plain));
+    assert(plain.size() == std::strlen(new_msg) &&
+           std::memcmp(plain.data(), new_msg, plain.size()) == 0);
+
+    // 宽限期过后：旧 index 拒绝；expire_old_rx 安全擦除旧密钥
+    assert(!sess.select_rx(si1, t0 + grace + std::chrono::seconds(1), key, win));
+    sess.expire_old_rx(t0 + grace + std::chrono::seconds(1));
+    assert(!sess.has_old);
+    SessionKey zero{};
+    assert(sess.old_rx_key == zero);  // 已 sodium_memzero
+    // 新会话不受影响
+    assert(sess.select_rx(si2, t0 + grace + std::chrono::seconds(2), key, win));
+    // 未到期清扫不清除
+    PeerSession s2;
+    s2.rotate_session(b_tx1, b_rx1, si1, t0, grace);
+    s2.rotate_session(b_tx2, b_rx2, si2, t0, grace);
+    s2.expire_old_rx(t0 + std::chrono::seconds(1));
+    assert(s2.has_old);
+    secure_zero(s2.old_rx_key.data(), s2.old_rx_key.size());
+}
+
+// 改进2：握手 DoS 收紧——INIT 带签名时间戳；已建会话时旧的不同 INIT 不重置会话
+// （密钥不变、仍能解密），逐字节相同的 INIT 幂等，合法的新 INIT 正常完成 rekey
+static void test_init_freshness() {
+    Identity a = generate_identity();
+    Identity b = generate_identity();
+
+    SessionKey a_tx1, a_rx1, b_tx1, b_rx1;
+    uint32_t si1;
+    std::vector<uint8_t> init1;
+    full_handshake(a, b, 4000, a_tx1, a_rx1, b_tx1, b_rx1, si1, &init1);
+
+    // 篡改时间戳的 INIT 验签必须失败（ts 在签名覆盖内）
+    auto bad = init1;
+    bad[64 + kHandshakeNonceLen] ^= 0x01;  // ts 最高字节
+    HandshakeInitData dx;
+    assert(!verify_handshake_init(bad.data(), bad.size(), a.id, b.id, dx));
+
+    // B 侧：会话 1 已建立，记录 INIT1 原文与时间戳（幂等缓存 + 防旧 INIT）
+    PeerSession sess;
+    sess.rotate_session(b_tx1, b_rx1, si1, std::chrono::steady_clock::time_point{},
+                        std::chrono::seconds(15));
+    sess.last_init = init1;
+    sess.last_init_ts = 4000;
+
+    // 逐字节相同的 INIT 重传：幂等重放 RESP
+    assert(classify_handshake_init(sess.state, sess.last_init_ts, 4000, sess.last_init,
+                                   init1.data(), init1.size()) == InitAction::Replay);
+    // 旧的、不同的 INIT（用 ts=3999 重新生成，验签合法但时间戳回退）：拒绝
+    {
+        X25519Pk p;
+        X25519Sk s;
+        HandshakeNonce n;
+        auto old_init = build_handshake_init(a, b.id, 3999, p, s, n);
+        HandshakeInitData d;
+        assert(verify_handshake_init(old_init.data(), old_init.size(), a.id, b.id, d));
+        assert(d.ts == 3999);
+        assert(classify_handshake_init(sess.state, sess.last_init_ts, d.ts, sess.last_init,
+                                       old_init.data(), old_init.size()) == InitAction::Reject);
+        secure_zero(s.data(), s.size());
+    }
+    // 相同 ts 但字节不同（重新生成的 INIT）：也拒绝（不"更新"）
+    {
+        X25519Pk p;
+        X25519Sk s;
+        HandshakeNonce n;
+        auto same_ts = build_handshake_init(a, b.id, 4000, p, s, n);
+        assert(classify_handshake_init(sess.state, sess.last_init_ts, 4000, sess.last_init,
+                                       same_ts.data(), same_ts.size()) == InitAction::Reject);
+        secure_zero(s.data(), s.size());
+    }
+    // 会话未被干扰：密钥不变，会话 1 的包仍能解密
+    assert(sess.rx_key == b_rx1 && sess.session_index == si1);
+    {
+        auto hdr = data_header(a, b);
+        const char* msg = "session survives stale init";
+        auto pkt = build_data_payload(a_tx1, si1, 1, hdr.data(), hdr.size(),
+                                      reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
+        const SessionKey* key = nullptr;
+        ReplayWindow* win = nullptr;
+        assert(sess.select_rx(si1, std::chrono::steady_clock::now(), key, win));
+        uint64_t counter = 0;
+        std::vector<uint8_t> plain;
+        assert(parse_data_payload(pkt.data(), pkt.size(), *key, si1, hdr.data(), hdr.size(),
+                                  counter, plain));
+        assert(plain.size() == std::strlen(msg) &&
+               std::memcmp(plain.data(), msg, plain.size()) == 0);
+    }
+    // 无已建会话时任何合法 INIT 都受理
+    assert(classify_handshake_init(SessionState::None, 0, 1, {}, init1.data(), init1.size()) ==
+           InitAction::Accept);
+
+    // 合法的新 INIT（ts 更新）：受理并正常完成 rekey，会话切换到新密钥
+    SessionKey a_tx2, a_rx2, b_tx2, b_rx2;
+    uint32_t si2;
+    std::vector<uint8_t> init2;
+    full_handshake(a, b, 4001, a_tx2, a_rx2, b_tx2, b_rx2, si2, &init2);
+    HandshakeInitData d2;
+    assert(verify_handshake_init(init2.data(), init2.size(), a.id, b.id, d2));
+    assert(classify_handshake_init(sess.state, sess.last_init_ts, d2.ts, sess.last_init,
+                                   init2.data(), init2.size()) == InitAction::Accept);
+    sess.rotate_session(b_tx2, b_rx2, si2, std::chrono::steady_clock::time_point{},
+                        std::chrono::seconds(15));
+    sess.last_init = init2;
+    sess.last_init_ts = d2.ts;
+    assert(sess.session_index == si2 && sess.rx_key == b_rx2);
+    // rekey 后 INIT1 的重放（更旧）同样被拒绝
+    assert(classify_handshake_init(sess.state, sess.last_init_ts, 4000, sess.last_init,
+                                   init1.data(), init1.size()) == InitAction::Reject);
+    secure_zero(sess.old_rx_key.data(), sess.old_rx_key.size());
+}
+
 int main() {
     test_identity_persist();
     test_handshake_and_keys();
     test_data_aead();
     test_replay_window();
     test_rekey();
+    test_rekey_grace();
+    test_init_freshness();
     std::printf("all crypto tests passed\n");
     return 0;
 }

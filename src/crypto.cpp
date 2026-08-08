@@ -193,13 +193,17 @@ std::vector<uint8_t> hs_signed_body(const X25519Pk& eph_pk, const Ed25519Pk& ed_
 } // namespace
 
 std::vector<uint8_t> build_handshake_init(const Identity& self, const NodeId& responder_id,
-                                          X25519Pk& eph_pk_out, X25519Sk& eph_sk_out,
-                                          HandshakeNonce& nonce_out) {
+                                          uint64_t ts, X25519Pk& eph_pk_out,
+                                          X25519Sk& eph_sk_out, HandshakeNonce& nonce_out) {
     ensure_sodium();
     crypto_box_keypair(eph_pk_out.data(), eph_sk_out.data());
     randombytes_buf(nonce_out.data(), nonce_out.size());
 
-    auto body = hs_signed_body(eph_pk_out, self.pk, nonce_out, self.id, responder_id, nullptr, 0);
+    // 时间戳进签名覆盖（防篡改），响应方据其拒绝旧 INIT 重放
+    std::vector<uint8_t> extra;
+    put_be64(extra, ts);
+    auto body = hs_signed_body(eph_pk_out, self.pk, nonce_out, self.id, responder_id,
+                               extra.data(), extra.size());
     Ed25519Sig sig;
     sign(self.sk, "PVPN-HS-INIT", body, sig);
 
@@ -208,6 +212,7 @@ std::vector<uint8_t> build_handshake_init(const Identity& self, const NodeId& re
     out.insert(out.end(), eph_pk_out.begin(), eph_pk_out.end());
     out.insert(out.end(), self.pk.begin(), self.pk.end());
     out.insert(out.end(), nonce_out.begin(), nonce_out.end());
+    put_be64(out, ts);
     out.insert(out.end(), sig.begin(), sig.end());
     return out;
 }
@@ -219,13 +224,32 @@ bool verify_handshake_init(const uint8_t* payload, size_t len, const NodeId& src
     std::memcpy(out.eph_pk.data(), payload, 32);
     std::memcpy(out.ed_pk.data(), payload + 32, 32);
     std::memcpy(out.nonce.data(), payload + 64, kHandshakeNonceLen);
-    const uint8_t* sig = payload + 64 + kHandshakeNonceLen;
+    size_t off = 64 + kHandshakeNonceLen;
+    out.ts = 0;
+    for (size_t i = 0; i < kHandshakeTsLen; i++)
+        out.ts = (out.ts << 8) | payload[off + i];
+    const uint8_t* sig = payload + off + kHandshakeTsLen;
 
     // 完整公钥哈希必须等于外层头部声明的发起方 node_id（防冒名）
     if (node_id_from_pubkey(out.ed_pk) != src_id) return false;
 
-    auto body = hs_signed_body(out.eph_pk, out.ed_pk, out.nonce, src_id, self_id, nullptr, 0);
+    std::vector<uint8_t> extra;
+    put_be64(extra, out.ts);
+    auto body = hs_signed_body(out.eph_pk, out.ed_pk, out.nonce, src_id, self_id, extra.data(),
+                               extra.size());
     return verify_sig(out.ed_pk, "PVPN-HS-INIT", body, sig);
+}
+
+InitAction classify_handshake_init(SessionState state, uint64_t last_init_ts, uint64_t ts,
+                                   const std::vector<uint8_t>& last_init, const uint8_t* raw,
+                                   size_t len) {
+    if (state != SessionState::Established) return InitAction::Accept;  // 无已建会话可保护
+    // 逐字节相同的 INIT 重传：幂等重放 RESP（先于时间戳判断——同一 INIT 的 ts 并不"更新"）
+    if (len == last_init.size() &&
+        (len == 0 || std::memcmp(raw, last_init.data(), len) == 0))
+        return InitAction::Replay;
+    // 旧的、不同的 INIT：拒绝，不重置已建会话
+    return ts > last_init_ts ? InitAction::Accept : InitAction::Reject;
 }
 
 std::vector<uint8_t> build_handshake_resp(const Identity& self, const NodeId& initiator_id,
@@ -481,6 +505,62 @@ bool ReplayWindow::check_and_update(uint64_t counter) {
     if (bitmap_ & bit) return false;           // 重复
     bitmap_ |= bit;
     return true;
+}
+
+// ---------- peer 会话状态 ----------
+
+void PeerSession::rotate_session(const SessionKey& tx, const SessionKey& rx, uint32_t new_index,
+                                 std::chrono::steady_clock::time_point now,
+                                 std::chrono::steady_clock::duration grace) {
+    if (state == SessionState::Established) {
+        // rekey 平滑切换：旧接收密钥转入宽限期（覆盖前先擦除上一轮的旧密钥），
+        // 旧发送密钥立即作废——发送只走新密钥
+        if (has_old) secure_zero(old_rx_key.data(), old_rx_key.size());
+        old_rx_key = rx_key;
+        old_session_index = session_index;
+        old_rx_window = rx_window;
+        old_expire = now + grace;
+        has_old = true;
+        secure_zero(tx_key.data(), tx_key.size());
+    } else if (has_old) {
+        // 防御：非已建状态不应残留旧密钥
+        secure_zero(old_rx_key.data(), old_rx_key.size());
+        has_old = false;
+    }
+    state = SessionState::Established;
+    tx_key = tx;
+    rx_key = rx;
+    session_index = new_index;
+    tx_counter = 0;
+    rx_window = ReplayWindow{};
+    last_activity = now;
+    established_at = now;
+    rekey_pending = false;
+    rekey_attempts = 0;
+    secure_zero(eph_sk.data(), eph_sk.size());  // 临时私钥用完即擦
+}
+
+void PeerSession::expire_old_rx(std::chrono::steady_clock::time_point now) {
+    if (has_old && now >= old_expire) {
+        secure_zero(old_rx_key.data(), old_rx_key.size());
+        has_old = false;
+    }
+}
+
+bool PeerSession::select_rx(uint32_t si, std::chrono::steady_clock::time_point now,
+                            const SessionKey*& key_out, ReplayWindow*& win_out) {
+    if (state != SessionState::Established) return false;
+    if (si == session_index) {
+        key_out = &rx_key;
+        win_out = &rx_window;
+        return true;
+    }
+    if (has_old && si == old_session_index && now < old_expire) {
+        key_out = &old_rx_key;
+        win_out = &old_rx_window;
+        return true;
+    }
+    return false;
 }
 
 } // namespace pvpn

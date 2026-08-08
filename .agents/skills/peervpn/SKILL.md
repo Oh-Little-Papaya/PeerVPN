@@ -25,7 +25,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - `tun.*`：TUN 创建 + **ioctl 配置地址**（SIOCSIFADDR 等，不依赖 ip 命令）
 - `transport.*`：UDP socket + epoll 事件循环
 - `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp）
-- `crypto.*`：身份、握手、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据）
+- `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）
 - `peer.*`：peer 表 + PathState 打洞状态
 - `routing.*`：距离矢量路由表
 - `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）
@@ -81,5 +81,5 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；rekey 瞬间丢包；REGISTER 明文；SN 绑定不持久化；出口无连通性自测；节点漫游靠 45s 心跳收敛。
-- 后续增强候选：毒化逆转、对称 NAT 端口预测、exit 连通性自测、端到端握手 DoS 收紧（旧 INIT 重放会重置会话）。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；REGISTER 明文；SN 绑定不持久化；出口无连通性自测；节点漫游靠 45s 心跳收敛。
+- 后续增强候选：毒化逆转、对称 NAT 端口预测、exit 连通性自测。

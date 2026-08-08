@@ -78,16 +78,22 @@ if [ -z "$VIPA" ] || [ -z "$VIPB" ] || [ -z "$VIPC" ]; then
     exit 1
 fi
 
-echo "== wait for route convergence (A 学到经 B 到 C 的路由) =="
+echo "== wait for route convergence (A 学到经 B 到 C 的路由，且 C 学到经 B 到 A 的路由) =="
+# 双向都要等：只等 A 就 ping 存在竞态——C 回包时若还没学到经 B 到 A 的路由，
+# 第一拍回包会退到 supernode 中继，触发"零中继"断言误报
 conv=0
 for _ in $(seq 1 20); do
-    if docker logs "$EA" 2>&1 | grep -q "route:"; then conv=1; break; fi
+    a_ok=0; c_ok=0
+    docker logs "$EA" 2>&1 | grep -q "route:" && a_ok=1
+    docker logs "$EC" 2>&1 | grep -q "route:" && c_ok=1
+    [ "$a_ok" = 1 ] && [ "$c_ok" = 1 ] && { conv=1; break; }
     sleep 1
 done
 if [ "$conv" != 1 ]; then
-    echo "FAIL: no route learned on A"
+    echo "FAIL: route not learned on A or C"
     echo "--- A logs ---"; docker logs "$EA" 2>&1 | tail -10
     echo "--- B logs ---"; docker logs "$EB" 2>&1 | tail -10
+    echo "--- C logs ---"; docker logs "$EC" 2>&1 | tail -10
     exit 1
 fi
 docker logs "$EA" 2>&1 | grep "route:" | head -3
