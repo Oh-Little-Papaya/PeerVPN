@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -26,6 +28,8 @@ constexpr auto kPunchTimeout = std::chrono::seconds(5);          // 打洞超时
 constexpr auto kDirectKeepalive = std::chrono::seconds(15);      // 直连空闲多久发 PUNCH 心跳
 constexpr auto kDirectTimeout = std::chrono::seconds(45);        // 直连多久无确认判失效
 constexpr auto kRelayRetry = std::chrono::seconds(30);           // 中继状态下打洞重试周期
+// 改进 5 端口喷扫参数（轮数/每轮端口数见 peer.h）
+constexpr auto kSprayInterval = std::chrono::milliseconds(200);  // 喷扫轮间隔
 // M5 路由参数
 constexpr auto kRouteTick = std::chrono::seconds(1);          // 路由维护 tick 周期
 constexpr auto kRouteAdvertise = std::chrono::seconds(15);    // 周期通告间隔
@@ -54,10 +58,40 @@ uint32_t ctrl_ts_now() { return static_cast<uint32_t>(std::time(nullptr)); }
 
 Edge::Edge(const Config& cfg) : cfg_(cfg) {}
 
+// 改进 6：枚举本机局域网 IPv4 候选地址（排除回环与本 VPN 的 TUN 网卡），
+// 端口取 UDP socket 绑定端口；注册时上报，同网段的 peer 可直接打通局域网地址
+std::vector<AddrCand> Edge::enum_local_addrs() {
+    std::vector<AddrCand> out;
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    if (getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) < 0) return out;
+    uint16_t port = ntohs(bound.sin_port);
+    ifaddrs* ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) return out;
+    for (ifaddrs* it = ifs; it != nullptr; it = it->ifa_next) {
+        if (it->ifa_addr == nullptr || it->ifa_addr->sa_family != AF_INET) continue;
+        if ((it->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        if (cfg_.tun_name == it->ifa_name) continue;  // VPN 虚拟地址不是打洞候选
+        auto* sin = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
+        AddrCand c{ntohl(sin->sin_addr.s_addr), port};
+        bool dup = false;
+        for (const auto& e : out) {
+            if (e.ip == c.ip) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(c);
+    }
+    freeifaddrs(ifs);
+    return out;
+}
+
 void Edge::send_register() {
     std::optional<uint32_t> want;
     if (my_vip_ != 0) want = my_vip_;  // 希望续用已分配的 IP（多 SN：非分配 SN 只记录）
-    auto payload = build_register(identity_.id, identity_.pk, want);
+    // 改进 6：随注册上报本机局域网候选地址（每次注册重新枚举，接口变化可刷新）
+    auto payload = build_register(identity_.id, identity_.pk, want, enum_local_addrs());
     Header h;
     h.type = kMsgRegister;
     h.dst.fill(0);  // 控制消息发往 supernode，dst 全零
@@ -156,12 +190,18 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     if (p.node_id == identity_.id) return nullptr;
     auto now = std::chrono::steady_clock::now();
     sockaddr_in addr = make_addr(p.ip, p.port);
+    // 改进 6：打洞候选地址 = supernode 观察到的映射地址（置顶）+ 对端上报的局域网地址等
+    std::vector<sockaddr_in> extra;
+    for (const auto& a : p.addrs) extra.push_back(make_addr(a.ip, a.port));
+    auto cands = merge_candidate_addrs(addr, extra);
     Peer* peer = peers_.find_by_id(p.node_id);
     if (peer == nullptr) {
         peers_.upsert(p.node_id, p.vip, addr, p.pk);
         peer = peers_.find_by_id(p.node_id);
-        log(LogLevel::Info, "learned peer %s vip=%s addr=%s", node_id_hex(p.node_id).c_str(),
-            ip_to_string(p.vip).c_str(), addr_to_string(addr).c_str());
+        peer->cand_addrs = cands;
+        log(LogLevel::Info, "learned peer %s vip=%s addr=%s candidates=%zu",
+            node_id_hex(p.node_id).c_str(), ip_to_string(p.vip).c_str(),
+            addr_to_string(addr).c_str(), cands.size());
         // 新 peer 立即打洞建立邻接：多跳路由（M5）要求邻接关系先于用户流量存在。
         // （restricted-cone 双 NAT 下双方开始打洞的时间差过大会触发 NAT 端口改判死锁，
         //   由中继兜底；mesh 里邻接优先。）
@@ -171,6 +211,7 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     peer->vip = p.vip;
     peer->pk = p.pk;
     peer->last_seen = now;
+    peer->cand_addrs = cands;  // 候选地址随 supernode 下发刷新
     bool addr_changed = peer->addr.sin_addr.s_addr != addr.sin_addr.s_addr ||
                         peer->addr.sin_port != addr.sin_port;
     // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同
@@ -307,8 +348,11 @@ void Edge::start_punch(Peer& peer) {
     if (peer.path.state == PathState::Punching || peer.path.state == PathState::Direct) return;
     peer.path.state = PathState::Punching;
     peer.path.punch_started = std::chrono::steady_clock::now();
-    log(LogLevel::Info, "punching peer %s at %s", node_id_hex(peer.id).c_str(),
-        addr_to_string(peer.addr).c_str());
+    peer.path.spray_round = 0;  // 改进 5：喷扫进度随新一轮打洞复位
+    peer.path.last_spray = {};
+    log(LogLevel::Info, "punching peer %s at %s (+%zu candidate(s))",
+        node_id_hex(peer.id).c_str(), addr_to_string(peer.addr).c_str(),
+        peer.cand_addrs.size() > 1 ? peer.cand_addrs.size() - 1 : 0);
     send_punch(peer);  // 立即发第一个，不等 tick
 }
 
@@ -318,10 +362,46 @@ void Edge::send_punch(Peer& peer) {
     h.dst = peer.id;
     h.src = identity_.id;
     auto pkt = encode_packet(h, {});  // PUNCH 无 payload，node_id 在外层头部
-    udp_send(udp_fd_, pkt.data(), pkt.size(), peer.addr);
+    // 改进 6：Punching 中向全部候选地址并行发 PUNCH（同网段时局域网地址往往直接通）；
+    // 任一地址收到合法响应即由 note_peer_packet 锁定为 peer.addr。其余状态只发已锁定地址。
+    if (peer.path.state == PathState::Punching && !peer.cand_addrs.empty()) {
+        for (const auto& a : peer.cand_addrs) udp_send(udp_fd_, pkt.data(), pkt.size(), a);
+    } else {
+        udp_send(udp_fd_, pkt.data(), pkt.size(), peer.addr);
+    }
     auto now = std::chrono::steady_clock::now();
     peer.path.last_punch = now;
     peer.path.last_tx = now;
+}
+
+// 改进 5：端口预测喷扫。restricted-cone/对称型 NAT 可能把对端的出向映射端口改判成
+// 与 supernode 观察值不同的端口（如 conntrack 元组冲突），此时向观察地址打洞永远打不通。
+// 本端源端口固定（同一 UDP socket，Linux MASQUERADE 下出向映射端口不变），向对端观察 IP 的
+// 一批预测端口喷扫 PUNCH；对端入向收到任何一个即锁定本端真实映射地址，回 PUNCH 即打通。
+// 与普通打洞并行（首轮喷扫突发抢在对端 PUNCH 到达前建立 conntrack，否则元组被抢占形成
+// 死锁）；规模受限（kSprayRounds 轮 × kSprayPortsPerRound 端口，见 peer.h），避免变成端口扫描器。
+void Edge::send_spray(Peer& peer) {
+    auto& path = peer.path;
+    uint32_t seed = (static_cast<uint32_t>(peer.id[0]) << 24) |
+                    (static_cast<uint32_t>(peer.id[1]) << 16) |
+                    (static_cast<uint32_t>(peer.id[2]) << 8) | peer.id[3];
+    uint16_t base = ntohs(peer.addr.sin_port);
+    auto ports = spray_ports(base, path.spray_round, seed);
+    Header h;
+    h.type = kMsgPunch;
+    h.dst = peer.id;
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, {});
+    sockaddr_in to = peer.addr;  // 喷扫只针对对端被观察到的公网 IP（局域网候选直接 PUNCH 即可）
+    for (uint16_t port : ports) {
+        to.sin_port = htons(port);
+        udp_send(udp_fd_, pkt.data(), pkt.size(), to);
+    }
+    path.spray_round++;
+    path.last_spray = std::chrono::steady_clock::now();
+    log(LogLevel::Info, "spray: peer %s round %u/%u, %zu ports near %s:%u",
+        node_id_hex(peer.id).c_str(), path.spray_round, kSprayRounds, ports.size(),
+        ip_to_string(ntohl(peer.addr.sin_addr.s_addr)).c_str(), base);
 }
 
 void Edge::handle_punch(const Header& h, const sockaddr_in& from) {
@@ -362,8 +442,13 @@ void Edge::on_punch_tick() {
                 routes_dirty_ = true;  // 变为中继可达，触发路由通告
                 log(LogLevel::Info, "path to %s: relayed (punch timeout)",
                     node_id_hex(p.id).c_str());
-            } else if (now - path.last_punch >= kPunchInterval) {
-                send_punch(p);
+            } else {
+                if (now - path.last_punch >= kPunchInterval) send_punch(p);
+                // 改进 5：端口预测喷扫与普通打洞并行（限时限量）。并行是有意的：
+                // 喷扫突发抢在对端 PUNCH 到达之前建立 conntrack，对端 PUNCH 到来时匹配
+                // 既有映射而非抢占元组毒化出向端口（晚了就确定性输掉这场竞态）
+                if (path.spray_round < kSprayRounds && now - path.last_spray >= kSprayInterval)
+                    send_spray(p);
             }
         } else if (path.state == PathState::Direct) {
             if (now - path.direct_verified > kDirectTimeout) {
@@ -371,6 +456,8 @@ void Edge::on_punch_tick() {
                     node_id_hex(p.id).c_str());
                 path.state = PathState::Punching;
                 path.punch_started = now;
+                path.spray_round = 0;  // 改进 5：喷扫进度复位
+                path.last_spray = {};
                 routes_dirty_ = true;  // 直连失效，触发路由通告
                 send_punch(p);
             } else if (now - path.last_tx > kDirectKeepalive) {
@@ -381,6 +468,8 @@ void Edge::on_punch_tick() {
                 log(LogLevel::Info, "retry punching %s", node_id_hex(p.id).c_str());
                 path.state = PathState::Punching;
                 path.punch_started = now;
+                path.spray_round = 0;  // 改进 5：喷扫进度复位
+                path.last_spray = {};
                 send_punch(p);
             }
         }

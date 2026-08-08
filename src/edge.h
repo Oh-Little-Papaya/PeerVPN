@@ -70,6 +70,10 @@ private:
     void start_punch(Peer& peer);
     void send_punch(Peer& peer);
     void handle_punch(const Header& h, const sockaddr_in& from);
+    // 改进 5：端口预测喷扫——向对端观察 IP 的一批预测端口发 PUNCH（源端口固定）
+    void send_spray(Peer& peer);
+    // 改进 6：枚举本机局域网 IPv4 候选地址（排除回环与本 VPN TUN 网卡），注册时上报
+    std::vector<AddrCand> enum_local_addrs();
     // 当前使用的 supernode（最近有响应的；中继/查询目标）
     const sockaddr_in& sn_addr() const { return sn_addrs_[sn_cur_]; }
     bool is_sn_addr(const sockaddr_in& a) const;

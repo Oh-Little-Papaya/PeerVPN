@@ -52,6 +52,7 @@ constexpr uint8_t kTagTimestamp = 8;   // 4B unix 秒（BE，ROUTE_UPDATE 防重
 constexpr uint8_t kTagSignature = 9;   // 64B Ed25519 签名
 constexpr uint8_t kTagExitEntry = 10;  // 17B：出口节点 node_id(16B) + hops(1B)（宣告 0.0.0.0/0）
 constexpr uint8_t kTagAuthMac = 11;    // 32B HMAC-SHA256(psk, ...)，PSK 准入门（改进 3）
+constexpr uint8_t kTagPeerAddrs = 12;  // node_id(16B) + addr(6B)*n：peer 的额外候选地址（改进 6）
 
 constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
 constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
@@ -64,6 +65,12 @@ struct Header {
     uint8_t ttl = kDefaultTtl;
 };
 
+// 一个 IPv4 候选地址（IP/port 均为主机字节序），改进 6
+struct AddrCand {
+    uint32_t ip = 0;
+    uint16_t port = 0;
+};
+
 // 一个已知 peer 的信息（IP/port 均为主机字节序）
 struct PeerInfo {
     NodeId node_id{};
@@ -71,6 +78,9 @@ struct PeerInfo {
     uint32_t ip = 0;
     uint16_t port = 0;
     Ed25519Pk pk{};
+    // 主地址（ip/port，supernode 观察到的映射地址）之外的候选地址，
+    // 如 edge 注册时上报的局域网地址（改进 6）；打洞时向全部候选并行发 PUNCH
+    std::vector<AddrCand> addrs;
 };
 
 // 一条路由通告条目（ROUTE_UPDATE 用）
@@ -84,8 +94,11 @@ class TlvWriter {
 public:
     void put(uint8_t tag, const void* data, uint16_t len);
     void put_u32(uint8_t tag, uint32_t v);          // 按网络序存 4B
+    void put_addr(uint8_t tag, uint32_t ip, uint16_t port);  // 6B：IPv4(4B) + port(2B)
     void put_node_id(uint8_t tag, const NodeId& id);
     void put_peer_entry(const PeerInfo& p);
+    // kTagPeerAddrs：node_id(16B) + addrs 各 6B（改进 6，候选地址已在调用方去重/限量）
+    void put_peer_addrs(const NodeId& id, const std::vector<AddrCand>& addrs);
     const std::vector<uint8_t>& buf() const { return buf_; }
 
 private:
@@ -109,13 +122,15 @@ std::vector<uint8_t> encode_packet(const Header& h, const std::vector<uint8_t>& 
 // 只解外层头部，payload 起点为 data + kHeaderLen
 bool decode_header(const uint8_t* data, size_t len, Header& h);
 
-// REGISTER：payload = NODE_ID + PUBKEY [+ WANT_IP]
+// REGISTER：payload = NODE_ID + PUBKEY [+ WANT_IP] [+ ADDR * n（本机局域网候选地址，改进 6）]
 std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
-                                    std::optional<uint32_t> want_ip);
+                                    std::optional<uint32_t> want_ip,
+                                    const std::vector<AddrCand>& local_addrs);
 bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519Pk& pk,
-                    std::optional<uint32_t>& want_ip);
+                    std::optional<uint32_t>& want_ip, std::vector<AddrCand>& local_addrs);
 
 // REGISTER_ACK：payload = VIRTUAL_IP + PUBKEY(supernode 长期公钥，TOFU 用) + PEER_ENTRY * n
+// [+ PEER_ADDRS * m（各 peer 的额外候选地址，改进 6）]
 // [+ AUTH_MAC + TIMESTAMP + SIGNATURE，由 control_sign 追加]
 std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
                                         const std::vector<PeerInfo>& peers);
@@ -129,7 +144,7 @@ bool parse_peer_query(const uint8_t* payload, size_t len, std::optional<NodeId>&
                       std::optional<uint32_t>& vip);
 
 // PEER_INFO：payload = PUBKEY(supernode 长期公钥) + PEER_ENTRY * n（n=0 表示未找到/不在线）
-// [+ TIMESTAMP + SIGNATURE，由 control_sign 追加]
+// [+ PEER_ADDRS * m（改进 6）] [+ TIMESTAMP + SIGNATURE，由 control_sign 追加]
 std::vector<uint8_t> build_peer_info(const Ed25519Pk& sn_pk, const std::vector<PeerInfo>& peers);
 bool parse_peer_info(const uint8_t* payload, size_t len, Ed25519Pk& sn_pk,
                      std::vector<PeerInfo>& peers);

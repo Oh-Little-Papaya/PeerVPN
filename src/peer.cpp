@@ -44,6 +44,11 @@ const Peer* PeerTable::find_by_addr(const sockaddr_in& addr) const {
         if (p.addr.sin_addr.s_addr == addr.sin_addr.s_addr &&
             p.addr.sin_port == addr.sin_port)
             return &p;
+        // 候选地址同样算"已知 peer 的地址"（改进 6）：来自这些地址的包不是第三方转发
+        for (const auto& c : p.cand_addrs) {
+            if (c.sin_addr.s_addr == addr.sin_addr.s_addr && c.sin_port == addr.sin_port)
+                return &p;
+        }
     }
     return nullptr;
 }
@@ -79,6 +84,54 @@ bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_i
     // 注册表里的地址必须与包来源地址一致（打洞后 peer 间地址变化不影响这条通道）
     return p->addr.sin_addr.s_addr == from.sin_addr.s_addr &&
            p->addr.sin_port == from.sin_port;
+}
+
+std::vector<sockaddr_in> merge_candidate_addrs(const sockaddr_in& primary,
+                                               const std::vector<sockaddr_in>& extra) {
+    std::vector<sockaddr_in> out;
+    auto dup = [&](const sockaddr_in& a) {
+        for (const auto& b : out) {
+            if (a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port) return true;
+        }
+        return false;
+    };
+    out.push_back(primary);  // 观察/锁定地址置顶
+    for (const auto& a : extra) {
+        if (out.size() >= kMaxCandidateAddrs) break;
+        if (a.sin_addr.s_addr == 0) continue;  // 跳过 0.0.0.0 之类的无效地址
+        if (!dup(a)) out.push_back(a);
+    }
+    return out;
+}
+
+std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed) {
+    std::vector<uint16_t> out;
+    if (round == 0) {
+        // 观察端口附近 ±1..±32（顺序分配型 NAT 的改判端口通常落在附近；跳过越界端口）
+        for (uint32_t d = 1; d <= kSprayPortsPerRound / 2; d++) {
+            if (static_cast<uint32_t>(base) + d <= 65535)
+                out.push_back(static_cast<uint16_t>(base + d));
+            if (base >= 1024 + d)
+                out.push_back(static_cast<uint16_t>(base - d));
+        }
+        return out;
+    }
+    // 伪随机轮：LCG 由 (seed, round) 确定性派生，覆盖全端口段（对称 NAT 改判偏移可能很大）
+    uint32_t x = seed ^ (round * 0x9e3779b9u);
+    while (out.size() < kSprayPortsPerRound) {
+        x = x * 1664525u + 1013904223u;
+        uint16_t p = static_cast<uint16_t>(1024 + ((x >> 16) % (65536u - 1024)));
+        if (p == base) continue;
+        bool dup = false;
+        for (uint16_t q : out) {
+            if (q == p) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(p);
+    }
+    return out;
 }
 
 } // namespace pvpn

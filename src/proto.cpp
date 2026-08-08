@@ -20,8 +20,29 @@ void TlvWriter::put_u32(uint8_t tag, uint32_t v) {
     put(tag, &be, sizeof(be));
 }
 
+void TlvWriter::put_addr(uint8_t tag, uint32_t ip, uint16_t port) {
+    uint8_t tmp[6];
+    uint32_t be_ip = htonl(ip);
+    uint16_t be_port = htons(port);
+    std::memcpy(tmp, &be_ip, 4);
+    std::memcpy(tmp + 4, &be_port, 2);
+    put(tag, tmp, sizeof(tmp));
+}
+
 void TlvWriter::put_node_id(uint8_t tag, const NodeId& id) {
     put(tag, id.data(), static_cast<uint16_t>(id.size()));
+}
+
+void TlvWriter::put_peer_addrs(const NodeId& id, const std::vector<AddrCand>& addrs) {
+    std::vector<uint8_t> tmp(16 + addrs.size() * 6);
+    std::memcpy(tmp.data(), id.data(), 16);
+    for (size_t i = 0; i < addrs.size(); i++) {
+        uint32_t be_ip = htonl(addrs[i].ip);
+        uint16_t be_port = htons(addrs[i].port);
+        std::memcpy(tmp.data() + 16 + i * 6, &be_ip, 4);
+        std::memcpy(tmp.data() + 16 + i * 6 + 4, &be_port, 2);
+    }
+    put(kTagPeerAddrs, tmp.data(), static_cast<uint16_t>(tmp.size()));
 }
 
 void TlvWriter::put_peer_entry(const PeerInfo& p) {
@@ -71,19 +92,50 @@ bool decode_header(const uint8_t* data, size_t len, Header& h) {
 
 // ---------- REGISTER ----------
 
+namespace {
+// 解 6B 候选地址（IPv4 + port，均网络序）
+AddrCand decode_addr6(const uint8_t* v) {
+    AddrCand a;
+    uint32_t be_ip;
+    uint16_t be_port;
+    std::memcpy(&be_ip, v, 4);
+    std::memcpy(&be_port, v + 4, 2);
+    a.ip = ntohl(be_ip);
+    a.port = ntohs(be_port);
+    return a;
+}
+
+// 把 kTagPeerAddrs 里的候选地址挂到 peers 中 node_id 匹配的条目上（改进 6）
+void attach_peer_addrs(std::vector<PeerInfo>& peers, const uint8_t* value, uint16_t vlen) {
+    if (vlen < 16 || (vlen - 16) % 6 != 0) return;  // 畸形：node_id + addr(6B)*n
+    NodeId id{};
+    std::memcpy(id.data(), value, 16);
+    for (auto& p : peers) {
+        if (p.node_id != id) continue;
+        for (uint16_t off = 16; off + 6 <= vlen; off += 6)
+            p.addrs.push_back(decode_addr6(value + off));
+        return;
+    }
+    // node_id 不在列表里：忽略（防御畸形/越权数据）
+}
+} // namespace
+
 std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
-                                    std::optional<uint32_t> want_ip) {
+                                    std::optional<uint32_t> want_ip,
+                                    const std::vector<AddrCand>& local_addrs) {
     TlvWriter w;
     w.put_node_id(kTagNodeId, self);
     w.put(kTagPubkey, pk.data(), static_cast<uint16_t>(pk.size()));
     if (want_ip.has_value()) w.put_u32(kTagWantIp, *want_ip);
+    for (const auto& a : local_addrs) w.put_addr(kTagAddr, a.ip, a.port);  // 改进 6
     return w.buf();
 }
 
 bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519Pk& pk,
-                    std::optional<uint32_t>& want_ip) {
+                    std::optional<uint32_t>& want_ip, std::vector<AddrCand>& local_addrs) {
     bool got_id = false, got_pk = false;
     want_ip.reset();
+    local_addrs.clear();
     TlvReader r(payload, len);
     uint8_t tag;
     const uint8_t* value;
@@ -99,6 +151,8 @@ bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519
             uint32_t be;
             std::memcpy(&be, value, 4);
             want_ip = ntohl(be);
+        } else if (tag == kTagAddr && vlen == 6) {
+            local_addrs.push_back(decode_addr6(value));  // 改进 6：edge 上报的局域网候选地址
         }
         // 未知 tag 跳过，便于后续扩展
     }
@@ -113,6 +167,8 @@ std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
     w.put_u32(kTagVirtualIp, vip);
     w.put(kTagPubkey, sn_pk.data(), static_cast<uint16_t>(sn_pk.size()));
     for (const auto& p : peers) w.put_peer_entry(p);
+    for (const auto& p : peers)  // 改进 6：附加候选地址（主地址已在 PEER_ENTRY 里）
+        if (!p.addrs.empty()) w.put_peer_addrs(p.node_id, p.addrs);
     return w.buf();
 }
 
@@ -146,6 +202,8 @@ bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed255
             p.port = ntohs(be_port);
             std::memcpy(p.pk.data(), value + 26, 32);
             peers.push_back(p);
+        } else if (tag == kTagPeerAddrs) {
+            attach_peer_addrs(peers, value, vlen);  // 改进 6
         }
     }
     return got_vip && got_pk;
@@ -192,6 +250,8 @@ std::vector<uint8_t> build_peer_info(const Ed25519Pk& sn_pk, const std::vector<P
     TlvWriter w;
     w.put(kTagPubkey, sn_pk.data(), static_cast<uint16_t>(sn_pk.size()));
     for (const auto& p : peers) w.put_peer_entry(p);
+    for (const auto& p : peers)  // 改进 6：附加候选地址
+        if (!p.addrs.empty()) w.put_peer_addrs(p.node_id, p.addrs);
     return w.buf();
 }
 
@@ -220,6 +280,8 @@ bool parse_peer_info(const uint8_t* payload, size_t len, Ed25519Pk& sn_pk,
             p.port = ntohs(be_port);
             std::memcpy(p.pk.data(), value + 26, 32);
             peers.push_back(p);
+        } else if (tag == kTagPeerAddrs) {
+            attach_peer_addrs(peers, value, vlen);  // 改进 6
         }
         // 未知 tag 跳过
     }

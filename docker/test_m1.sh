@@ -70,6 +70,15 @@ for i in $(seq 1 6); do
     sleep 4
 done
 if [ "$ok" = 1 ] && docker exec "$E1" ping -c 3 -W 2 "$VIP2"; then
+    echo "== 改进 6：同网段直连应走局域网候选地址（日志可见） =="
+    E2IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$E2")
+    if docker logs "$E1" 2>&1 | grep -q "path to .* direct ($E2IP:"; then
+        echo "ok: direct path to edge2 via LAN address $E2IP"
+    else
+        echo "FAIL: direct path not using edge2 LAN address $E2IP"
+        docker logs "$E1" 2>&1 | grep "path to" | tail -3
+        exit 1
+    fi
     echo "== restart edge1：身份密钥持久化 + WANT_IP，vip 应保持不变 =="
     docker restart "$E1" >/dev/null
     VIP1B=""

@@ -18,6 +18,23 @@ constexpr auto kTickInterval = std::chrono::milliseconds(10000);
 
 // 控制消息时间戳（unix 秒）
 uint32_t now_unix() { return static_cast<uint32_t>(std::time(nullptr)); }
+
+// Peer -> 协议层 PeerInfo：主地址为 supernode 观察到的注册地址，
+// 附加 edge 上报的候选地址（改进 6，打洞时双方可并行尝试）
+PeerInfo peer_to_info(const Peer& p) {
+    PeerInfo pi;
+    pi.node_id = p.id;
+    pi.vip = p.vip;
+    pi.ip = ntohl(p.addr.sin_addr.s_addr);
+    pi.port = ntohs(p.addr.sin_port);
+    pi.pk = p.pk;
+    for (const auto& a : p.cand_addrs) {
+        if (a.sin_addr.s_addr == p.addr.sin_addr.s_addr && a.sin_port == p.addr.sin_port)
+            continue;  // 主地址已在 ip/port 字段里
+        pi.addrs.push_back({ntohl(a.sin_addr.s_addr), ntohs(a.sin_port)});
+    }
+    return pi;
+}
 } // namespace
 
 Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
@@ -108,7 +125,8 @@ void Supernode::on_udp() {
         NodeId node_id{};
         Ed25519Pk pk{};
         std::optional<uint32_t> want;
-        if (!parse_register(payload, plen, node_id, pk, want)) {
+        std::vector<AddrCand> local_addrs;  // edge 上报的本机局域网候选地址（改进 6）
+        if (!parse_register(payload, plen, node_id, pk, want, local_addrs)) {
             log(LogLevel::Warn, "malformed REGISTER from %s", addr_to_string(from).c_str());
             continue;
         }
@@ -139,23 +157,21 @@ void Supernode::on_udp() {
         }
         bool is_new = peers_.find_by_id(node_id) == nullptr;
         peers_.upsert(node_id, vip, from, pk);
+        // 候选地址（改进 6）：观察到的注册来源地址置顶 + edge 上报的局域网地址，去重限量；
+        // 每次注册刷新（局域网地址可能变化）
+        std::vector<sockaddr_in> extra;
+        for (const auto& a : local_addrs) extra.push_back(make_addr(a.ip, a.port));
+        peers_.find_by_id(node_id)->cand_addrs = merge_candidate_addrs(from, extra);
         if (is_new)
-            log(LogLevel::Info, "register: node=%s vip=%s addr=%s (peers=%zu)",
+            log(LogLevel::Info, "register: node=%s vip=%s addr=%s candidates=%zu (peers=%zu)",
                 node_id_hex(node_id).c_str(), ip_to_string(vip).c_str(),
-                addr_to_string(from).c_str(), peers_.size());
+                addr_to_string(from).c_str(),
+                peers_.find_by_id(node_id)->cand_addrs.size(), peers_.size());
 
         // REGISTER_ACK：分配的虚拟 IP + supernode 公钥（TOFU 用）+ 当前全部已知 peer 列表，
         // 由 supernode 签名（改进 3，edge 验签防伪造/篡改）
         std::vector<PeerInfo> infos;
-        for (const auto& p : peers_.list()) {
-            PeerInfo pi;
-            pi.node_id = p.id;
-            pi.vip = p.vip;
-            pi.ip = ntohl(p.addr.sin_addr.s_addr);
-            pi.port = ntohs(p.addr.sin_port);
-            pi.pk = p.pk;
-            infos.push_back(pi);
-        }
+        for (const auto& p : peers_.list()) infos.push_back(peer_to_info(p));
         auto ack_payload = build_register_ack(vip, identity_.pk, infos);
         control_sign(identity_, "PVPN-REGACK", kMsgRegisterAck, node_id, now_unix(), nullptr,
                      ack_payload);
@@ -200,15 +216,7 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
         p = peers_.find_by_vip(*vip);
 
     std::vector<PeerInfo> found;
-    if (p != nullptr) {
-        PeerInfo pi;
-        pi.node_id = p->id;
-        pi.vip = p->vip;
-        pi.ip = ntohl(p->addr.sin_addr.s_addr);
-        pi.port = ntohs(p->addr.sin_port);
-        pi.pk = p->pk;
-        found.push_back(pi);
-    }
+    if (p != nullptr) found.push_back(peer_to_info(*p));
     // PEER_INFO 由 supernode 签名（改进 3）
     auto out = build_peer_info(identity_.pk, found);
     control_sign(identity_, "PVPN-PINFO", kMsgPeerInfo, h.src, now_unix(), nullptr, out);
@@ -219,17 +227,11 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
     auto pkt = encode_packet(ih, out);
     udp_send(udp_fd_, pkt.data(), pkt.size(), from);
 
-    // 协助打洞：把查询者的地址推给目标，双方同时 PUNCH 穿透 NAT
+    // 协助打洞：把查询者的地址推给目标，双方同时 PUNCH 穿透 NAT（推送携带全部候选地址，改进 6）
     if (p != nullptr && h.src != p->id) {
         const Peer* querier = peers_.find_by_id(h.src);
         if (querier != nullptr) {
-            PeerInfo qi;
-            qi.node_id = querier->id;
-            qi.vip = querier->vip;
-            qi.ip = ntohl(querier->addr.sin_addr.s_addr);
-            qi.port = ntohs(querier->addr.sin_port);
-            qi.pk = querier->pk;
-            auto push = build_peer_info(identity_.pk, {qi});
+            auto push = build_peer_info(identity_.pk, {peer_to_info(*querier)});
             control_sign(identity_, "PVPN-PINFO", kMsgPeerInfo, p->id, now_unix(), nullptr, push);
             Header ph;
             ph.type = kMsgPeerInfo;

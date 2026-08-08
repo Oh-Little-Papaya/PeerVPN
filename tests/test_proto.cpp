@@ -41,28 +41,35 @@ static void test_register_roundtrip() {
     NodeId id = make_id(0x01);
     Ed25519Pk pk{};
     for (size_t i = 0; i < pk.size(); i++) pk[i] = static_cast<uint8_t>(0x30 + i);
+    std::vector<AddrCand> addrs;
 
-    // 不带 WANT_IP
-    auto p1 = build_register(id, pk, std::nullopt);
+    // 不带 WANT_IP、不带候选地址
+    auto p1 = build_register(id, pk, std::nullopt, {});
     NodeId id2{};
     Ed25519Pk pk2{};
     std::optional<uint32_t> want;
-    assert(parse_register(p1.data(), p1.size(), id2, pk2, want));
+    assert(parse_register(p1.data(), p1.size(), id2, pk2, want, addrs));
     assert(id2 == id);
     assert(pk2 == pk);
     assert(!want.has_value());
+    assert(addrs.empty());
 
-    // 带 WANT_IP
-    uint32_t vip;
+    // 带 WANT_IP + 两个局域网候选地址（改进 6）
+    uint32_t vip, lan1, lan2;
     assert(ip_from_string("10.0.0.42", vip));
-    auto p2 = build_register(id, pk, vip);
-    assert(parse_register(p2.data(), p2.size(), id2, pk2, want));
+    assert(ip_from_string("192.168.1.11", lan1));
+    assert(ip_from_string("192.168.2.11", lan2));
+    auto p2 = build_register(id, pk, vip, {{lan1, 40000}, {lan2, 40000}});
+    assert(parse_register(p2.data(), p2.size(), id2, pk2, want, addrs));
     assert(id2 == id);
     assert(pk2 == pk);
     assert(want.has_value() && *want == vip);
+    assert(addrs.size() == 2);
+    assert(addrs[0].ip == lan1 && addrs[0].port == 40000);
+    assert(addrs[1].ip == lan2 && addrs[1].port == 40000);
 
     // 空 payload 必须失败
-    assert(!parse_register(p1.data(), 0, id2, pk2, want));
+    assert(!parse_register(p1.data(), 0, id2, pk2, want, addrs));
 }
 
 static void test_register_ack_roundtrip() {
@@ -82,6 +89,10 @@ static void test_register_ack_roundtrip() {
     a.ip = ip1;
     a.port = 9000;
     for (size_t i = 0; i < a.pk.size(); i++) a.pk[i] = static_cast<uint8_t>(0x40 + i);
+    // 改进 6：peer a 附带两个额外候选地址（局域网地址）
+    uint32_t lan;
+    assert(ip_from_string("192.168.9.11", lan));
+    a.addrs = {{lan, 9000}, {ip2, 12345}};
     PeerInfo b;
     b.node_id = make_id(0x22);
     b.vip = vip + 1;
@@ -102,8 +113,12 @@ static void test_register_ack_roundtrip() {
     assert(peers2.size() == 2);
     assert(peers2[0].node_id == a.node_id && peers2[0].vip == a.vip && peers2[0].ip == a.ip &&
            peers2[0].port == a.port && peers2[0].pk == a.pk);
+    assert(peers2[0].addrs.size() == 2);
+    assert(peers2[0].addrs[0].ip == lan && peers2[0].addrs[0].port == 9000);
+    assert(peers2[0].addrs[1].ip == ip2 && peers2[0].addrs[1].port == 12345);
     assert(peers2[1].node_id == b.node_id && peers2[1].vip == b.vip && peers2[1].ip == b.ip &&
            peers2[1].port == b.port && peers2[1].pk == b.pk);
+    assert(peers2[1].addrs.empty());  // b 无候选地址
 }
 
 static void test_tlv_reader_robustness() {
@@ -166,7 +181,7 @@ static void test_peer_query_info_roundtrip() {
     assert(sn_pk2 == sn_pk);
     assert(out.empty());
 
-    // 带一条记录
+    // 带一条记录（含额外候选地址，改进 6）
     PeerInfo p;
     p.node_id = id;
     p.vip = vip;
@@ -175,12 +190,17 @@ static void test_peer_query_info_roundtrip() {
     p.ip = ip;
     p.port = 40000;
     for (size_t i = 0; i < p.pk.size(); i++) p.pk[i] = static_cast<uint8_t>(0x50 + i);
+    uint32_t lan;
+    assert(ip_from_string("192.168.7.11", lan));
+    p.addrs = {{lan, 40000}};
     auto i1 = build_peer_info(sn_pk, {p});
     assert(parse_peer_info(i1.data(), i1.size(), sn_pk2, out));
     assert(sn_pk2 == sn_pk);
     assert(out.size() == 1);
     assert(out[0].node_id == p.node_id && out[0].vip == p.vip && out[0].ip == p.ip &&
            out[0].port == p.port && out[0].pk == p.pk);
+    assert(out[0].addrs.size() == 1 && out[0].addrs[0].ip == lan &&
+           out[0].addrs[0].port == 40000);
 }
 
 static void test_ip_and_id_utils() {

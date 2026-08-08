@@ -87,15 +87,21 @@
 
 ### 4.2 NAT 打洞
 
-1. A 想和 C 直连，从 supernode 处获取 C 的地址集；supernode 同时通知 C "A 想连你"。
+1. A 想和 C 直连，从 supernode 处获取 C 的**候选地址集**；supernode 同时通知 C "A 想连你"。
 2. 双方同时向对方各候选地址发 UDP 打洞包（PUNCH），穿透 NAT 映射。
-3. 任一方向收到对方打洞包即认为通道可用，随后进行加密握手（见 §6）。
+3. 任一方向收到对方打洞包即认为通道可用（以实测来源地址为准），随后进行加密握手（见 §6）。
 4. 打洞失败（对称 NAT 等情况）→ 退化为经 supernode **中继**转发。中继通道也要加密，supernode 看不到明文。
+
+**多候选地址并行打洞（已实现）**：edge 注册时枚举本机接口，把局域网 IPv4 地址（+ UDP 端口，排除回环与 TUN 网卡）随 REGISTER 上报；supernode 注册表为每个节点维护候选地址集——观察到的注册来源地址置顶 + edge 上报的地址，按 (IP,port) 去重、上限 8 个、每次注册刷新——并随 REGISTER_ACK / PEER_INFO 全量下发（PEER_ADDRS TLV）。edge 打洞期间向**全部候选地址并行**发 PUNCH（同网段时局域网地址往往直接通，免去 NAT 往返）；任一候选地址收到合法包即锁定该地址进入 Direct，Direct 后 keepalive 只发已锁定地址。
+
+**端口预测喷扫（已实现）**：restricted-cone / 顺序分配型对称 NAT 可能把节点的出向映射端口改判成与 supernode 观察值不同的端口（如 conntrack 元组冲突、按目的顺序分配），此时向观察地址打洞永远不通。缓解：打洞期间本端源端口固定（同一 UDP socket，Linux MASQUERADE 下出向端口不变），与普通 PUNCH **并行**向对端观察 IP 的一批预测端口喷扫 PUNCH——round 0 为观察端口 ±1..±32（顺序分配型 NAT 的改判端口通常落在附近），round 1..4 为按 peer 确定性派生的伪随机端口各 64 个（[1024,65535]）；每 200ms 一轮、每轮 64 端口、最多 5 轮（限量避免变成端口扫描器）。对端入向收到任何一个喷扫包即锁定本端真实映射端口，回 PUNCH 即打通。喷扫与普通打洞并行（而非超时后才开始）是有意的：首轮喷扫突发抢在对端 PUNCH 到达前建立 conntrack，晚了会被对端 PUNCH 抢占元组毒化出向端口（确定性输掉竞态）。PEER_INFO 推送触发双方同时进入打洞/喷扫窗口，同时性进一步缓解 conntrack 死锁。
+
+注意喷扫**不能**解决所有死锁：真实 restricted-cone 双 Linux NAT 的改判偏移是伪随机的（nf_nat 随机起点），且双方互打会互相抢占 conntrack 元组，±N 窗口无法稳定覆盖——这种情况仍靠中继兜底（README 已知限制）。
 
 ### 4.3 会话维持
 
-- 每个 peer 会话有 keepalive（如 25s），超时重打洞或切中继。
-- 网络切换（IP 变化）时重新注册 + 重建会话。
+- 每个 peer 会话有 keepalive（Direct 状态 15s 空闲发 PUNCH 兼作心跳，维持 NAT 映射），45s 无确认回退重打洞或切中继。
+- 网络切换（IP 变化）时重新注册 + 重建会话；局域网候选地址随每次注册（10s）重新枚举刷新。
 
 ## 5. 出口节点（访问外网）
 
@@ -148,7 +154,7 @@
 
 | 类型 | 方向 | 说明 |
 |---|---|---|
-| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、长期公钥、希望续用的虚拟 IP；REGISTER 由 edge 签名（+时间戳，可选 PSK 的 AUTH_MAC），REGISTER_ACK 由 supernode 签名并带其公钥（edge TOFU） |
+| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、长期公钥、希望续用的虚拟 IP、本机局域网候选地址（ADDR * n）；REGISTER 由 edge 签名（+时间戳，可选 PSK 的 AUTH_MAC），REGISTER_ACK 由 supernode 签名并带其公钥（edge TOFU）+ 各 peer 的候选地址（PEER_ADDRS） |
 | PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址（PEER_QUERY 由已注册 edge 签名）；supernode 签名应答，也可主动推送（打洞协助） |
 | PUNCH | edge <-> edge | NAT 打洞包 |
 | HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 发起方时间戳 + 长期密钥签名） |
@@ -156,6 +162,8 @@
 | RELAY | edge <-> supernode | 请求/响应中继关系（中继转发的仍是上面的完整包，supernode 只看外层头部；转发前做源端认证：src 已注册且注册地址 == 包来源地址） |
 
 控制消息签名相关 TLV（改进 3）：TIMESTAMP（tag 8，4B unix 秒 BE）、SIGNATURE（tag 9，64B Ed25519）、AUTH_MAC（tag 11，32B HMAC-SHA256，仅配 PSK 时）；签名/HMAC 覆盖 `msg_type || dst || src || timestamp || 其余全部 TLV 原文`，由 `control_sign` / `control_verify`（crypto.*）统一处理。
+
+多候选地址相关 TLV（改进 5/6）：ADDR（tag 3，6B IPv4+port，REGISTER 中重复出现，edge 上报的本机局域网地址）、PEER_ADDRS（tag 12，`node_id(16B) + addr(6B)*n`，REGISTER_ACK / PEER_INFO 中每 peer 的额外候选地址；主地址仍在 PEER_ENTRY 里）。候选地址在 supernode 侧去重、上限 8 个（观察地址置顶），见 §4.2。
 
 数据消息：
 
@@ -233,6 +241,9 @@ PeerVPN/
   - 多 supernode：`--supernode` 可重复，edge 向全部注册；未分配 IP 时第一个响应的 SN 即分配 SN，之后携带 WANT_IP 注册，非分配 SN 对池外 WANT_IP 只记录不分配（含绑定纠偏）；中继/查询走最近有响应的 SN。
   - 日志限速：转发/中继逐包日志 1s 窗口最多一条 + 抑制计数汇总。
   - README.md 补齐（用法/测试/已知限制清单）。
+- **M8 打洞增强**：多候选地址并行打洞 + 端口预测喷扫。✅ 已完成
+  - 多候选地址（改进 6）：edge 注册上报本机局域网地址（ADDR TLV）；supernode 注册表每节点维护候选集（观察地址置顶 + 上报地址，去重上限 8，随注册刷新），REGISTER_ACK / PEER_INFO 经 PEER_ADDRS TLV 全量下发；打洞向全部候选并行 PUNCH，同网段走局域网直连（m1 断言日志可见）。
+  - 端口预测喷扫（改进 5）：与普通打洞并行，向对端观察 IP 喷扫预测端口（round 0：观察端口 ±1..±32；round 1..4：确定性伪随机 64 端口；每 200ms 一轮最多 5 轮，见 §4.2）。docker 场景 m8 用确定性端口改判 NAT（观察端口 +30 + 改判端口入向 DNAT 模拟宽松过滤）端到端验证"预测窗口命中 -> 锁定真实映射端口 -> 打通"；真·对称 NAT / conntrack 死锁（伪随机改判偏移 + 元组互抢）docker 无法模拟，仅单元测试覆盖端口生成逻辑（tests/test_peer.cpp），未端到端验证。
 
 每个里程碑都保持可运行、可演示。
 

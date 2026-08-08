@@ -28,7 +28,7 @@ static void test_control_sign_roundtrip() {
     NodeId zero{};
 
     // edge -> supernode：REGISTER
-    auto reg = build_register(edge.id, edge.pk, std::nullopt);
+    auto reg = build_register(edge.id, edge.pk, std::nullopt, {});
     uint32_t ts = 1700000000;
     control_sign(edge, "PVPN-REG", kMsgRegister, zero, ts, nullptr, reg);
     uint32_t ts_out = 0;
@@ -39,7 +39,8 @@ static void test_control_sign_roundtrip() {
     NodeId id2{};
     Ed25519Pk pk2{};
     std::optional<uint32_t> want;
-    assert(parse_register(reg.data(), reg.size(), id2, pk2, want));
+    std::vector<AddrCand> addrs;
+    assert(parse_register(reg.data(), reg.size(), id2, pk2, want, addrs));
     assert(id2 == edge.id && pk2 == edge.pk);
 
     // supernode -> edge：REGISTER_ACK
@@ -57,7 +58,7 @@ static void test_control_tamper_reject() {
     uint32_t ts = 1700000000;
     uint32_t ts_out = 0;
 
-    auto reg = build_register(edge.id, edge.pk, std::nullopt);
+    auto reg = build_register(edge.id, edge.pk, std::nullopt, {});
     control_sign(edge, "PVPN-REG", kMsgRegister, zero, ts, nullptr, reg);
 
     // 篡改消息体一个字节（NODE_ID 的值）=> 签名失效
@@ -71,7 +72,7 @@ static void test_control_tamper_reject() {
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, bad.data(),
                           bad.size(), ts, ts_out) == CtrlAuth::BadSig);
     // 无签名的旧版明文消息 => BadFormat
-    auto plain = build_register(edge.id, edge.pk, std::nullopt);
+    auto plain = build_register(edge.id, edge.pk, std::nullopt, {});
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr,
                           plain.data(), plain.size(), ts, ts_out) == CtrlAuth::BadFormat);
     // 用别人的公钥验签 => BadSig
@@ -92,7 +93,7 @@ static void test_control_stale_ts() {
     uint32_t ts = 1700000000;
     uint32_t ts_out = 0;
 
-    auto reg = build_register(edge.id, edge.pk, std::nullopt);
+    auto reg = build_register(edge.id, edge.pk, std::nullopt, {});
     control_sign(edge, "PVPN-REG", kMsgRegister, zero, ts, nullptr, reg);
     // 窗口边界内放行
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg.data(),
@@ -116,7 +117,7 @@ static void test_control_psk() {
         psk2[i] = static_cast<uint8_t>(i + 1);
     }
 
-    auto reg = build_register(edge.id, edge.pk, std::nullopt);
+    auto reg = build_register(edge.id, edge.pk, std::nullopt, {});
     control_sign(edge, "PVPN-REG", kMsgRegister, zero, ts, psk.data(), reg);
     // PSK 匹配 => 放行
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, psk.data(),
@@ -125,7 +126,7 @@ static void test_control_psk() {
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, psk2.data(),
                           reg.data(), reg.size(), ts, ts_out) == CtrlAuth::PskMismatch);
     // 本端配了 PSK 但消息没门 => PskMissing
-    auto reg2 = build_register(edge.id, edge.pk, std::nullopt);
+    auto reg2 = build_register(edge.id, edge.pk, std::nullopt, {});
     control_sign(edge, "PVPN-REG", kMsgRegister, zero, ts, nullptr, reg2);
     assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, psk.data(),
                           reg2.data(), reg2.size(), ts, ts_out) == CtrlAuth::PskMissing);

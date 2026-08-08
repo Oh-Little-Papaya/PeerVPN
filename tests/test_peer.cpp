@@ -1,0 +1,125 @@
+// 改进 5+6 单元测试：打洞候选地址合并（去重/上限/置顶）与端口预测喷扫端口生成逻辑。
+
+#include <arpa/inet.h>
+#include <cassert>
+#include <cstdio>
+#include <set>
+
+#include "../src/peer.h"
+
+using namespace pvpn;
+
+static sockaddr_in test_addr(const char* ip, uint16_t port) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    assert(inet_pton(AF_INET, ip, &a.sin_addr) == 1);
+    return a;
+}
+
+static bool addr_eq(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
+}
+
+// 改进 6：候选地址合并——primary 置顶、去重、上限
+static void test_merge_candidate_addrs() {
+    auto pub = test_addr("203.0.113.5", 40000);
+    auto lan1 = test_addr("192.168.1.11", 40000);
+    auto lan2 = test_addr("192.168.2.11", 40000);
+
+    // 基本合并：primary 置顶，extra 按序追加
+    auto m = merge_candidate_addrs(pub, {lan1, lan2});
+    assert(m.size() == 3);
+    assert(addr_eq(m[0], pub));
+    assert(addr_eq(m[1], lan1));
+    assert(addr_eq(m[2], lan2));
+
+    // 去重：extra 与 primary 相同、extra 内部重复都只保留一份
+    m = merge_candidate_addrs(pub, {pub, lan1, lan1});
+    assert(m.size() == 2);
+    assert(addr_eq(m[0], pub));
+    assert(addr_eq(m[1], lan1));
+
+    // 无效地址（0.0.0.0）跳过
+    m = merge_candidate_addrs(pub, {test_addr("0.0.0.0", 40000), lan1});
+    assert(m.size() == 2);
+    assert(addr_eq(m[1], lan1));
+
+    // 上限：超出 kMaxCandidateAddrs 的候选被截断
+    std::vector<sockaddr_in> many;
+    for (size_t i = 0; i < kMaxCandidateAddrs + 5; i++)
+        many.push_back(test_addr("192.168.3.11", static_cast<uint16_t>(50000 + i)));
+    m = merge_candidate_addrs(pub, many);
+    assert(m.size() == kMaxCandidateAddrs);
+    assert(addr_eq(m[0], pub));
+
+    // 无 extra：只剩 primary
+    m = merge_candidate_addrs(pub, {});
+    assert(m.size() == 1);
+    assert(addr_eq(m[0], pub));
+}
+
+// 改进 5：喷扫端口生成——round 0 为 base 附近窗口，后续轮确定性伪随机
+static void test_spray_ports() {
+    // round 0：恰好 base±1..±32 共 64 个端口，不含 base 本身
+    auto r0 = spray_ports(40000, 0, 12345);
+    assert(r0.size() == kSprayPortsPerRound);
+    std::set<uint16_t> s0(r0.begin(), r0.end());
+    assert(s0.size() == r0.size());  // 无重复
+    assert(s0.count(40000) == 0);
+    for (uint32_t d = 1; d <= 32; d++) {
+        assert(s0.count(40000 + d) == 1);
+        assert(s0.count(40000 - d) == 1);
+    }
+
+    // round 0 边界：base 靠近下限时低端越界端口被跳过（不环绕、不产生保留端口）
+    // base=1025：低端仅 d=1（1024）合法，d>=2 的低端端口全部跳过；高端正常
+    auto r0b = spray_ports(1025, 0, 12345);
+    for (uint16_t p : r0b) assert(p >= 1024);
+    std::set<uint16_t> s0b(r0b.begin(), r0b.end());
+    assert(s0b.size() == r0b.size());
+    assert(s0b.count(1024) == 1);   // base-1，恰好还在合法段内
+    assert(s0b.count(1023) == 0);   // 越界，不得出现
+    assert(s0b.count(1026) == 1);   // base+1 正常
+
+    // 伪随机轮：确定性——同 (base, round, seed) 输出完全相同
+    auto r1a = spray_ports(40000, 1, 0xdeadbeef);
+    auto r1b = spray_ports(40000, 1, 0xdeadbeef);
+    assert(r1a == r1b);
+    assert(r1a.size() == kSprayPortsPerRound);
+    std::set<uint16_t> s1(r1a.begin(), r1a.end());
+    assert(s1.size() == r1a.size());  // 无重复
+    assert(s1.count(40000) == 0);     // 不含 base
+    for (uint16_t p : r1a) assert(p >= 1024);
+
+    // 不同 seed / 不同 round 输出不同（各 peer / 各轮喷不同端口段）
+    auto r1c = spray_ports(40000, 1, 0x12345678);
+    auto r2 = spray_ports(40000, 2, 0xdeadbeef);
+    assert(r1a != r1c);
+    assert(r1a != r2);
+}
+
+// 改进 6：find_by_addr 也匹配候选地址（识别"包来自已知 peer 而非第三方转发"）
+static void test_find_by_addr_candidates() {
+    PeerTable peers;
+    NodeId id{};
+    for (size_t i = 0; i < id.size(); i++) id[i] = static_cast<uint8_t>(0xa0 + i);
+    Ed25519Pk pk{};
+    auto pub = test_addr("203.0.113.9", 40000);
+    peers.upsert(id, 0x0a000002, pub, pk);
+    auto lan = test_addr("192.168.5.11", 40000);
+    peers.find_by_id(id)->cand_addrs = merge_candidate_addrs(pub, {lan});
+
+    assert(peers.find_by_addr(pub) != nullptr);  // 主地址
+    assert(peers.find_by_addr(lan) != nullptr);  // 候选地址
+    assert(peers.find_by_addr(test_addr("192.168.5.12", 40000)) == nullptr);
+    assert(peers.find_by_addr(test_addr("192.168.5.11", 40001)) == nullptr);
+}
+
+int main() {
+    test_merge_candidate_addrs();
+    test_spray_ports();
+    test_find_by_addr_candidates();
+    std::printf("all peer tests passed\n");
+    return 0;
+}

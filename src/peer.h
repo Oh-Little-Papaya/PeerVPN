@@ -30,6 +30,8 @@ struct PeerPath {
     std::chrono::steady_clock::time_point direct_verified{};  // 最近确认直连可用的时间
     std::chrono::steady_clock::time_point last_tx{};          // 最近向该 peer 直连发包的时间
     std::chrono::steady_clock::time_point relay_retry{};      // Relayed 状态下次重试打洞时间
+    uint32_t spray_round = 0;                                 // 已喷扫轮数（改进 5）
+    std::chrono::steady_clock::time_point last_spray{};       // 最近一轮喷扫时间
 };
 
 struct Peer {
@@ -40,6 +42,9 @@ struct Peer {
     std::chrono::steady_clock::time_point last_seen{};
     PeerSession session{};  // edge 侧使用；supernode 不建会话
     PeerPath path{};        // edge 侧打洞状态；supernode 不用
+    // 打洞候选地址（改进 6）：addr（supernode 观察到的映射地址）置顶 + edge 上报的
+    // 局域网地址等，去重限量（merge_candidate_addrs）。edge 打洞并行尝试；supernode 注册表同样记录
+    std::vector<sockaddr_in> cand_addrs;
 };
 
 class PeerTable {
@@ -71,5 +76,25 @@ private:
 // 改进 4：中继源端认证——src 必须已注册，且其注册 UDP 地址 == 包来源地址
 // （防伪造外层头部注入定向垃圾流量；supernode 中继转发前调用）
 bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_in& from);
+
+// 改进 6：候选地址数量上限（supernode 注册表与 edge 打洞共用）
+constexpr size_t kMaxCandidateAddrs = 8;
+
+// 候选地址合并（改进 6）：primary 置顶，随后并入 extra，按 (IP,port) 去重，截断到上限
+std::vector<sockaddr_in> merge_candidate_addrs(const sockaddr_in& primary,
+                                               const std::vector<sockaddr_in>& extra);
+
+// 改进 5：对称/受限 NAT 端口预测喷扫的参数与端口生成。
+// 思路：打洞期间本端源端口固定（同一 UDP socket，Linux MASQUERADE 下出向端口不变），
+// 向对端观察 IP 的一批预测端口发 PUNCH；对端任一喷扫包入向收到即锁定本端真实映射端口，
+// 回 PUNCH 到该地址即打通。规模受限（5 轮 × 64 端口），避免变成端口扫描器。
+constexpr uint32_t kSprayRounds = 5;        // 每轮打洞最多喷扫轮数
+constexpr size_t kSprayPortsPerRound = 64;  // 每轮喷扫端口数
+
+// 生成第 round 轮要喷扫的目的端口（base = 对端被观察到的映射端口）：
+// - round 0：base±1..±32（顺序/小步长分配型 NAT 改判的端口通常在观察端口附近，跳过越界值）；
+// - round >= 1：由 (seed, round) 确定性派生的伪随机端口 64 个（[1024,65535]，不含 base）。
+// 确定性输出便于单元测试复现；seed 调用方按 peer 取（如 node_id 前 4 字节）。
+std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed);
 
 } // namespace pvpn

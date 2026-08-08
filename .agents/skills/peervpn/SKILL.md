@@ -26,10 +26,10 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - `transport.*`：UDP socket + epoll 事件循环
 - `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp）
 - `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）、控制面签名 control_sign/verify（含 PSK 门）、supernode 公钥 TofuStore
-- `peer.*`：peer 表 + PathState 打洞状态
+- `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）
 - `routing.*`：距离矢量路由表
-- `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）
-- `supernode.*`：注册表（验签 + 可选 PSK 准入）、地址分配、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
+- `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）
+- `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
 - `log.h`：日志 + LogThrottle 限速
 
 ## 构建与测试
@@ -37,7 +37,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
 cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
-docker/run_tests.sh                   # 完整回归：干净构建+ctest+8 场景（约 5 分钟）
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+9 场景（约 6 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ```
@@ -53,12 +53,12 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 3. bookworm 的 `/lib`、`/lib64`、`/bin`、`/sbin` 是指向 `/usr/*` 的符号链接，COPY 路径必须映射到 `/usr/` 下。
 4. 宿主机是 Debian 10（glibc 2.28），其二进制跑在镜像新 glibc 上没问题，反向不行。
 5. docker 网络模拟 NAT：网关容器跑收集来的 iptables（nf_tables 后端，共享宿主内核）；建网时要关 docker 网桥自带 masquerade，否则二次 SNAT 污染打洞包源地址。
-6. **restricted-cone 双 Linux MASQUERADE 打洞有 conntrack 死锁**（先入向包占元组导致端口改判），test_m4 场景 A 用入向 DNAT 模拟 full-cone 保证确定性——这不是代码 bug。
-7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`。
+6. **restricted-cone 双 Linux MASQUERADE 打洞有 conntrack 死锁**（先入向包占元组导致端口伪随机改判，双方互打互相毒化喷扫通道），test_m4 场景 A 用入向 DNAT 模拟 full-cone 保证确定性——这不是代码 bug。M8 的喷扫只能打通顺序分配/小步长改判型 NAT（test_m8 用确定性改判 + DNAT 模拟宽松过滤验证），真·随机改判死锁仍靠中继兜底。
+7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`。**别用 `ip_local_port_range` 窄化端口范围**——ping 的 ICMP echo socket 也从该范围分配，唯一端口被 peervpn 占用会让 ping 直接 EAGAIN（m8 踩过）。
 
 ## 调试技巧
 
-- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）。
+- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`spray:`（端口预测喷扫轮次）、`learned peer ... candidates=N`（候选地址数）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）。
 - 判路径是否正确：数 supernode 的中继 DATA 数——直连/多跳场景应为 0。
 - 进容器看状态：`docker exec <c> ip -4 -o addr show dev pvpn0`、`ip rule`、`ip route show table 100`、conntrack 表查打洞映射。
 - 转发类日志已限速（LogThrottle，+N suppressed 是正常计数不是丢包）。
@@ -82,5 +82,5 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口无连通性自测；节点漫游靠 45s 心跳收敛。
-- 后续增强候选：毒化逆转、对称 NAT 端口预测、exit 连通性自测。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口无连通性自测；节点漫游靠 45s 心跳收敛；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
+- 后续增强候选：毒化逆转、exit 连通性自测。
