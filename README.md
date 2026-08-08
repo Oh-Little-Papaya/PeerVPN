@@ -1,6 +1,6 @@
 # PeerVPN
 
-一个教学/实验性质的 P2P VPN（L3，基于 TUN），参考 n2n / Tailscale 架构。
+一个 P2P VPN（L3，基于 TUN），参考 n2n / Tailscale 架构。
 C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 
 ## 功能特性

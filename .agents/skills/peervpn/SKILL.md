@@ -7,7 +7,7 @@ whenToUse: 在本仓库开发、调试、测试、部署或使用 PeerVPN 时（
 
 # PeerVPN 项目指南
 
-教学/实验性质的 P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一外部依赖 libsodium。设计文档 `docs/design.md`（已定稿，8 个关键决策见 §11），用法详见 `README.md`。
+P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一外部依赖 libsodium。设计文档 `docs/design.md`（已定稿，8 个关键决策见 §11），用法详见 `README.md`。
 
 ## 架构速览
 
