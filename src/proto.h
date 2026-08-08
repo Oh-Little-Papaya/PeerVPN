@@ -53,6 +53,7 @@ constexpr uint8_t kTagSignature = 9;   // 64B Ed25519 签名
 constexpr uint8_t kTagExitEntry = 10;  // 17B：出口节点 node_id(16B) + hops(1B)（宣告 0.0.0.0/0）
 constexpr uint8_t kTagAuthMac = 11;    // 32B HMAC-SHA256(psk, ...)，PSK 准入门（改进 3）
 constexpr uint8_t kTagPeerAddrs = 12;  // node_id(16B) + addr(6B)*n：peer 的额外候选地址（改进 6）
+constexpr uint8_t kTagPoolCidr = 13;   // 5B：地址池网段(4B 网络序) + 前缀长度(1B)，REGISTER_ACK 下发（改进 12）
 
 constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
 constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
@@ -129,13 +130,16 @@ std::vector<uint8_t> build_register(const NodeId& self, const Ed25519Pk& pk,
 bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519Pk& pk,
                     std::optional<uint32_t>& want_ip, std::vector<AddrCand>& local_addrs);
 
-// REGISTER_ACK：payload = VIRTUAL_IP + PUBKEY(supernode 长期公钥，TOFU 用) + PEER_ENTRY * n
-// [+ PEER_ADDRS * m（各 peer 的额外候选地址，改进 6）]
+// REGISTER_ACK：payload = VIRTUAL_IP + PUBKEY(supernode 长期公钥，TOFU 用)
+// + POOL_CIDR（地址池网段，改进 12；edge 据此配 TUN 前缀/策略路由/MASQUERADE）
+// + PEER_ENTRY * n [+ PEER_ADDRS * m（各 peer 的额外候选地址，改进 6）]
 // [+ AUTH_MAC + TIMESTAMP + SIGNATURE，由 control_sign 追加]
-std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
-                                        const std::vector<PeerInfo>& peers);
+// pool_net/pool_prefix 为主机序网段地址与前缀长度；parse 时未收到 POOL_CIDR（旧 supernode）
+// 则 pool_prefix 置 0，由调用方回退默认 /24
+std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk, uint32_t pool_net,
+                                        uint8_t pool_prefix, const std::vector<PeerInfo>& peers);
 bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed25519Pk& sn_pk,
-                        std::vector<PeerInfo>& peers);
+                        uint32_t& pool_net, uint8_t& pool_prefix, std::vector<PeerInfo>& peers);
 
 // PEER_QUERY：payload = NODE_ID 或 VIRTUAL_IP（二选一）
 std::vector<uint8_t> build_peer_query(const NodeId& id);

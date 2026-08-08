@@ -43,8 +43,8 @@ static void test_control_sign_roundtrip() {
     assert(parse_register(reg.data(), reg.size(), id2, pk2, want, addrs));
     assert(id2 == edge.id && pk2 == edge.pk);
 
-    // supernode -> edge：REGISTER_ACK
-    auto ack = build_register_ack(0x0a000003, sn.pk, {});
+    // supernode -> edge：REGISTER_ACK（改进 12 起携带地址池网段）
+    auto ack = build_register_ack(0x0a000003, sn.pk, 0x0a000000, 24, {});
     control_sign(sn, "PVPN-REGACK", kMsgRegisterAck, edge.id, ts, nullptr, ack);
     assert(control_verify("PVPN-REGACK", kMsgRegisterAck, edge.id, sn.id, sn.pk, nullptr,
                           ack.data(), ack.size(), ts, ts_out) == CtrlAuth::Ok);

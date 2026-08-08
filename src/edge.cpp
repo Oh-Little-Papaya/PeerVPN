@@ -183,8 +183,10 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
                                const sockaddr_in& from) {
     uint32_t vip;
     Ed25519Pk sn_pk{};
+    uint32_t pool_net = 0;
+    uint8_t pool_prefix = 0;  // 改进 12：supernode 下发的地址池网段；0 = 未下发（旧版本）
     std::vector<PeerInfo> peers;
-    if (!parse_register_ack(payload, len, vip, sn_pk, peers)) {
+    if (!parse_register_ack(payload, len, vip, sn_pk, pool_net, pool_prefix, peers)) {
         log(LogLevel::Warn, "malformed REGISTER_ACK, ignored");
         return;
     }
@@ -202,9 +204,28 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
 
     if (!vip_configured_) {
         my_vip_ = vip;
-        tun_config_addr(cfg_.tun_name, my_vip_, 24);
+        // 改进 12：网段以下发的地址池为准（须合法且包含分到的 vip）；否则回退 /24 兼容旧版本
+        if (pool_prefix >= 8 && pool_prefix <= 30) {
+            uint32_t mask = ~0u << (32 - pool_prefix);
+            if ((vip & mask) == pool_net) {
+                pool_net_ = pool_net;
+                pool_mask_ = mask;
+                pool_prefix_ = pool_prefix;
+            } else {
+                log(LogLevel::Warn, "pool %s/%u from %s does not contain vip %s, fallback to /24",
+                    ip_to_string(pool_net).c_str(), pool_prefix, addr_to_string(from).c_str(),
+                    ip_to_string(vip).c_str());
+            }
+        }
+        if (pool_net_ == 0) {  // 未下发或不一致：与 vip 同段的 /24（默认 10.0.0.0/24 兼容）
+            pool_mask_ = 0xffffff00u;
+            pool_net_ = my_vip_ & pool_mask_;
+            pool_prefix_ = 24;
+        }
+        tun_config_addr(cfg_.tun_name, my_vip_, pool_prefix_);
         vip_configured_ = true;
-        log(LogLevel::Info, "registered: vip=%s peers=%zu (via %s)", ip_to_string(my_vip_).c_str(),
+        log(LogLevel::Info, "registered: vip=%s vpn-net=%s/%d peers=%zu (via %s)",
+            ip_to_string(my_vip_).c_str(), ip_to_string(pool_net_).c_str(), pool_prefix_,
             peers.size(), addr_to_string(from).c_str());
         // M6：出口/用出口的节点在 TUN 配好后做一次性系统配置
         if (cfg_.exit_node) setup_exit_node();
@@ -217,12 +238,67 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
 
     // 刷新 peer 表（多个 supernode 的视图天然互补合并）
     for (const auto& p : peers) learn_peer(p);
+
+    // 改进 12 多 SN：该 ACK 下发的地址段若未被已知网段覆盖（来自其他 SN 的预划分段），
+    // 加进 TUN 路由——否则段外 peer 的 vip 不走隧道
+    if (vip_configured_ && pool_prefix >= 8 && pool_prefix <= 30)
+        learn_vpn_net(pool_net, pool_prefix, from);
+}
+
+// ---------- 改进 12：动态 VPN 网段 ----------
+
+bool Edge::covers_vpn_net(uint32_t net, int prefix) const {
+    // 主网段包含它（前缀不小于主网段且落在主网段内）
+    if (prefix >= pool_prefix_ && (net & pool_mask_) == pool_net_) return true;
+    for (const auto& n : extra_vpn_nets_)
+        if (n.net == net && n.prefix == prefix) return true;
+    return false;
+}
+
+void Edge::learn_vpn_net(uint32_t net, int prefix, const sockaddr_in& from) {
+    uint32_t mask = ~0u << (32 - prefix);
+    net &= mask;
+    if (covers_vpn_net(net, prefix)) return;
+    extra_vpn_nets_.push_back({net, prefix});
+    std::string cidr = ip_to_string(net) + "/" + std::to_string(prefix);
+    std::string cmd = "ip route replace " + cidr + " dev " + cfg_.tun_name;
+    if (std::system(cmd.c_str()) != 0)
+        log(LogLevel::Warn, "learn vpn net %s from %s: 'ip route replace' failed（需要 ip 命令）",
+            cidr.c_str(), addr_to_string(from).c_str());
+    else
+        log(LogLevel::Info, "learned vpn net %s from %s, routed via %s", cidr.c_str(),
+            addr_to_string(from).c_str(), cfg_.tun_name.c_str());
+    // 本节点是 exit：其他段来的出访流量也要 NAT
+    if (cfg_.exit_node && !ensure_masquerade(net, prefix))
+        log(LogLevel::Warn, "exit-node: MASQUERADE setup failed for learned net %s", cidr.c_str());
+}
+
+bool Edge::in_vpn_net(uint32_t ip) const {
+    if ((ip & pool_mask_) == pool_net_) return true;
+    for (const auto& n : extra_vpn_nets_)
+        if ((ip & (~0u << (32 - n.prefix))) == n.net) return true;
+    return false;
+}
+
+// 多 SN 段外 peer（来自本节点未注册的 SN 的地址段）：其 vip 不在任何已知网段，
+// connected/段路由都不覆盖，补 /32 TUN 路由否则回包被内核丢给默认路由
+void Edge::ensure_peer_route(uint32_t vip) {
+    if (!vip_configured_ || vip == 0 || in_vpn_net(vip)) return;
+    if (!peer_vip_routes_.insert(vip).second) return;  // 已加过（幂等）
+    std::string cmd = "ip route replace " + ip_to_string(vip) + "/32 dev " + cfg_.tun_name;
+    if (std::system(cmd.c_str()) != 0)
+        log(LogLevel::Warn, "add /32 route for peer vip %s failed（需要 ip 命令）",
+            ip_to_string(vip).c_str());
+    else
+        log(LogLevel::Info, "peer vip %s outside known vpn nets, /32 routed via %s",
+            ip_to_string(vip).c_str(), cfg_.tun_name.c_str());
 }
 
 // ---------- 发现：按需查询 + 打洞 ----------
 
 Peer* Edge::learn_peer(const PeerInfo& p) {
     if (p.node_id == identity_.id) return nullptr;
+    ensure_peer_route(p.vip);  // 改进 12 多 SN：段外 peer 补 /32 TUN 路由
     auto now = std::chrono::steady_clock::now();
     sockaddr_in addr = make_addr(p.ip, p.port);
     // 改进 6：打洞候选地址 = supernode 观察到的映射地址（置顶）+ 对端上报的局域网地址等
@@ -973,7 +1049,7 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
         uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
                        (static_cast<uint32_t>(plain[17]) << 16) |
                        (static_cast<uint32_t>(plain[18]) << 8) | plain[19];
-        if (dst != my_vip_ && ((dst ^ my_vip_) & 0xffffff00u) != 0) {
+        if (dst != my_vip_ && !in_vpn_net(dst)) {
             uint32_t src = (static_cast<uint32_t>(plain[12]) << 24) |
                            (static_cast<uint32_t>(plain[13]) << 16) |
                            (static_cast<uint32_t>(plain[14]) << 8) | plain[15];
@@ -1005,21 +1081,28 @@ void Edge::setup_exit_node() {
             throw std::runtime_error(
                 "exit-node: cannot enable ip_forward（容器请用 --sysctl net.ipv4.ip_forward=1）");
     }
-    // NAT：VPN 网段出访流量做 MASQUERADE。依赖系统 iptables 命令（M7+ 可考虑内置 netlink 实现）
-    uint32_t net = my_vip_ & 0xffffff00u;
-    std::string cidr = ip_to_string(net) + "/24";
+    // NAT：VPN 网段出访流量做 MASQUERADE。网段为 supernode 下发的地址池（改进 12，不再写死 /24）。
+    // 依赖系统 iptables 命令（M7+ 可考虑内置 netlink 实现）
+    if (!ensure_masquerade(pool_net_, pool_prefix_))
+        throw std::runtime_error("exit-node: iptables MASQUERADE setup failed（需要 iptables）");
+    log(LogLevel::Info, "exit node enabled: ip_forward=1, MASQUERADE src %s/%d",
+        ip_to_string(pool_net_).c_str(), pool_prefix_);
+}
+
+// 对指定 VPN 网段确保 MASQUERADE 规则存在（幂等：先 -C 检查再 -A 追加）。
+// 主网段在 setup_exit_node 调用；多 SN 时其余段由 learn_vpn_net 补充（改进 12）
+bool Edge::ensure_masquerade(uint32_t net, int prefix) {
+    std::string cidr = ip_to_string(net) + "/" + std::to_string(prefix);
     std::string check = "iptables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
     std::string add = "iptables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
-    if (std::system(check.c_str()) != 0 && std::system(add.c_str()) != 0)
-        throw std::runtime_error("exit-node: iptables MASQUERADE setup failed（需要 iptables）");
-    log(LogLevel::Info, "exit node enabled: ip_forward=1, MASQUERADE src %s", cidr.c_str());
+    return std::system(check.c_str()) == 0 || std::system(add.c_str()) == 0;
 }
 
 void Edge::setup_exit_client() {
     // 策略路由：peervpn 自身 UDP 打了 SO_MARK 走主表（防回环进隧道）；
     // 其余目的不在 VPN 网段的流量进表 100，默认路由指向 TUN。
-    uint32_t net = my_vip_ & 0xffffff00u;
-    std::string cidr = ip_to_string(net) + "/24";
+    // VPN 网段为 supernode 下发的地址池（改进 12，不再写死 /24）
+    std::string cidr = ip_to_string(pool_net_) + "/" + std::to_string(pool_prefix_);
     std::string cmd1 = "ip rule add fwmark 0x70 priority 100 2>/dev/null";
     std::string cmd2 = "ip rule add not to " + cidr + " lookup " + std::to_string(kExitTable) +
                        " priority 200 2>/dev/null";
@@ -1266,9 +1349,8 @@ void Edge::on_tun() {
 
         Peer* peer = peers_.find_by_vip(dst_vip);
         if (peer == nullptr) {
-            // 与自身同 /24 视为 VPN 网段内部：未知地址向 supernode 查询
-            bool vpn_internal = ((dst_vip ^ my_vip_) & 0xffffff00u) == 0;
-            if (vpn_internal) {
+            // 目的在 VPN 网段内（supernode 下发的地址池，改进 12）：未知地址向 supernode 查询
+            if (in_vpn_net(dst_vip)) {
                 query_peer(dst_vip);
                 continue;
             }

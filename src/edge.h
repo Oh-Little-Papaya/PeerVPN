@@ -59,6 +59,8 @@ private:
     void check_roaming();
     // 出口节点
     void setup_exit_node();    // --exit-node：ip_forward + MASQUERADE
+    // 对指定网段确保 POSTROUTING MASQUERADE 规则存在；返回是否成功
+    bool ensure_masquerade(uint32_t net, int prefix);
     void setup_exit_client();  // --use-exit：策略路由
     void select_exit();        // 自动出口选择
     void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
@@ -116,6 +118,27 @@ private:
     size_t sn_cur_ = 0;
     uint32_t my_vip_ = 0;        // 主机字节序；0 表示尚未分配
     bool vip_configured_ = false;
+    // 改进 12：VPN 网段以 supernode 在 REGISTER_ACK 下发的地址池为准（POOL_CIDR TLV）；
+    // 旧 supernode 未下发时回退与 vip 同段的 /24（默认 10.0.0.0/24 兼容）
+    uint32_t pool_net_ = 0;              // 网段地址（主机序，已掩码），0 = 未学习到
+    uint32_t pool_mask_ = 0xffffff00u;   // 网段掩码（主机序）
+    int pool_prefix_ = 24;               // 网段前缀长度
+    // 改进 12 多 SN：其余 SN 下发的地址段（各自预划分不重叠）。段外 peer 的 vip 不在本段
+    // connected 路由里，须显式加 TUN 路由，否则内核把包丢给默认路由而不进隧道
+    struct VpnNet {
+        uint32_t net;   // 主机序，已掩码
+        int prefix;
+    };
+    std::vector<VpnNet> extra_vpn_nets_;
+    // 网段是否已被主网段或附加段覆盖
+    bool covers_vpn_net(uint32_t net, int prefix) const;
+    // 学习其他 SN 的地址段：加 TUN 路由（exit 节点顺带补 MASQUERADE），幂等
+    void learn_vpn_net(uint32_t net, int prefix, const sockaddr_in& from);
+    // peer 的 vip 不在任何已知 VPN 网段（来自本节点未注册的 SN 段）时补 /32 TUN 路由，幂等
+    void ensure_peer_route(uint32_t vip);
+    std::set<uint32_t> peer_vip_routes_;  // 已补 /32 路由的段外 peer vip
+    // 目的 IP 是否在本 VPN 网段内（主机序；主网段 + 全部附加段）
+    bool in_vpn_net(uint32_t ip) const;
     std::map<uint32_t, std::chrono::steady_clock::time_point> last_query_;  // vip 查询限速
     std::optional<TofuStore> tofu_;                    // supernode 公钥 TOFU（改进 3）
     std::chrono::steady_clock::time_point started_{};  // 启动时间（注册无应答告警用）

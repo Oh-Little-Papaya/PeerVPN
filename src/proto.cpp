@@ -161,11 +161,17 @@ bool parse_register(const uint8_t* payload, size_t len, NodeId& node_id, Ed25519
 
 // ---------- REGISTER_ACK ----------
 
-std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
-                                        const std::vector<PeerInfo>& peers) {
+std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk, uint32_t pool_net,
+                                        uint8_t pool_prefix, const std::vector<PeerInfo>& peers) {
     TlvWriter w;
     w.put_u32(kTagVirtualIp, vip);
     w.put(kTagPubkey, sn_pk.data(), static_cast<uint16_t>(sn_pk.size()));
+    // 改进 12：下发地址池网段（edge 以 supernode 的 --pool 为网段唯一事实来源）
+    uint8_t cidr[5];
+    uint32_t be_net = htonl(pool_net);
+    std::memcpy(cidr, &be_net, 4);
+    cidr[4] = pool_prefix;
+    w.put(kTagPoolCidr, cidr, 5);
     for (const auto& p : peers) w.put_peer_entry(p);
     for (const auto& p : peers)  // 改进 6：附加候选地址（主地址已在 PEER_ENTRY 里）
         if (!p.addrs.empty()) w.put_peer_addrs(p.node_id, p.addrs);
@@ -173,8 +179,10 @@ std::vector<uint8_t> build_register_ack(uint32_t vip, const Ed25519Pk& sn_pk,
 }
 
 bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed25519Pk& sn_pk,
-                        std::vector<PeerInfo>& peers) {
+                        uint32_t& pool_net, uint8_t& pool_prefix, std::vector<PeerInfo>& peers) {
     bool got_vip = false, got_pk = false;
+    pool_net = 0;
+    pool_prefix = 0;  // 未收到 POOL_CIDR（旧 supernode）时由调用方回退 /24
     peers.clear();
     TlvReader r(payload, len);
     uint8_t tag;
@@ -189,6 +197,11 @@ bool parse_register_ack(const uint8_t* payload, size_t len, uint32_t& vip, Ed255
         } else if (tag == kTagPubkey && vlen == 32) {
             std::memcpy(sn_pk.data(), value, 32);
             got_pk = true;
+        } else if (tag == kTagPoolCidr && vlen == 5) {
+            uint32_t be;
+            std::memcpy(&be, value, 4);
+            pool_net = ntohl(be);
+            pool_prefix = value[4];
         } else if (tag == kTagPeerEntry && vlen == 58) {
             PeerInfo p;
             std::memcpy(p.node_id.data(), value, 16);

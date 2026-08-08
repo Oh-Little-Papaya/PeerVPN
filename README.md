@@ -5,7 +5,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 
 ## 功能特性
 
-- **虚拟 IP 统一分配**：supernode 持有地址池，edge 注册时分配并持久化绑定（节点 ID → IP）。
+- **虚拟 IP 统一分配**：supernode 持有地址池（`--pool`，VPN 网段唯一事实来源，随 REGISTER_ACK 下发，edge 据此配 TUN 前缀/策略路由/MASQUERADE），edge 注册时分配；**node ID → IP 绑定持久化在 `<data-dir>/bindings`**（每次分配原子重写，supernode 重启不丢，新节点拿不到已绑定的 IP）。
 - **节点身份**：每个节点一对长期 Ed25519 密钥（持久化在 data-dir），节点 ID = SHA-256(公钥) 前 16 字节；supernode 校验公钥哈希防冒名注册。
 - **端到端加密**：X25519 临时密钥握手 + Ed25519 签名双向认证，HKDF 导出双向会话密钥；DATA 用 ChaCha20-Poly1305 AEAD 加密，外层头部作为 AAD，滑动窗口防重放；定期 rekey（120s，平滑切换：旧接收密钥保留 15s 宽限期解密在途包；INIT 带签名时间戳，旧 INIT 重放不会重置会话）。中间节点（relay / 多跳转发者）看不到明文。
 - **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；**多候选地址并行打洞**（edge 注册上报局域网地址，supernode 下发每节点最多 8 个候选，同网段直接局域网直连）；**端口预测喷扫**（打洞期间固定源端口，向对端观察端口 ±32 窗口 + 伪随机端口段限量喷扫，缓解端口被改判的受限/顺序分配型 NAT）；打洞失败自动回退 supernode 中继，打通自动切回直连。
@@ -30,7 +30,8 @@ ctest --test-dir build   # 单元测试（协议编解码 / 加密握手 / 路�
 ## 快速上手
 
 ```bash
-# 1. supernode（公网机器）：监听 9000，地址池 10.0.0.0/24
+# 1. supernode（公网机器）：监听 9000，地址池 10.0.0.0/24（整个 VPN 网段以它为准，可换成
+#    其他私网段如 10.99.0.0/16；绑定持久化在 <data-dir>/bindings，重启不丢）
 peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
 
 # 2. 普通节点（可配多个 supernode 容灾）
@@ -58,7 +59,7 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
 ```bash
-docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 11 个 docker 场景
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 13 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
 docker/run_tests.sh m5 m6           # 只跑指定场景
 docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
@@ -78,7 +79,7 @@ docker/run_tests.sh --list          # 列出所有测试名
 unit           PASS   35s
 m1             PASS   41s
 ...
-总计: 12  通过: 12  失败: 0
+总计: 14  通过: 14  失败: 0
 ALL TESTS PASSED
 ```
 
@@ -86,7 +87,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 |
+| `unit` | ctest：协议编解码 / 加密握手与 AEAD / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 绑定持久化与地址分配 |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP）；**同网段直连走局域网候选地址**（日志断言） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |
@@ -98,12 +99,14 @@ ALL TESTS PASSED
 | `m8` | 端口预测喷扫打洞：确定性端口改判 NAT（观察端口 +30）下普通打洞必失败，喷扫命中改判端口打通并锁定直连 |
 | `m9` | 节点漫游快速收敛：edge 容器换 IP（network disconnect/connect）后 <15s 恢复 ping（漫游检测日志 + SN 地址推送 + 对端地址切换断言） |
 | `m10` | 出口连通性自测：断开 exit 的"外网"后探测失败、主动撤回宣告（A 侧出口消失、ping 失败）；恢复后重新宣告、A 重新选中 |
+| `m11` | VPN 网段可配置（改进 12）：`--pool 10.99.0.0/16` 下断言 TUN 前缀、ip rule、MASQUERADE 均为下发网段，直连 ping + 出口出访跑通 |
+| `m12` | supernode 绑定持久化（改进 13）：重启 SN 容器后绑定保留（新 edge 拿不到已绑定 IP），edge 重启拿回同一 vip |
 
 ## 已知限制
 
-- **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由场景）。
+- **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由/多 supernode 分段场景）。
 - 路由协议是距离矢量：已有毒化逆转 + 触发更新加速收敛，但故障检测本身仍靠 45s 心跳超时（检测到后传播收敛为秒级）。
 - restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包抢占 conntrack 元组导致 NAT 把出向端口伪随机改判，双方目标端口永远错位）；已实现端口预测喷扫（观察端口 ±32 窗口 + 伪随机段，与普通打洞并行），可打通**顺序分配/小步长改判**型 NAT（docker m8 端到端验证），但伪随机改判 + 元组互抢的真·死锁场景 ±N 窗口无法稳定覆盖，仍靠同时打洞 + 中继兜底；真·对称 NAT 环境未做端到端验证（docker 的 Linux NAT 模拟不了）。
-- supernode 的 IP 绑定只在内存，重启丢失（edge 靠 WANT_IP 续回）；supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
+- supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

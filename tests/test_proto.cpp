@@ -102,14 +102,21 @@ static void test_register_ack_roundtrip() {
     peers.push_back(a);
     peers.push_back(b);
 
-    auto payload = build_register_ack(vip, sn_pk, peers);
+    // 改进 12：ACK 携带地址池网段（非默认网段 + 非 /24 前缀）
+    uint32_t pool_net;
+    assert(ip_from_string("10.99.0.0", pool_net));
+    auto payload = build_register_ack(vip, sn_pk, pool_net, 16, peers);
 
     uint32_t vip2 = 0;
     Ed25519Pk sn_pk2{};
+    uint32_t pool_net2 = 0;
+    uint8_t pool_prefix2 = 0;
     std::vector<PeerInfo> peers2;
-    assert(parse_register_ack(payload.data(), payload.size(), vip2, sn_pk2, peers2));
+    assert(parse_register_ack(payload.data(), payload.size(), vip2, sn_pk2, pool_net2,
+                              pool_prefix2, peers2));
     assert(vip2 == vip);
     assert(sn_pk2 == sn_pk);
+    assert(pool_net2 == pool_net && pool_prefix2 == 16);  // 网段随 ACK 往返
     assert(peers2.size() == 2);
     assert(peers2[0].node_id == a.node_id && peers2[0].vip == a.vip && peers2[0].ip == a.ip &&
            peers2[0].port == a.port && peers2[0].pk == a.pk);

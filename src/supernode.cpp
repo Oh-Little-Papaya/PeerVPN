@@ -38,14 +38,19 @@ PeerInfo peer_to_info(const Peer& p) {
 } // namespace
 
 Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
-    // 解析地址池 "10.0.0.0/24"
+    // 解析地址池（如 "10.0.0.0/24"），它是 VPN 网段的唯一事实来源（改进 12：随 REGISTER_ACK 下发）
     auto slash = cfg.pool.find('/');
     if (slash == std::string::npos)
         throw std::invalid_argument("invalid pool (expect CIDR): " + cfg.pool);
     uint32_t base;
     if (!ip_from_string(cfg.pool.substr(0, slash), base))
         throw std::invalid_argument("invalid pool ip: " + cfg.pool);
-    int prefix = std::stoi(cfg.pool.substr(slash + 1));
+    int prefix = -1;
+    try {
+        prefix = std::stoi(cfg.pool.substr(slash + 1));
+    } catch (const std::exception&) {
+        throw std::invalid_argument("invalid pool prefix (expect 8..30): " + cfg.pool);
+    }
     if (prefix < 8 || prefix > 30)
         throw std::invalid_argument("pool prefix must be 8..30: " + cfg.pool);
     prefix_len_ = prefix;
@@ -54,52 +59,31 @@ Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
     pool_base_ = base & mask;
     pool_last_ = pool_base_ + ((1u << host_bits) - 1) - 1;  // 去掉广播地址
     self_vip_ = pool_base_ + 1;                             // supernode 占第一个地址
+    // 非私网地址池只警告不拒绝（RFC1918 + CGNAT 之外多半是配错）
+    bool is_private = (pool_base_ & 0xff000000u) == 0x0a000000u ||    // 10.0.0.0/8
+                      (pool_base_ & 0xfff00000u) == 0xac100000u ||    // 172.16.0.0/12
+                      (pool_base_ & 0xffff0000u) == 0xc0a80000u ||    // 192.168.0.0/16
+                      (pool_base_ & 0xffc00000u) == 0x64400000u;      // 100.64.0.0/10
+    if (!is_private)
+        log(LogLevel::Warn, "pool %s is not a private network (RFC1918/CGNAT), sure?",
+            cfg.pool.c_str());
+    bindings_path_ = cfg_.data_dir + "/bindings";  // 改进 13：绑定表持久化文件
 }
 
+// 地址分配策略在 binding.cpp（改进 13 起单测可覆盖）；这里只负责分配变化后的持久化
 uint32_t Supernode::allocate_vip(const NodeId& id, std::optional<uint32_t> want) {
-    auto in_pool = [&](uint32_t ip) { return ip >= pool_base_ + 1 && ip <= pool_last_; };
-    auto it = bindings_.find(id);
-    if (it != bindings_.end()) {
-        // 多 SN（M7）：edge 带来的 IP 不在本池 => 是经其他 SN 分配的权威地址，更新记录
-        if (want.has_value() && !in_pool(*want) && it->second != *want) {
-            log(LogLevel::Info, "record binding update: node=%s vip %s -> %s (allocated elsewhere)",
-                node_id_hex(id).c_str(), ip_to_string(it->second).c_str(),
-                ip_to_string(*want).c_str());
-            it->second = *want;
-        }
-        return it->second;
-    }
-
-    auto used = [&](uint32_t ip) {
-        if (ip == self_vip_) return true;
-        for (const auto& [nid, vip] : bindings_) {
-            (void)nid;
-            if (vip == ip) return true;
-        }
-        return false;
-    };
-
-    // 多 supernode（M7，design §4.1）：want_ip 不在本池说明本节点不是分配 SN，
-    // 只记录绑定、不分配（地址段预划分不重叠，记录哪台 SN 的段都行）
-    if (want.has_value() && !in_pool(*want)) {
-        bindings_[id] = *want;
-        log(LogLevel::Info, "record binding: node=%s vip=%s (allocated elsewhere)",
-            node_id_hex(id).c_str(), ip_to_string(*want).c_str());
-        return *want;
-    }
-    // edge 想续用旧 IP：在池内且空闲则满足
-    if (want.has_value() && in_pool(*want) && !used(*want)) {
-        bindings_[id] = *want;
-        return *want;
-    }
-    // 顺序扫描找第一个空闲地址
-    for (uint32_t ip = pool_base_ + 1; ip <= pool_last_; ip++) {
-        if (!used(ip)) {
-            bindings_[id] = ip;
-            return ip;
+    bool changed = false;
+    uint32_t vip = pvpn::allocate_vip(bindings_, pool_base_, pool_last_, self_vip_, id, want,
+                                      changed);
+    if (changed) {
+        try {
+            bindings_save(bindings_path_, bindings_);
+        } catch (const std::exception& e) {
+            // 持久化失败不影响本次分配（重启后该绑定丢失，退化为旧行为），但必须有日志
+            log(LogLevel::Error, "persist bindings failed: %s", e.what());
         }
     }
-    throw std::runtime_error("address pool exhausted");
+    return vip;
 }
 
 void Supernode::on_udp() {
@@ -173,11 +157,13 @@ void Supernode::on_udp() {
                 addr_to_string(from).c_str(),
                 peers_.find_by_id(node_id)->cand_addrs.size(), peers_.size());
 
-        // REGISTER_ACK：分配的虚拟 IP + supernode 公钥（TOFU 用）+ 当前全部已知 peer 列表，
-        // 由 supernode 签名（改进 3，edge 验签防伪造/篡改）
+        // REGISTER_ACK：分配的虚拟 IP + supernode 公钥（TOFU 用）+ 地址池网段（改进 12）
+        // + 当前全部已知 peer 列表，由 supernode 签名（改进 3，edge 验签防伪造/篡改）
         std::vector<PeerInfo> infos;
         for (const auto& p : peers_.list()) infos.push_back(peer_to_info(p));
-        auto ack_payload = build_register_ack(vip, identity_.pk, infos);
+        auto ack_payload =
+            build_register_ack(vip, identity_.pk, pool_base_,
+                               static_cast<uint8_t>(prefix_len_), infos);
         control_sign(identity_, "PVPN-REGACK", kMsgRegisterAck, node_id, now_unix(), nullptr,
                      ack_payload);
         Header ah;
@@ -324,6 +310,7 @@ void Supernode::on_tick() {
 
 int Supernode::run() {
     identity_ = load_or_create_identity(cfg_.data_dir);
+    bindings_load(bindings_path_, bindings_);  // 改进 13：恢复重启前的地址绑定（不存在则空表）
     sockaddr_in listen_addr{};
     if (!parse_addr(cfg_.listen, listen_addr))
         throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);

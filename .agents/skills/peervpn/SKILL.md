@@ -29,7 +29,8 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）
 - `routing.*`：距离矢量路由表
 - `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）
-- `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
+- `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配（`--pool` 为 VPN 网段唯一事实来源，REGISTER_ACK 经 POOL_CIDR TLV 下发；node_id→vip 绑定持久化在 `<data-dir>/bindings`，原子重写、启动加载）、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
+- `binding.*`：supernode 绑定表持久化（保存/加载/原子重写）与地址分配策略（改进 13，单测 tests/test_binding.cpp）
 - `log.h`：日志 + LogThrottle 限速
 
 ## 构建与测试
@@ -37,7 +38,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
 cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
-docker/run_tests.sh                   # 完整回归：干净构建+ctest+9 场景（约 6 分钟）
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+13 场景（约 8 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ```
@@ -75,13 +76,13 @@ peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自�
 ```
 
 - 多 supernode 容灾：`--supernode` 重复指定，**各 SN 地址段必须预划分不重叠**（如 /25 各半）；edge 的 IP 由第一个响应的 SN 分配，WANT_IP 让其余 SN 记录同一绑定。
-- edge 重启拿回同一虚拟 IP（identity.key + WANT_IP）；删 data-dir 等于换新身份。
+- edge 重启拿回同一虚拟 IP（identity.key + WANT_IP + SN 侧 `<data-dir>/bindings` 持久化绑定）；删 data-dir 等于换新身份。VPN 网段以 supernode `--pool` 为准（REGISTER_ACK 下发，edge 无需配置）。
 - 生产节点需要系统 `ip`/`iptables` 命令（出口/策略路由场景）。
 
 ## 开发约定与已知限制
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；SN 绑定不持久化；supernode 公钥 TOFU 首信风险；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥 TOFU 首信风险；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）。
 - docker 出口场景（m6/m7_failover/m10）必须给 exit 容器传 `--exit-probe 203.0.113.1`（默认探测目标在测试拓扑不可达，不传则 exit 永不宣告）。
 - 后续增强候选：子网路由、exit 多探测点表决。

@@ -73,11 +73,11 @@
 
 **虚拟 IP 由 supernode 统一分配**（已确定）：
 
-1. Supernode 配置一个地址池（如 `10.0.0.0/24`），自身占用池内第一个地址。
+1. Supernode 配置一个地址池（如 `10.0.0.0/24`），自身占用池内第一个地址。**地址池是 VPN 网段的唯一事实来源（已实现，改进 12）**：池网段随 `REGISTER_ACK` 下发（POOL_CIDR TLV，tag 13），edge 据此配置 TUN 地址前缀、use-exit 策略路由的 `not to <网段>` 规则与 exit 节点 MASQUERADE 源网段，全链路不再有写死的网段；旧 supernode 未下发时 edge 回退与 vip 同段的 /24（默认 `10.0.0.0/24` 兼容）。池前缀合法性在 supernode 启动时校验（限 /8~/30，非私网地址只警告不拒绝）。
 2. Edge 首次启动时只持有长期密钥对（节点 ID），向 supernode 发送 `REGISTER`（不含虚拟 IP，或携带"希望续用的旧 IP"）。
-3. Supernode 为节点 ID 分配池内空闲 IP，**持久化 `节点 ID -> 虚拟 IP` 映射**（v1 用本地文件即可），同一节点重启后拿回相同 IP；不同节点不会分到相同 IP。
-4. `REGISTER_ACK` 返回分配结果，edge 拿到后才配置 TUN 并上线。IP 与节点 ID 绑定，其他节点可据此校验"这个虚拟 IP 确实属于这个公钥"，防止冒用。
-5. 多 supernode 场景（**已确定：预划分不重叠地址段**）：部署时给每个 supernode 配置互不重叠的地址池段（如 SN1 用 `10.0.0.0/25`、SN2 用 `10.0.0.128/25`）。每个 edge 指定一个"分配 supernode"（默认 supernode 列表第一个），首次注册向它申请 IP；之后向所有 supernode 注册时都携带已分配的 IP，其余 supernode 只记录、不分配。地址段不重叠从配置上保证不同 supernode 的分配互不冲突，supernode 之间无需任何状态同步协议。
+3. Supernode 为节点 ID 分配池内空闲 IP，**持久化 `节点 ID -> 虚拟 IP` 映射**（已实现，改进 13）：`<data-dir>/bindings` 文本文件（每行 `node_id_hex vip`），每次分配变化后原子重写（写临时文件再 rename），启动时加载；已持久化的绑定是分配权威——同一节点重启拿回相同 IP，WANT_IP 与已有绑定冲突时以绑定为准，新节点拿不到已被绑定的 IP。
+4. `REGISTER_ACK` 返回分配结果与池网段，edge 拿到后才配置 TUN 并上线。IP 与节点 ID 绑定，其他节点可据此校验"这个虚拟 IP 确实属于这个公钥"，防止冒用。
+5. 多 supernode 场景（**已确定：预划分不重叠地址段**）：部署时给每个 supernode 配置互不重叠的地址池段（如 SN1 用 `10.0.0.0/25`、SN2 用 `10.0.0.128/25`）。每个 edge 指定一个"分配 supernode"（默认 supernode 列表第一个），首次注册向它申请 IP；之后向所有 supernode 注册时都携带已分配的 IP，其余 supernode 只记录、不分配。地址段不重叠从配置上保证不同 supernode 的分配互不冲突，supernode 之间无需任何状态同步协议。网段路由（改进 12）：edge 以分配 SN 下发的段为本网段配 TUN 前缀，从其余 SN 的 ACK 学到的段逐个加 TUN 路由（`ip route replace <段> dev tun`）；仍不在任何已知段的 peer vip（来自本节点未注册的 SN）按 /32 补 TUN 路由——否则段外地址会被内核丢给默认路由而不进隧道。
 
 **发现流程**：
 
@@ -155,7 +155,7 @@
 
 | 类型 | 方向 | 说明 |
 |---|---|---|
-| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、长期公钥、希望续用的虚拟 IP、本机局域网候选地址（ADDR * n）；REGISTER 由 edge 签名（+时间戳，可选 PSK 的 AUTH_MAC），REGISTER_ACK 由 supernode 签名并带其公钥（edge TOFU）+ 各 peer 的候选地址（PEER_ADDRS） |
+| REGISTER / REGISTER_ACK | edge -> supernode | 注册 + keepalive，携带节点 ID、长期公钥、希望续用的虚拟 IP、本机局域网候选地址（ADDR * n）；REGISTER 由 edge 签名（+时间戳，可选 PSK 的 AUTH_MAC），REGISTER_ACK 由 supernode 签名并带其公钥（edge TOFU）+ 地址池网段（POOL_CIDR，改进 12）+ 各 peer 的候选地址（PEER_ADDRS） |
 | PEER_QUERY / PEER_INFO | edge <-> supernode | 查询某节点地址（PEER_QUERY 由已注册 edge 签名）；supernode 签名应答，也可主动推送（打洞协助） |
 | PUNCH | edge <-> edge | NAT 打洞包 |
 | HANDSHAKE_INIT / RESP | edge <-> edge（可多跳路由） | 端到端会话握手（临时 X25519 公钥 + 发起方时间戳 + 长期密钥签名） |
@@ -165,6 +165,8 @@
 控制消息签名相关 TLV（改进 3）：TIMESTAMP（tag 8，控制面为 4B unix 秒 BE；ROUTE_UPDATE 为 8B 墙钟毫秒 BE，改进 9）、SIGNATURE（tag 9，64B Ed25519）、AUTH_MAC（tag 11，32B HMAC-SHA256，仅配 PSK 时）；签名/HMAC 覆盖 `msg_type || dst || src || timestamp || 其余全部 TLV 原文`，由 `control_sign` / `control_verify`（crypto.*）统一处理。
 
 多候选地址相关 TLV（改进 5/6）：ADDR（tag 3，6B IPv4+port，REGISTER 中重复出现，edge 上报的本机局域网地址）、PEER_ADDRS（tag 12，`node_id(16B) + addr(6B)*n`，REGISTER_ACK / PEER_INFO 中每 peer 的额外候选地址；主地址仍在 PEER_ENTRY 里）。候选地址在 supernode 侧去重、上限 8 个（观察地址置顶），见 §4.2。
+
+网段下发相关 TLV（改进 12）：POOL_CIDR（tag 13，5B = 网段地址 4B 网络序 + 前缀长度 1B），仅出现在 REGISTER_ACK；edge 未收到时回退与 vip 同段的 /24（向后兼容）。
 
 数据消息：
 
@@ -252,6 +254,9 @@ PeerVPN/
 - **M10 出口强化**：出口连通性自测 + 出口/路由多路径记录。✅ 已完成
   - 出口连通性自测（改进 10）：exit node 每 10s 向 `--exit-probe`（默认 114.114.114.114）发非阻塞 TCP connect（53 端口），连续 2 次失败停止宣告（ROUTE_UPDATE 以 hops=16 主动撤回并经持有窗口传播），恢复即重新宣告（见 §5）。docker m10：断开 exit 的"外网"后 A 的出口宣告在触发更新内消失、恢复后重新选中。
   - 出口/路由多路径记录（改进 11）：出口候选按 origin 分通告者记录跳数取最优；路由表同一目的保留各下一跳记录，最优消失（撤回/过期/下一跳失联）次优自动回填，不可达通告只影响经该通告者的记录（见 §3.1）。单元测试覆盖多路径取值与回填；docker m6/m7_failover 回归出口选择。
+- **M11 网段与绑定**：VPN 网段可配置 + supernode 绑定持久化。✅ 已完成
+  - VPN 网段可配置（改进 12）：supernode `--pool` 是网段唯一事实来源，REGISTER_ACK 新增 POOL_CIDR TLV 下发池网段；edge 据此配 TUN 前缀、use-exit 策略路由（`ip rule not to <网段>`）与 exit 节点 MASQUERADE 源网段，消除写死的 `10.0.0.0/24`；旧 supernode 未下发时回退 /24 兼容。池校验限 /8~/30，非私网只警告。docker m11：`--pool 10.99.0.0/16` 下断言 TUN 前缀、ip rule、MASQUERADE 均为新网段并跑通直连 ping + 出口。
+  - 绑定持久化（改进 13）：supernode 的 node_id->vip 绑定持久化到 `<data-dir>/bindings`（文本，每行 `node_id_hex vip`；每次分配变化后写临时文件原子 rename；启动时加载）。持久化绑定是分配权威：WANT_IP 冲突以绑定为准，新节点拿不到已被绑定的 IP；多 SN 各自只持久化自己的表，语义不变。单元测试 tests/test_binding.cpp 覆盖保存/加载/冲突/池满；docker m12：重启 supernode 容器后绑定保留。
 
 每个里程碑都保持可运行、可演示。
 

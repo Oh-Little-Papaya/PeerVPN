@@ -33,6 +33,7 @@ add_executable(peervpn
     src/edge.cpp
     src/peer.cpp
     src/routing.cpp
+    src/binding.cpp
 )
 target_include_directories(peervpn PRIVATE ${SODIUM_INCLUDE_DIR})
 target_link_libraries(peervpn PRIVATE ${SODIUM_LIBRARY})
@@ -75,9 +76,17 @@ add_executable(test_peer
 )
 target_include_directories(test_peer PRIVATE ${SODIUM_INCLUDE_DIR})
 
+add_executable(test_binding
+    tests/test_binding.cpp
+    src/binding.cpp
+    src/proto.cpp
+)
+target_include_directories(test_binding PRIVATE ${SODIUM_INCLUDE_DIR})
+
 enable_testing()
 add_test(NAME proto COMMAND test_proto)
 add_test(NAME crypto COMMAND test_crypto)
 add_test(NAME routing COMMAND test_routing)
 add_test(NAME ctrlsec COMMAND test_ctrlsec)
 add_test(NAME peer COMMAND test_peer)
+add_test(NAME binding COMMAND test_binding)
