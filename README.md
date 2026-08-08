@@ -86,7 +86,7 @@ docker/run_tests.sh --list          # 列出所有测试名
 unit           PASS   35s
 m1             PASS   41s
 ...
-总计: 14  通过: 14  失败: 0
+总计: 16  通过: 16  失败: 0
 ALL TESTS PASSED
 ```
 
