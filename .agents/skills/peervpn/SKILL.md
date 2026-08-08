@@ -1,0 +1,85 @@
+---
+name: peervpn
+description: PeerVPN 项目的关键信息——架构、代码地图、构建测试、docker 测试环境的坑、调试技巧、使用方法和已知限制
+type: prompt
+whenToUse: 在本仓库开发、调试、测试、部署或使用 PeerVPN 时（改代码、跑测试、排查打洞/路由/出口问题、部署节点等任何场景）
+---
+
+# PeerVPN 项目指南
+
+教学/实验性质的 P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一外部依赖 libsodium。设计文档 `docs/design.md`（已定稿，8 个关键决策见 §11），用法详见 `README.md`。
+
+## 架构速览
+
+- 单一二进制 `peervpn`，两种角色：`supernode`（公网，注册中心+地址分配+打洞协助+中继兜底）和 `edge`（普通节点，TUN + 虚拟 IP）。
+- 身份：长期 Ed25519 密钥持久化在 `<data-dir>/identity.key`；node_id = SHA-256(公钥) 前 16B，同时充当 overlay 转发地址。
+- 数据面：E2E 加密（X25519 握手 + ChaCha20-Poly1305，外层头部做 AAD，**TTL 字节在 AAD 中置 0**——它会被转发节点递减）。中间节点/relay 看不到明文。
+- 转包统一外层头部 `type(1B)|dst_id(16B)|src_id(16B)|ttl(1B)`，控制消息 payload 是 TLV。转发节点只读头部、ttl-1。
+- 选路优先级：**Direct 直连 > 多跳路由 > supernode 中继**。打洞状态机 Idle/Punching/Direct/Relayed 只决定"到下一跳 peer 的真实地址怎么发"。
+- 路由：签名距离矢量（ROUTE_UPDATE，水平分割，跳数上限 16，60s 过期，下一跳失联级联删除）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口。
+- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
+
+## 代码地图（src/）
+
+- `main.cpp`/`config.*`：参数解析与角色分发（`--supernode` 可重复、`--relay-only`、`--exit-node`、`--use-exit`、`--exit-via`、`--name`、`--data-dir`）
+- `tun.*`：TUN 创建 + **ioctl 配置地址**（SIOCSIFADDR 等，不依赖 ip 命令）
+- `transport.*`：UDP socket + epoll 事件循环
+- `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp）
+- `crypto.*`：身份、握手、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据）
+- `peer.*`：peer 表 + PathState 打洞状态
+- `routing.*`：距离矢量路由表
+- `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）
+- `supernode.*`：注册表、地址分配、PEER_QUERY 协助、中继转发
+- `log.h`：日志 + LogThrottle 限速
+
+## 构建与测试
+
+```bash
+bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
+cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+8 场景（约 5 分钟）
+docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
+docker/run_tests.sh m5 m6 / --only m4 / unit / --list
+```
+
+- 场景日志在 `build/test-logs/<名字>.log`；场景脚本可单跑（`bash docker/test_m4.sh`）。
+- **改完代码必须跑 `docker/run_tests.sh --fast`**；改协议/加密/路由核心跑完整版。
+- g++ 10.2：避免 ranges 等 gcc10 不完整的 C++20 特性。
+
+## docker 测试环境的坑（都是踩过的，勿重蹈）
+
+1. **全程离线构建**：镜像不 apt。测试工具（ping/ip/iptables/peervpn 依赖库）由 `docker/prepare_rootfs.sh` 从宿主机收集进 `docker/rootfs/`（.gitignore 已排除）。
+2. **glibc 核心库绝不能收进镜像**：宿主机 glibc 比 bookworm 镜像旧，覆盖会崩所有程序（SKIP_RE 精确匹配 soname，曾误伤 libmnl）。
+3. bookworm 的 `/lib`、`/lib64`、`/bin`、`/sbin` 是指向 `/usr/*` 的符号链接，COPY 路径必须映射到 `/usr/` 下。
+4. 宿主机是 Debian 10（glibc 2.28），其二进制跑在镜像新 glibc 上没问题，反向不行。
+5. docker 网络模拟 NAT：网关容器跑收集来的 iptables（nf_tables 后端，共享宿主内核）；建网时要关 docker 网桥自带 masquerade，否则二次 SNAT 污染打洞包源地址。
+6. **restricted-cone 双 Linux MASQUERADE 打洞有 conntrack 死锁**（先入向包占元组导致端口改判），test_m4 场景 A 用入向 DNAT 模拟 full-cone 保证确定性——这不是代码 bug。
+7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`。
+
+## 调试技巧
+
+- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）。
+- 判路径是否正确：数 supernode 的中继 DATA 数——直连/多跳场景应为 0。
+- 进容器看状态：`docker exec <c> ip -4 -o addr show dev pvpn0`、`ip rule`、`ip route show table 100`、conntrack 表查打洞映射。
+- 转发类日志已限速（LogThrottle，+N suppressed 是正常计数不是丢包）。
+- 排查顺序建议：注册是否拿到 vip → peer 表是否有对方 → 打洞状态 → 路由表 → 出口选择。
+
+## 使用要点
+
+```bash
+peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 --data-dir /var/lib/peervpn
+peervpn edge --supernode 1.2.3.4:9000 --tun pvpn0 --data-dir /var/lib/peervpn
+peervpn edge --supernode 1.2.3.4:9000 --exit-node   # 出口节点（需系统 iptables）
+peervpn edge --supernode 1.2.3.4:9000 --use-exit    # 经出口访外网（自动选）
+```
+
+- 多 supernode 容灾：`--supernode` 重复指定，**各 SN 地址段必须预划分不重叠**（如 /25 各半）；edge 的 IP 由第一个响应的 SN 分配，WANT_IP 让其余 SN 记录同一绑定。
+- edge 重启拿回同一虚拟 IP（identity.key + WANT_IP）；删 data-dir 等于换新身份。
+- 生产节点需要系统 `ip`/`iptables` 命令（出口/策略路由场景）。
+
+## 开发约定与已知限制
+
+- 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
+- 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转；rekey 瞬间丢包；REGISTER 明文；SN 绑定不持久化；出口无连通性自测；节点漫游靠 45s 心跳收敛。
+- 后续增强候选：毒化逆转、对称 NAT 端口预测、exit 连通性自测、端到端握手 DoS 收紧（旧 INIT 重放会重置会话）。
