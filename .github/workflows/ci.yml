@@ -1,0 +1,75 @@
+# PeerVPN CI（批次 7 项 11）
+# - build-and-unit：ubuntu-latest 干净构建（-Wall -Wextra）+ ctest + fuzz 目标冒烟
+# - docker-scenarios：docker/run_tests.sh 全部场景
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  build-and-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsodium-dev cmake g++
+
+      - name: 构建
+        run: |
+          cmake -B build
+          cmake --build build -j"$(nproc)"
+
+      - name: 单元测试
+        run: ctest --test-dir build --output-on-failure
+
+      # fuzz 目标冒烟（项 12）：证明 -DPVPN_FUZZ=ON 能构建、各目标起步不崩；
+      # 完整 fuzz（每目标 60s）在本地/开发机跑，CI 只做 10s 冒烟
+      - name: fuzz 冒烟（每目标 10s）
+        run: tests/fuzz/run_fuzz.sh --seconds 10
+
+  docker-scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # 关键坑：测试镜像基于 debian:bookworm-slim（glibc 2.36），而 runner 的 ubuntu-latest
+      # glibc 更新——prepare_rootfs.sh "跳过 glibc 核心库、收集其余" 的策略只在
+      # 宿主 glibc <= 镜像 glibc 时成立（本地 Debian 宿主成立，runner 上反向不成立：
+      # 新 glibc 链接的 ping/ip/iptables/peervpn 在 bookworm 镜像里跑不动）。
+      # 且每个场景脚本自己都会先跑 prepare_rootfs（收集宿主工具），无法只前置收集一次。
+      # 因此整个 run_tests.sh 都在 debian:bookworm 容器内跑（glibc 与测试镜像一致），
+      # 通过挂载 docker.sock 操控宿主机 daemon 建兄弟容器（场景脚本不 bind-mount，
+      # 仓库挂载到与宿主相同的路径，docker build 上下文路径因而对 daemon 有效）。
+      - name: docker 场景全量（bookworm 容器内）
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            debian:bookworm bash -c '
+              set -e
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                g++ cmake make libsodium-dev iputils-ping iproute2 iptables docker.io
+              rc=0
+              bash docker/run_tests.sh || rc=$?
+              # 容器内是 root，产物还给 workspace 属主（日志 artifact 上传/清理用）
+              chown -R "$(stat -c "%u:%g" .)" build docker/rootfs
+              exit $rc
+            '
+
+      # 失败时上传场景日志便于排查
+      - name: 上传场景日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: build/test-logs/
+          retention-days: 7

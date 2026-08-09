@@ -44,6 +44,7 @@ cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
 docker/run_tests.sh                   # 完整回归：干净构建+ctest+21 场景（约 12 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
+tests/fuzz/run_fuzz.sh [--seconds N]  # 解析器 fuzz（AFL 风格驱动+ASan/UBSan；-DPVPN_FUZZ=ON 独立构建在 build-fuzz/，崩溃输入在 build-fuzz/fuzz-crashes/，用对应 fuzz_xxx 回放）
 ```
 
 - 场景日志在 `build/test-logs/<名字>.log`；场景脚本可单跑（`bash docker/test_m4.sh`）。
@@ -61,6 +62,7 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`（v6 出口加 `net.ipv6.conf.all.forwarding=1`）。**别用 `ip_local_port_range` 窄化端口范围**——ping 的 ICMP echo socket 也从该范围分配，唯一端口被 peervpn 占用会让 ping 直接 EAGAIN（m8 踩过）。
 8. **docker IPv6 网络**（m13/m14）：`docker network create --ipv6 --subnet <v4> --subnet fd00:xx::/64`，容器用 `--ip6` 指定 v6 地址；镜像里 v6 配置依赖 `ip -6` 与 `ip6tables`（prepare_rootfs 已收集）。**v6 地址字面量只能是十六进制**——`fd00:pvpn::` 这类带非 hex 字符的写法 inet_pton 直接失败（踩过）。
 9. **多段 docker v6 网络做隔离拓扑必须 `--internal`**（s6 踩过）：普通 docker v6 网桥会在宿主机装 per-网段 ip6tables MASQUERADE（dockerd ip6tables），宿主网桥还发 RA/应答 NDP——"私网"段经宿主转发 + 宿主 NAT66 互通且端口被改判，打洞会锁定到宿主网桥地址（fd00:xx::fe）的假直连、NAT 场景前提全毁。`--internal` 网不装宿主 MASQUERADE、不下发默认路由（edge 需手工 `ip -6 route replace default via <gw>`）。另：容器 `--sysctl net.ipv6.conf.all/default.accept_ra=0` 对已创建的 eth0 不生效（per-接口值优先）。宿主机无 root 时可用 `docker run --network host --cap-add NET_ADMIN` 的容器看宿主 ip6tables/conntrack 排查；tcpdump 可 bind-mount 宿主二进制 + 非 glibc 依赖库（LD_LIBRARY_PATH 指独立目录，**绝不能挂宿主 libc**，坑 #2）。
+10. **CI（GitHub runner）glibc 方向与本地相反**（批次 7 踩过）：ubuntu-latest 的 glibc 比 bookworm-slim 测试镜像**新**，坑 #2 的"跳过 glibc 核心库"策略反向不成立（新 glibc 链接的 ping/libstdc++ 在镜像里跑不动，GLIBCXX_3.4.29 not found）；且**每个场景脚本自己都会先跑 prepare_rootfs**（在"宿主"重新收集，前置收集一次没用）。解法：整个 `docker/run_tests.sh` 在 `debian:bookworm` 容器内跑（挂 `/var/run/docker.sock` 建兄弟容器——场景不 bind-mount、仓库挂同路径使 docker build 上下文有效；容器内需 apt 装 docker.io + 全部构建/网络工具；结尾 chown 产物给 workspace 属主否则日志目录写不了）。见 `.github/workflows/ci.yml`。
 
 ## 调试技巧
 

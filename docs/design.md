@@ -311,6 +311,10 @@ PeerVPN/
   - 打通识别与专用通道：临时 socket 收到 Punching 状态 peer 的合法包即命中，该 socket 保留为该 peer 的专用通道（`PeerPath::ded_fd`；对称 NAT 下映射绑在 socket 上，必须经它收发，keepalive/DATA 同路径），其余即关；EventLoop 新增 `remove_fd` 支持动态摘除。直连失效（DirectTimeout）关专用 socket 回主 socket 重打洞。
   - docker s4：双网关确定性构造对称 NAT 行为（观察端口入向 DROP 模拟端点相关过滤——普通打洞/单 socket 喷扫确定性失败；其余端口静态 DNAT 模拟端点无关过滤——生日碰撞点），端到端验证"升级多 socket -> 喷扫命中 -> 保留专用通道 -> 直连"。说明：`MASQUERADE --random-fully` 模拟不了该场景——Linux conntrack NAT 的入向过滤是严格端点相关的（入向包必须精确匹配出向流 reply 元组的源 IP+端口），且随机化后映射端口 != 真实端口使静态 DNAT 无法对应 socket；双端严格端点相关过滤的真实 NAT 理论上不可打洞（任何方法），仍靠中继兜底（README 已知限制）。
 
+- **M19 测试基建**：CI（GitHub Actions）+ 解析器 fuzz（批次 7）。✅ 已完成
+  - CI（.github/workflows/ci.yml，push/PR 到 master 触发）：job 1 ubuntu-latest 干净构建（-Wall -Wextra）+ ctest + fuzz 冒烟；job 2 docker 场景全量。job 2 整个 `run_tests.sh` 在 `debian:bookworm` 容器内执行（挂宿主机 docker.sock 建兄弟容器，场景不 bind-mount、仓库挂同路径使 build 上下文对 daemon 有效）——runner 的 glibc 比 bookworm-slim 测试镜像新，而每个场景脚本都会跑 prepare_rootfs 从"宿主"收集工具，其"跳过 glibc 核心库"策略只在收集方 glibc ≤ 镜像 glibc 时成立（本地 Debian 宿主成立，runner 上必须进 bookworm 容器收集）。
+  - fuzz：tests/fuzz/ 六个 AFL 风格手写驱动目标——TLV（proto）、握手消息（verify_handshake_init/resp、DATA 解密、ECHO 认证）、ROUTE_UPDATE（verify_route_update）、控制消息（control_verify 签名拆分/PSK/查重）、ACL 规则、配置文件（TOML 子集）。宿主 g++ 10.2 无 `-fsanitize=fuzzer`，驱动为内置合法种子 + 随机变异循环，配合 `-fsanitize=address,undefined -fno-sanitize-recover=all`；每轮迭代先把输入落盘再调解析器，sanitizer 中止后崩溃文件即为触发输入。`-DPVPN_FUZZ=ON` 独立构建目录（build-fuzz/），sanitizer 选项只作用于 fuzz 目标，不进默认构建。首轮 60s×6（约 1000 万次迭代）无崩溃——解析器在单测畸形用例之外再确认无越界/UB。
+
 每个里程碑都保持可运行、可演示。
 
 ## 11. 待讨论问题

@@ -128,3 +128,33 @@ add_executable(bench_mmsg
     tests/bench_mmsg.cpp
     src/transport.cpp
 )
+
+# 批次 7 项 12：fuzz 目标（默认 OFF，不进默认构建——sanitizer 编译选项只作用于这些目标）。
+# 构建：cmake -B build-fuzz -DPVPN_FUZZ=ON && cmake --build build-fuzz
+# 运行：tests/fuzz/run_fuzz.sh [--seconds N]（AFL 风格驱动，见 tests/fuzz/fuzz_common.h）
+option(PVPN_FUZZ "build fuzz targets (ASan/UBSan + AFL-style drivers)" OFF)
+if(PVPN_FUZZ)
+    set(FUZZ_SAN -fsanitize=address,undefined -fno-sanitize-recover=all)
+    function(add_fuzz_target name)
+        add_executable(${name} ${ARGN})
+        target_compile_options(${name} PRIVATE ${FUZZ_SAN} -g)
+        target_link_options(${name} PRIVATE ${FUZZ_SAN})
+        target_include_directories(${name} PRIVATE ${SODIUM_INCLUDE_DIR} src tests/fuzz)
+    endfunction()
+
+    add_fuzz_target(fuzz_tlv tests/fuzz/fuzz_tlv.cpp src/proto.cpp)
+
+    add_fuzz_target(fuzz_handshake tests/fuzz/fuzz_handshake.cpp src/crypto.cpp src/proto.cpp)
+    target_link_libraries(fuzz_handshake PRIVATE ${SODIUM_LIBRARY})
+
+    add_fuzz_target(fuzz_route
+        tests/fuzz/fuzz_route.cpp src/crypto.cpp src/proto.cpp src/routing.cpp)
+    target_link_libraries(fuzz_route PRIVATE ${SODIUM_LIBRARY})
+
+    add_fuzz_target(fuzz_ctrl tests/fuzz/fuzz_ctrl.cpp src/crypto.cpp src/proto.cpp)
+    target_link_libraries(fuzz_ctrl PRIVATE ${SODIUM_LIBRARY})
+
+    add_fuzz_target(fuzz_acl tests/fuzz/fuzz_acl.cpp src/acl.cpp)
+
+    add_fuzz_target(fuzz_config tests/fuzz/fuzz_config.cpp src/configfile.cpp src/acl.cpp)
+endif()

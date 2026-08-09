@@ -128,6 +128,13 @@ status socket 文件删除，日志可见 `cleanup:` 逐条记录；退出后 `i
 
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
+CI：`.github/workflows/ci.yml`（push/PR 到 master 触发）——job 1 干净构建 + ctest + fuzz
+冒烟；job 2 docker 场景全量。注意 job 2 整个 `run_tests.sh` 在 `debian:bookworm` 容器内
+执行（挂 docker.sock 操控宿主机 daemon 建兄弟容器）：runner（ubuntu-latest）的 glibc 比
+测试镜像（bookworm-slim）新，而每个场景脚本都会跑 `prepare_rootfs.sh` 从"宿主"收集
+ping/ip/iptables——"跳过 glibc 核心库"的策略只在收集方 glibc ≤ 镜像 glibc 时成立，
+在 bookworm 容器内收集才能保证工具与 peervpn 二进制和测试镜像 glibc 一致。
+
 ```bash
 docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 19 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
@@ -179,6 +186,25 @@ ALL TESTS PASSED
 | `s4` | 真·对称 NAT 多 socket 生日悖论喷扫（改进 25）：双网关确定性构造对称 NAT 行为（观察端口入向 DROP = 端点相关过滤，普通打洞/单 socket 喷扫确定性失败；其余端口静态 DNAT = 端点无关过滤，生日碰撞点）——5s 未通自动升级 128 临时 socket 喷扫，命中认领专用通道，双方锁定 direct，ping 通，SN 无新增中继 DATA |
 | `s5` | v6 出访完整路径（批次 6）：出口节点 C 第二块网卡挂纯 v6"互联网"段（fd00:66::/64），A ping6 第三台主机 I——A 的 v6 策略路由断言（not to <v6池> → 表 100）+ ping6 通（I 无 overlay 回程路由，通即证明 NAT66）+ C 的 `exit: forward6` 日志 + ip6tables MASQUERADE 命中计数 > 0 + I 邻居表只见 C 的地址 |
 | `s6` | NAT66 环境 v6 打洞（批次 6）：三段纯 v6 --internal 网（隔离宿主 v6 污染），双网关 NAT66（MASQUERADE + 端口保持 DNAT 模拟 full-cone），e1/e2 互不可达（sanity 断言）——注册来源为网关公网 v6 地址、打洞锁定 NAT66 映射地址、ping 通、SN 0 DATA 中继 |
+
+### fuzz 测试（解析器鲁棒性，批次 7）
+
+手写的二进制/文本解析器是攻击面——TLV（proto）、握手消息（HANDSHAKE_INIT/RESP、
+DATA 解密、ECHO 认证）、ROUTE_UPDATE、控制消息签名拆分（control_verify）、ACL 规则、
+配置文件（TOML 子集），各有独立 fuzz 目标。宿主机 g++ 10.2 没有 `-fsanitize=fuzzer`
+（clang 特性），故用 AFL 风格手写驱动（内置合法种子 + 随机变异循环）配合
+`-fsanitize=address,undefined`：能发现越界/UB/泄漏即达标。
+
+```bash
+tests/fuzz/run_fuzz.sh                  # 全部 6 个目标，每个 60s（独立构建在 build-fuzz/）
+tests/fuzz/run_fuzz.sh --seconds 10     # 冒烟（CI 里跑的就是这个）
+tests/fuzz/run_fuzz.sh tlv acl          # 只跑指定目标
+# 崩溃输入保存在 build-fuzz/fuzz-crashes/crash-<目标>.bin，回放复现：
+./build-fuzz/fuzz_tlv build-fuzz/fuzz-crashes/crash-tlv.bin
+```
+
+fuzz 构建用 `-DPVPN_FUZZ=ON` 单独开目录（`cmake -B build-fuzz -DPVPN_FUZZ=ON`），
+sanitizer 选项只作用于 fuzz 目标，不进默认构建、不影响功能代码。
 
 ## 已知限制
 
