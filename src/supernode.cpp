@@ -1,6 +1,7 @@
 #include "supernode.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
@@ -114,9 +115,11 @@ void Supernode::on_udp() {
     // 批量收取（改进 15）：一次 recvmmsg 最多 kUdpBatchMax 个包；队列有剩余时
     // level-trigger 的 epoll 会再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价
     size_t pkts = udp_rx_.recv(udp_fd_);
+    st_udp_rx_pkts_ += pkts;  // 改进 17 统计
     for (size_t i = 0; i < pkts; i++) {
         uint8_t* buf = udp_rx_.data(i);
         size_t n = udp_rx_.len(i);
+        st_udp_rx_bytes_ += n;
         const sockaddr_storage& from = udp_rx_.from(i);
         Header h;
         if (!decode_header(buf, n, h)) continue;
@@ -165,6 +168,7 @@ void Supernode::on_udp() {
             log(LogLevel::Error, "allocate vip failed: %s", e.what());
             continue;
         }
+        st_registers_++;  // 改进 17 统计：验签通过并受理的注册
         const Peer* existing = peers_.find_by_id(node_id);
         bool is_new = existing == nullptr;
         // 改进 7：注册来源地址变化（节点漫游 / NAT 映射变化）
@@ -223,7 +227,9 @@ void Supernode::on_udp() {
     }
     // 本批收包产生的全部发送一次刷出（改进 15）；失败包计数告警（UDP 尽力而为）
     if (!udp_tx_.empty()) {
+        size_t n = udp_tx_.size();
         size_t failed = udp_tx_.flush(udp_fd_);
+        st_udp_tx_pkts_ += n - failed;  // 改进 17 统计
         if (failed > 0)
             log(LogLevel::Warn, "udp send: %zu packet(s) dropped (socket send buffer full?)",
                 failed);
@@ -321,6 +327,8 @@ void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
     if (addr_equal(target->addr, from)) return;  // 发回来源会形成环路
     buf[33]--;  // ttl-1（外层头部偏移 33，payload 原样不动）
     udp_tx_.push(buf, n, target->addr);
+    st_relay_pkts_++;     // 改进 17 统计
+    st_relay_bytes_ += n;
     // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
     uint64_t suppressed = 0;
     if (relay_log_throttle_.allow(suppressed)) {
@@ -338,9 +346,47 @@ void Supernode::on_tick() {
         log(LogLevel::Info, "expired %zu peer(s), now %zu online", removed, peers_.size());
 }
 
+// 改进 17：状态查询快照（纯文本 kv 行；`peervpn status` 原样打印，脚本可 grep/awk）
+std::string Supernode::build_status() const {
+    std::string o;
+    char num[256];
+    auto now = std::chrono::steady_clock::now();
+    o += "role=supernode\n";
+    o += "node_id=" + node_id_hex(identity_.id) + "\n";
+    o += "listen=" + cfg_.listen + "\n";
+    o += "pool=" + cfg_.pool + "\n";
+    if (pool6_.has_value()) o += "pool_v6=" + cfg_.pool_v6 + "\n";
+    std::snprintf(num, sizeof(num), "uptime_s=%lld\n",
+                  (long long)std::chrono::duration_cast<std::chrono::seconds>(now - started_)
+                      .count());
+    o += num;
+    std::snprintf(num, sizeof(num), "peers=%zu\nbindings=%zu\n", peers_.size(),
+                  bindings_.size());
+    o += num;
+    // 注册表：node_id / 虚拟 IP / 注册来源地址 / 打洞候选数 / 最近注册距今
+    for (const auto& p : peers_.list()) {
+        o += "peer node_id=" + node_id_hex(p.id) + " vip=" + ip_to_string(p.vip);
+        o += " addr=" + addr_to_string(p.addr);
+        std::snprintf(num, sizeof(num), " candidates=%zu seen_age_s=%lld\n",
+                      p.cand_addrs.size(),
+                      (long long)std::chrono::duration_cast<std::chrono::seconds>(now - p.last_seen)
+                          .count());
+        o += num;
+    }
+    std::snprintf(num, sizeof(num),
+                  "counters udp_rx_pkts=%llu udp_rx_bytes=%llu udp_tx_pkts=%llu"
+                  " relay_pkts=%llu relay_bytes=%llu registers=%llu\n",
+                  (unsigned long long)st_udp_rx_pkts_, (unsigned long long)st_udp_rx_bytes_,
+                  (unsigned long long)st_udp_tx_pkts_, (unsigned long long)st_relay_pkts_,
+                  (unsigned long long)st_relay_bytes_, (unsigned long long)st_registers_);
+    o += num;
+    return o;
+}
+
 int Supernode::run() {
     identity_ = load_or_create_identity(cfg_.data_dir);
     bindings_load(bindings_path_, bindings_);  // 改进 13：恢复重启前的地址绑定（不存在则空表）
+    started_ = std::chrono::steady_clock::now();
     sockaddr_storage listen_addr{};
     if (!parse_addr(cfg_.listen, listen_addr))
         throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);
@@ -353,7 +399,23 @@ int Supernode::run() {
 
     loop_.add_fd(udp_fd_, [this] { on_udp(); });
     loop_.add_timer(kTickInterval, [this] { on_tick(); });
+    // 改进 17：状态查询 IPC（默认 <data-dir>/peervpn.sock；"off" 关闭；失败只告警）
+    {
+        std::string sock = cfg_.status_socket.empty() ? cfg_.data_dir + "/peervpn.sock"
+                                                      : cfg_.status_socket;
+        if (sock != "off") {
+            try {
+                status_.start(sock, [this] { return build_status(); }, loop_);
+                log(LogLevel::Info, "status socket: %s", sock.c_str());
+            } catch (const std::exception& e) {
+                log(LogLevel::Warn, "status socket disabled: %s", e.what());
+            }
+        }
+    }
     loop_.run();
+    // 改进 18：优雅停机——删 status socket 文件、关 fd（supernode 无系统配置要清理）
+    log(LogLevel::Info, "shutting down");
+    status_.stop();
     close(udp_fd_);
     return 0;
 }

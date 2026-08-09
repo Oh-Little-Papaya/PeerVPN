@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
@@ -1073,8 +1074,12 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
             }
         }
     }
-    if (!plain.empty() && write(tun_fd_, plain.data(), plain.size()) < 0)
-        log(LogLevel::Warn, "write tun failed");
+    if (!plain.empty()) {
+        if (write(tun_fd_, plain.data(), plain.size()) < 0)
+            log(LogLevel::Warn, "write tun failed");
+        else
+            st_tun_tx_pkts_++;  // 改进 17 统计
+    }
 }
 
 // ---------- 出口节点（M6） ----------
@@ -1129,22 +1134,30 @@ void Edge::setup_exit_node() {
 }
 
 // 对指定 VPN 网段确保 MASQUERADE 规则存在（幂等：先 -C 检查再 -A 追加）。
-// 主网段在 setup_exit_node 调用；多 SN 时其余段由 learn_vpn_net 补充（改进 12）
+// 主网段在 setup_exit_node 调用；多 SN 时其余段由 learn_vpn_net 补充（改进 12）。
+// 改进 18：本进程新添加的规则登记撤销命令，优雅停机时删除（已存在的规则不是本进程
+// 添加的，不登记也不动它）
 bool Edge::ensure_masquerade(uint32_t net, int prefix) {
     std::string cidr = ip_to_string(net) + "/" + std::to_string(prefix);
     std::string check = "iptables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
     std::string add = "iptables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
-    return std::system(check.c_str()) == 0 || std::system(add.c_str()) == 0;
+    if (std::system(check.c_str()) == 0) return true;
+    if (std::system(add.c_str()) != 0) return false;
+    cleanup_cmds_.push_back("iptables -t nat -D POSTROUTING -s " + cidr + " -j MASQUERADE");
+    return true;
 }
 
-// 改进 16：v6 池网段的 NAT66（ip6tables MASQUERADE），幂等
+// 改进 16：v6 池网段的 NAT66（ip6tables MASQUERADE），幂等；清理登记同 v4（改进 18）
 bool Edge::ensure_masquerade6() {
     if (!pool6_set_) return false;
     std::string cidr = ip6_to_string(pool6_net_) + "/" + std::to_string(pool6_prefix_len_);
     std::string check =
         "ip6tables -t nat -C POSTROUTING -s " + cidr + " -j MASQUERADE >/dev/null 2>&1";
     std::string add = "ip6tables -t nat -A POSTROUTING -s " + cidr + " -j MASQUERADE";
-    return std::system(check.c_str()) == 0 || std::system(add.c_str()) == 0;
+    if (std::system(check.c_str()) == 0) return true;
+    if (std::system(add.c_str()) != 0) return false;
+    cleanup_cmds_.push_back("ip6tables -t nat -D POSTROUTING -s " + cidr + " -j MASQUERADE");
+    return true;
 }
 
 void Edge::setup_exit_client() {
@@ -1160,6 +1173,11 @@ void Edge::setup_exit_client() {
     if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0 ||
         std::system(cmd3.c_str()) != 0)
         throw std::runtime_error("use-exit: policy routing setup failed（需要 ip 命令）");
+    // 改进 18：登记撤销命令，优雅停机时逆序清理（先清路由表再删规则）
+    cleanup_cmds_.push_back("ip route flush table " + std::to_string(kExitTable));
+    cleanup_cmds_.push_back("ip rule del not to " + cidr + " lookup " +
+                            std::to_string(kExitTable) + " priority 200");
+    cleanup_cmds_.push_back("ip rule del fwmark 0x70 priority 100");
     // 回程包从 TUN 进来，主表没有到外网的反向路由，rp_filter 需要宽松模式（best effort）
     const char* kRp = "/proc/sys/net/ipv4/conf/all/rp_filter";
     {
@@ -1184,8 +1202,14 @@ void Edge::setup_exit_client() {
         if (std::system(cmd6a.c_str()) != 0 || std::system(cmd6b.c_str()) != 0 ||
             std::system(cmd6c.c_str()) != 0)
             log(LogLevel::Warn, "use-exit: v6 policy routing setup failed，v6 出访不可用");
-        else
+        else {
             log(LogLevel::Info, "use-exit: v6 policy routing ready (table %d)", kExitTable);
+            // 改进 18：v6 策略路由同样登记撤销
+            cleanup_cmds_.push_back("ip -6 route flush table " + std::to_string(kExitTable));
+            cleanup_cmds_.push_back("ip -6 rule del not to " + cidr6 + " lookup " +
+                                    std::to_string(kExitTable) + " priority 200");
+            cleanup_cmds_.push_back("ip -6 rule del fwmark 0x70 priority 100");
+        }
     }
 }
 
@@ -1396,6 +1420,7 @@ void Edge::on_tun() {
         ssize_t n = read(tun_fd_, buf, sizeof(buf));
         if (n <= 0) break;  // EAGAIN
         if (n < 20) continue;
+        st_tun_rx_pkts_++;  // 改进 17 统计
         int ver = buf[0] >> 4;
 
         Peer* peer = nullptr;
@@ -1485,7 +1510,12 @@ void Edge::on_tun() {
 // 发送攒批队列刷出（改进 15）：一个事件/定时器处理周期结束时调用
 void Edge::flush_udp_tx() {
     if (udp_tx_.empty()) return;
+    size_t n = udp_tx_.size();
+    size_t bytes = udp_tx_.pending_bytes();
     size_t failed = udp_tx_.flush(udp_fd_);
+    // 改进 17 统计：失败批被整批丢弃，字节数无法精确到包，只在全部成功时计字节
+    st_udp_tx_pkts_ += n - failed;
+    if (failed == 0) st_udp_tx_bytes_ += bytes;
     if (failed > 0)
         log(LogLevel::Warn, "udp send: %zu packet(s) dropped (socket send buffer full?)", failed);
 }
@@ -1494,9 +1524,11 @@ void Edge::on_udp() {
     // 批量收取（改进 15）：一次 recvmmsg 最多 kUdpBatchMax 个包；队列有剩余时
     // level-trigger 的 epoll 会再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价
     size_t pkts = udp_rx_.recv(udp_fd_);
+    st_udp_rx_pkts_ += pkts;  // 改进 17 统计
     for (size_t i = 0; i < pkts; i++) {
         uint8_t* buf = udp_rx_.data(i);
         size_t n = udp_rx_.len(i);
+        st_udp_rx_bytes_ += n;
         const sockaddr_storage& from = udp_rx_.from(i);
         Header h;
         if (!decode_header(buf, n, h)) continue;
@@ -1534,7 +1566,121 @@ void Edge::on_udp() {
     flush_udp_tx();  // 本批收包产生的全部发送一次刷出
 }
 
+// ---------- 状态查询快照（改进 17） ----------
+
+namespace {
+const char* path_state_str(PathState s) {
+    switch (s) {
+        case PathState::Idle: return "idle";
+        case PathState::Punching: return "punching";
+        case PathState::Direct: return "direct";
+        case PathState::Relayed: return "relayed";
+    }
+    return "?";
+}
+
+const char* session_state_str(SessionState s) {
+    switch (s) {
+        case SessionState::None: return "none";
+        case SessionState::Handshaking: return "handshaking";
+        case SessionState::Established: return "established";
+    }
+    return "?";
+}
+
+// steady_clock 时间点距今的秒数；零点（从未发生）返回 -1
+long long age_s(std::chrono::steady_clock::time_point t,
+                std::chrono::steady_clock::time_point now) {
+    if (t == std::chrono::steady_clock::time_point{}) return -1;
+    return std::chrono::duration_cast<std::chrono::seconds>(now - t).count();
+}
+} // namespace
+
+// 纯文本 kv 行快照：一行一项；列表项（supernode/peer）每行一个、行内空格分隔 kv。
+// `peervpn status` 原样打印，脚本可直接 grep/awk
+std::string Edge::build_status() const {
+    std::string o;
+    char num[256];
+    auto now = std::chrono::steady_clock::now();
+    o += "role=edge\n";
+    if (!cfg_.name.empty()) o += "name=" + cfg_.name + "\n";
+    o += "node_id=" + node_id_hex(identity_.id) + "\n";
+    o += std::string("vip=") + (my_vip_ != 0 ? ip_to_string(my_vip_) : "(none)") + "\n";
+    if (pool6_set_) o += "vip6=" + ip6_to_string(my_vip6_) + "\n";
+    if (vip_configured_)
+        o += "vpn_net=" + ip_to_string(pool_net_) + "/" + std::to_string(pool_prefix_) + "\n";
+    std::snprintf(num, sizeof(num), "uptime_s=%lld\n", age_s(started_, now));
+    o += num;
+    // supernode 连接状态（last_ack_age_s=-1 表示从未收到 ACK）
+    for (size_t i = 0; i < sn_addrs_.size(); i++) {
+        std::snprintf(num, sizeof(num), " last_ack_age_s=%lld active=%d\n",
+                      age_s(sn_ack_[i], now), i == sn_cur_ ? 1 : 0);
+        o += "supernode addr=" + addr_to_string(sn_addrs_[i]) + num;
+    }
+    // peer 列表：路径状态 / 会话 / 出口 RTT（仅出口候选有）
+    for (const auto& p : peers_.list()) {
+        o += "peer node_id=" + node_id_hex(p.id) + " vip=" + ip_to_string(p.vip);
+        o += std::string(" path=") + path_state_str(p.path.state);
+        o += " addr=" + addr_to_string(p.addr);
+        o += std::string(" session=") + session_state_str(p.session.state);
+        if (p.session.state == SessionState::Established) {
+            std::snprintf(num, sizeof(num), " session_age_s=%lld",
+                          age_s(p.session.established_at, now));
+            o += num;
+        }
+        auto ec = exit_cands_.find(p.id);
+        if (ec != exit_cands_.end() && ec->second.rtt_valid) {
+            std::snprintf(num, sizeof(num), " rtt_ms=%.1f", static_cast<double>(ec->second.rtt_ms));
+            o += num;
+        }
+        std::snprintf(num, sizeof(num), " seen_age_s=%lld\n", age_s(p.last_seen, now));
+        o += num;
+    }
+    if (cfg_.use_exit) {
+        NodeId zero{};
+        o += std::string("exit_node=") +
+             (exit_selected_ != zero ? node_id_hex(exit_selected_) : "(none)") + "\n";
+    }
+    if (cfg_.exit_node)
+        o += std::string("exit_self_ok=") + (exit_self_ok_ ? "1" : "0") + "\n";
+    std::snprintf(num, sizeof(num),
+                  "counters udp_rx_pkts=%llu udp_rx_bytes=%llu udp_tx_pkts=%llu udp_tx_bytes=%llu"
+                  " tun_rx_pkts=%llu tun_tx_pkts=%llu\n",
+                  (unsigned long long)st_udp_rx_pkts_, (unsigned long long)st_udp_rx_bytes_,
+                  (unsigned long long)st_udp_tx_pkts_, (unsigned long long)st_udp_tx_bytes_,
+                  (unsigned long long)st_tun_rx_pkts_, (unsigned long long)st_tun_tx_pkts_);
+    o += num;
+    return o;
+}
+
+// ---------- 优雅停机（改进 18） ----------
+
+// 逆序撤销本进程添加的系统配置（策略路由/表 100/MASQUERADE/NAT66，添加成功时已登记
+// 对应的删除命令）。逐条 best effort：单条失败只告警，不中断其余清理。
+// TUN 设备随 close 由内核回收（其上的段路由/派生 v6 地址一并消失），无需显式清理。
+void Edge::run_cleanup() noexcept {
+    for (auto it = cleanup_cmds_.rbegin(); it != cleanup_cmds_.rend(); ++it) {
+        std::string cmd = *it + " 2>/dev/null";
+        if (std::system(cmd.c_str()) != 0)
+            log(LogLevel::Warn, "cleanup failed: %s", it->c_str());
+        else
+            log(LogLevel::Info, "cleanup: %s", it->c_str());
+    }
+    cleanup_cmds_.clear();
+}
+
 int Edge::run() {
+    // 改进 18：运行中抛异常（如出口配置失败）也要把已登记的系统配置清理掉再退出
+    try {
+        return run_inner();
+    } catch (...) {
+        status_.stop();
+        run_cleanup();
+        throw;
+    }
+}
+
+int Edge::run_inner() {
     identity_ = load_or_create_identity(cfg_.data_dir);
     // 多 supernode（M7）：可配多个，向全部注册（地址支持 v4/v6，改进 16）
     for (const auto& s : cfg_.supernodes) {
@@ -1574,11 +1720,31 @@ int Edge::run() {
     loop_.add_timer(kPunchTick, [this] { on_punch_tick(); flush_udp_tx(); });
     loop_.add_timer(kRouteTick, [this] { on_route_tick(); flush_udp_tx(); });
     loop_.add_timer(kRoamingCheck, [this] { check_roaming(); flush_udp_tx(); });  // 改进 7：漫游主动检测
+    // 改进 17：状态查询 IPC。默认 <data-dir>/peervpn.sock，--status-socket 覆盖，"off" 关闭；
+    // 启动失败（如目录不可写）只告警不影响主流程
+    {
+        std::string sock = cfg_.status_socket.empty() ? cfg_.data_dir + "/peervpn.sock"
+                                                      : cfg_.status_socket;
+        if (sock != "off") {
+            try {
+                status_.start(sock, [this] { return build_status(); }, loop_);
+                log(LogLevel::Info, "status socket: %s", sock.c_str());
+            } catch (const std::exception& e) {
+                log(LogLevel::Warn, "status socket disabled: %s", e.what());
+            }
+        }
+    }
     last_local_addrs_ = enum_local_addrs();  // 改进 7：漫游检测基线快照
     send_register();  // 首次立即注册
     flush_udp_tx();
     loop_.run();
 
+    // 改进 18：优雅停机（SIGINT/SIGTERM 后事件循环退出走到这里）——
+    // 删 status socket 文件、撤销已登记的系统配置（策略路由/MASQUERADE）、关 fd
+    log(LogLevel::Info, "shutting down");
+    status_.stop();
+    run_cleanup();
+    if (exit_probe_fd_ >= 0) close(exit_probe_fd_);
     close(tun_fd_);
     close(udp_fd_);
     return 0;

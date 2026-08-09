@@ -76,6 +76,8 @@ class UdpSendQueue {
 public:
     void push(const void* buf, size_t len, const sockaddr_storage& to);
     bool empty() const { return spans_.empty(); }
+    size_t size() const { return spans_.size(); }            // 排队包数（改进 17 统计用）
+    size_t pending_bytes() const { return arena_.size(); }   // 排队字节数
     // 刷出全部排队包，返回发送失败（丢弃）的包数
     size_t flush(int fd);
 

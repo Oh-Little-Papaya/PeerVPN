@@ -1,12 +1,42 @@
 #include <cstdio>
 #include <exception>
+#include <string>
 
 #include "config.h"
 #include "edge.h"
+#include "status.h"
 #include "supernode.h"
 #include "transport.h"
 
+namespace {
+
+// 改进 17：peervpn status [--socket <path>]——连接运行中节点的状态 socket 并打印快照。
+// 默认路径与 Config 的默认 data-dir 对应（<data-dir>/peervpn.sock）
+int run_status(int argc, char** argv) {
+    std::string path = "/var/lib/peervpn/peervpn.sock";
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--socket" && i + 1 < argc) {
+            path = argv[++i];
+        } else {
+            std::fprintf(stderr, "usage: peervpn status [--socket <path>]\n");
+            return 2;
+        }
+    }
+    try {
+        std::string out = pvpn::status_query(path);
+        std::fputs(out.c_str(), stdout);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "status") return run_status(argc, argv);
     try {
         pvpn::Config cfg = pvpn::parse_args(argc, argv);
         pvpn::install_signal_handlers();

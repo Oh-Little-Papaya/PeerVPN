@@ -25,6 +25,8 @@ message(STATUS "libsodium: include=${SODIUM_INCLUDE_DIR} lib=${SODIUM_LIBRARY}")
 add_executable(peervpn
     src/main.cpp
     src/config.cpp
+    src/configfile.cpp
+    src/status.cpp
     src/tun.cpp
     src/transport.cpp
     src/proto.cpp
@@ -94,6 +96,14 @@ add_executable(test_binding
 )
 target_include_directories(test_binding PRIVATE ${SODIUM_INCLUDE_DIR})
 
+# 改进 19：配置文件解析器 + --config 集成（log.h 仅头文件，无需额外源文件）
+add_executable(test_config
+    tests/test_config.cpp
+    src/config.cpp
+    src/configfile.cpp
+)
+target_include_directories(test_config PRIVATE ${SODIUM_INCLUDE_DIR})
+
 enable_testing()
 add_test(NAME proto COMMAND test_proto)
 add_test(NAME crypto COMMAND test_crypto)
@@ -102,6 +112,7 @@ add_test(NAME ctrlsec COMMAND test_ctrlsec)
 add_test(NAME peer COMMAND test_peer)
 add_test(NAME binding COMMAND test_binding)
 add_test(NAME edge COMMAND test_edge)
+add_test(NAME config COMMAND test_config)
 
 # 改进 15 基准：批量收发 vs 逐包收发吞吐对比（不接入 ctest，手动运行）
 add_executable(bench_mmsg

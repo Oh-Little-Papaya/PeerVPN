@@ -4,12 +4,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "configfile.h"
+#include "log.h"
+
 namespace pvpn {
 
 static const char* kUsage = R"(usage:
   peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--pool-v6 fd00:10::/64] [--data-dir /var/lib/peervpn] [--psk <hex64>]
   peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
                [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>] [--psk <hex64>]
+  peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
+
+通用选项：--config <file>（配置文件，命令行同名项覆盖之）、--status-socket <path>（"off" 关闭）
 )";
 
 // 64 个 hex 字符 -> 32B PSK
@@ -29,6 +35,66 @@ static bool parse_psk(const std::string& hex, std::array<uint8_t, 32>& out) {
     return true;
 }
 
+// 改进 19：把配置文件条目应用到 Config（[edge]/[supernode] 节只对本角色生效，顶层为公共项；
+// 未知 key 告警忽略，畸形内容在 parse_config_file 已抛错）
+static void apply_config_file(Config& cfg, const std::string& path) {
+    ConfFile cf = parse_config_file(path);
+    const char* role_sec = cfg.role == Role::Edge ? "edge" : "supernode";
+    cf.for_each([&](const std::string& sec, const std::string& key, const ConfValue& v) {
+        if (!sec.empty() && sec != role_sec) return;  // 其他角色的节不生效
+        auto scalar = [&]() -> const std::string& {
+            if (v.is_array)
+                throw std::invalid_argument("config key '" + key + "' expects a scalar value");
+            return v.str;
+        };
+        auto boolean = [&]() -> bool {
+            const std::string& s = scalar();
+            if (s == "true") return true;
+            if (s == "false") return false;
+            throw std::invalid_argument("config key '" + key + "' expects true/false");
+        };
+        if (key == "listen") {
+            cfg.listen = scalar();
+        } else if (key == "pool") {
+            cfg.pool = scalar();
+        } else if (key == "pool_v6") {
+            cfg.pool_v6 = scalar();
+        } else if (key == "supernode") {
+            if (!v.is_array)
+                throw std::invalid_argument("config key 'supernode' expects an array of strings");
+            cfg.supernodes = v.arr;
+        } else if (key == "tun") {
+            cfg.tun_name = scalar();
+        } else if (key == "name") {
+            cfg.name = scalar();
+        } else if (key == "data_dir") {
+            cfg.data_dir = scalar();
+        } else if (key == "relay_only") {
+            cfg.relay_only = boolean();
+        } else if (key == "exit_node") {
+            cfg.exit_node = boolean();
+        } else if (key == "use_exit") {
+            cfg.use_exit = boolean();
+        } else if (key == "exit_via") {
+            cfg.exit_via = scalar();
+            if (!cfg.exit_via.empty()) cfg.use_exit = true;  // 与 CLI 一致：手动指定隐含使用出口
+        } else if (key == "exit_probe") {
+            cfg.exit_probe = scalar();
+        } else if (key == "psk") {
+            std::array<uint8_t, 32> key_bin{};
+            if (!parse_psk(scalar(), key_bin))
+                throw std::invalid_argument("invalid config psk (expect 64 hex chars)");
+            cfg.psk = key_bin;
+        } else if (key == "status_socket") {
+            cfg.status_socket = scalar();
+        } else {
+            log(LogLevel::Warn, "config: unknown key '%s' (section [%s]), ignored", key.c_str(),
+                sec.c_str());
+        }
+    });
+    log(LogLevel::Info, "config file loaded: %s", path.c_str());
+}
+
 Config parse_args(int argc, char** argv) {
     if (argc < 2) throw std::invalid_argument(kUsage);
 
@@ -42,6 +108,19 @@ Config parse_args(int argc, char** argv) {
         throw std::invalid_argument(kUsage);
     }
 
+    // 改进 19：第一遍找 --config 先应用配置文件（命令行参数随后覆盖同名项）。
+    // --supernode 是数组：CLI 指定过时整体替换配置文件里的列表
+    std::string conf_path;
+    bool cli_has_supernode = false;
+    for (int i = 2; i < argc; i++) {
+        if (std::string(argv[i]) == "--config" && i + 1 < argc) conf_path = argv[i + 1];
+        if (std::string(argv[i]) == "--supernode") cli_has_supernode = true;
+    }
+    if (!conf_path.empty()) {
+        apply_config_file(cfg, conf_path);
+        if (cli_has_supernode) cfg.supernodes.clear();
+    }
+
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&](const char* opt) -> std::string {
@@ -49,7 +128,11 @@ Config parse_args(int argc, char** argv) {
                 throw std::invalid_argument(std::string("missing value for ") + opt + "\n" + kUsage);
             return argv[++i];
         };
-        if (a == "--listen") {
+        if (a == "--config") {
+            next("--config");  // 已在第一遍处理，这里消费掉值
+        } else if (a == "--status-socket") {
+            cfg.status_socket = next("--status-socket");
+        } else if (a == "--listen") {
             cfg.listen = next("--listen");
         } else if (a == "--pool") {
             cfg.pool = next("--pool");

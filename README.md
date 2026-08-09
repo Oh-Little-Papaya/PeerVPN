@@ -17,6 +17,9 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **IPv6 overlay（可选）**：supernode `--pool-v6 fd00:10::/64` 配置 v6 虚拟网段（不配则纯 v4 行为不变）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生，复用 v4 绑定，无额外分配状态），随 REGISTER_ACK（POOL_CIDR6 TLV）下发；TUN 用 `ip -6 addr add` 配置（v6 配置失败只告警退化为纯 v4）。数据面按 v6 目的地址低 32 位反查 peer；exit node 支持 v6 出访（ip6tables NAT66 + v6 策略路由，best effort）。
 - **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
 - **批量收发**：UDP 收包用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包）、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/32；TUN 读保持非阻塞 read 循环榨干。loopback 基准（200k 包 × 1200B）：接收吞吐 +约 30%，发送持平无回归。
+- **状态查询 IPC**：运行中的节点监听 unix socket（默认 `<data-dir>/peervpn.sock`，`--status-socket` 可改），`peervpn status [--socket <path>]` 输出纯文本 kv 快照——角色/node_id/虚拟 IP/supernode 连接状态/peer 列表（路径状态、会话年龄、出口 RTT）/当前出口/收发计数；supernode 侧为注册表、候选地址数与中继/注册计数。
+- **优雅停机**：SIGINT/SIGTERM 退出前逐项撤销本进程添加的系统配置——use-exit 的 `ip rule`（fwmark 0x70 / not to <网段>）与路由表 100、exit node 的 iptables/ip6tables MASQUERADE（v4+v6 策略路由同理），并删除 status socket 文件；规则在添加成功时登记删除命令，退出时逆序执行，不留残留。
+- **配置文件**：`--config <file>` 支持 TOML 子集（手写解析不引库）：`#` 注释、可选 `[edge]`/`[supernode]` 节（角色专属项，顶层为公共项）、`key = value`（字符串/布尔/字符串数组）。所有命令行参数都有同名配置项（`supernode = ["ip:9000", ...]` 数组对应可重复的 `--supernode`）；命令行同名项覆盖配置文件（CLI 出现 `--supernode` 时整体替换数组）。
 
 ## 构建
 
@@ -27,7 +30,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 bash third_party/fetch_libsodium.sh
 
 cmake -B build && cmake --build build
-ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状态机与出口选择 / 绑定，共 7 项）
+ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状态机与出口选择 / 绑定 / 配置文件，共 8 项）
 ./build/bench_mmsg       # 批量收发（recvmmsg/sendmmsg）vs 逐包收发的 loopback 吞吐基准
 ```
 
@@ -57,7 +60,38 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 #   --relay-only   强制所有流量经 supernode 中继（打洞失败的兜底/调试用）
 #   --name edge1   节点名（仅日志）
 #   --psk <hex64>  预共享密钥准入（supernode 与 edge 双向配置一致才准入；不配则开放注册）
+#   --config <file>      配置文件（TOML 子集，见下）；命令行同名项覆盖配置文件
+#   --status-socket <p>  状态查询 unix socket 路径（默认 <data-dir>/peervpn.sock，"off" 关闭）
+
+# 运行中查询节点状态（纯文本 kv 输出，脚本可直接 grep）
+peervpn status --socket /var/lib/peervpn/peervpn.sock
 ```
+
+配置文件示例（`--config /etc/peervpn.conf`，全部命令行参数都有同名配置项）：
+
+```toml
+# 顶层为公共项；[edge] / [supernode] 节只对本角色生效
+supernode = ["1.2.3.4:9000", "[2001:db8::1]:9000"]   # 数组，对应可重复的 --supernode
+tun = "pvpn0"
+data_dir = "/var/lib/peervpn"
+name = "edge1"
+# relay_only = false
+# use_exit = true
+# exit_via = "10.0.0.4"
+# exit_probe = "114.114.114.114"
+# psk = "<hex64>"
+# status_socket = "/run/peervpn.sock"
+
+[supernode]
+# listen = "0.0.0.0:9000"
+# pool = "10.0.0.0/24"
+# pool_v6 = "fd00:10::/64"
+```
+
+优雅停机：SIGINT/SIGTERM（如 `docker stop`、systemd 默认）即触发清理——use-exit 的
+`ip rule`/路由表 100、exit node 的 MASQUERADE（含 v6 NAT66/策略路由）逐条撤销，
+status socket 文件删除，日志可见 `cleanup:` 逐条记录；退出后 `ip rule` /
+`iptables -t nat -S` 无残留。
 
 完整参数见 `peervpn`（无参数运行输出 usage）。
 
@@ -66,7 +100,7 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
 ```bash
-docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 13 个 docker 场景
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 16 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
 docker/run_tests.sh m5 m6           # 只跑指定场景
 docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
@@ -86,7 +120,7 @@ docker/run_tests.sh --list          # 列出所有测试名
 unit           PASS   35s
 m1             PASS   41s
 ...
-总计: 16  通过: 16  失败: 0
+总计: 17  通过: 17  失败: 0
 ALL TESTS PASSED
 ```
 
@@ -94,7 +128,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 |
+| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 / 配置文件解析器（含畸形输入）与 --config 集成 |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP）；**同网段直连走局域网候选地址**（日志断言） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |
@@ -110,6 +144,7 @@ ALL TESTS PASSED
 | `m12` | supernode 绑定持久化（改进 13）：重启 SN 容器后绑定保留（新 edge 拿不到已绑定 IP），edge 重启拿回同一 vip |
 | `m13` | IPv6 underlay（改进 16）：SN 监听 `[::]`，edge 用 v6 地址注册；注册来源/直连锁定均为 v6 地址（日志断言），ping 通 v4 虚拟 IP 证明 v6 传输通道端到端工作，SN 0 DATA 中继 |
 | `m14` | IPv6 overlay（改进 16）：`--pool-v6 fd00:14::/64`，TUN 派生 v6 虚拟地址（前缀 \| v4 vip 低 32 位，断言派生结果）；edge 间 ping6 虚拟 v6 地址（underlay 故意走 v4）；v6 出访经出口节点（ping6 出口节点 eth0 v6 地址 + NAT66 转发日志断言） |
+| `s1` | 运维三件套（改进 17/18/19）：`peervpn status` 断言 SN/edge 快照关键字段（注册表/路径/会话/计数）；edge 用 `--config` 配置文件启动 + CLI 覆盖断言；SIGTERM 优雅停机后断言 `ip rule`/表 100/MASQUERADE/status socket 无残留 |
 
 ## 已知限制
 

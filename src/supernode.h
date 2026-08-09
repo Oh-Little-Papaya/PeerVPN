@@ -11,6 +11,7 @@
 #include "log.h"
 #include "peer.h"
 #include "proto.h"
+#include "status.h"
 #include "transport.h"
 
 namespace pvpn {
@@ -55,6 +56,15 @@ private:
     std::string bindings_path_;            // <data-dir>/bindings（改进 13）
     LogThrottle relay_log_throttle_;       // 中继日志限速（M7）
     LogThrottle relay_drop_throttle_;      // 中继源端认证丢弃日志限速（改进 4）
+
+    // 改进 17：状态查询快照（StatusServer 每次客户端连接时调用；纯文本 kv 行）
+    std::string build_status() const;
+    StatusServer status_;                              // 状态查询 IPC（unix socket）
+    std::chrono::steady_clock::time_point started_{};  // 启动时间（uptime 用）
+    uint64_t st_udp_rx_pkts_ = 0, st_udp_rx_bytes_ = 0;  // UDP 收包计数
+    uint64_t st_udp_tx_pkts_ = 0;                        // UDP 发包计数
+    uint64_t st_relay_pkts_ = 0, st_relay_bytes_ = 0;    // 中继转发计数
+    uint64_t st_registers_ = 0;                          // 受理的 REGISTER 数
 };
 
 } // namespace pvpn

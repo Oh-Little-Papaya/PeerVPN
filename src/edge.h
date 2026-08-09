@@ -13,6 +13,7 @@
 #include "peer.h"
 #include "proto.h"
 #include "routing.h"
+#include "status.h"
 #include "transport.h"
 
 namespace pvpn {
@@ -28,6 +29,7 @@ public:
     int run();
 
 private:
+    int run_inner();  // run() 的主体（异常时由 run() 统一清理后重抛，改进 18）
     void on_tun();
     void on_udp();
     void on_punch_tick();  // 200ms 打洞/保活 tick
@@ -79,6 +81,10 @@ private:
     // 发送攒批队列刷出（改进 15）：一个事件/定时器处理周期结束时调用；
     // 失败包计数告警（UDP 尽力而为，不重传）
     void flush_udp_tx();
+    // 改进 17：状态查询快照（StatusServer 每次客户端连接时调用；纯文本 kv 行）
+    std::string build_status() const;
+    // 改进 18：优雅停机——逆序执行已登记的清理命令（撤销策略路由/MASQUERADE 等系统配置）
+    void run_cleanup() noexcept;
     // 打洞
     void start_punch(Peer& peer);
     void send_punch(Peer& peer);
@@ -187,6 +193,14 @@ private:
     std::chrono::steady_clock::time_point last_echo_{};
     std::set<std::pair<uint32_t, uint32_t>> exit_fwd_seen_;  // 出口转发日志去重
     LogThrottle fwd_log_throttle_;                           // 转发日志限速（M7）
+
+    // 改进 17：状态查询 IPC（unix socket，默认 <data-dir>/peervpn.sock）+ 收发计数
+    StatusServer status_;
+    uint64_t st_udp_rx_pkts_ = 0, st_udp_rx_bytes_ = 0;  // UDP 收包计数
+    uint64_t st_udp_tx_pkts_ = 0, st_udp_tx_bytes_ = 0;  // UDP 发包计数
+    uint64_t st_tun_rx_pkts_ = 0, st_tun_tx_pkts_ = 0;   // TUN 读/写包计数
+    // 改进 18：本进程添加的系统配置的撤销命令（添加成功时登记，退出时逆序执行）
+    std::vector<std::string> cleanup_cmds_;
 };
 
 } // namespace pvpn
