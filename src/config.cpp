@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "acl.h"
 #include "configfile.h"
 #include "log.h"
 
@@ -17,7 +18,7 @@ static const char* kUsage = R"(usage:
                [--route <cidr> ... [--no-route-snat]] [--psk <hex64>]
   peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
 
-通用选项：--config <file>（配置文件，命令行同名项覆盖之）、--status-socket <path>（"off" 关闭）
+通用选项：--config <file>（配置文件，命令行同名项覆盖之；访问控制见配置文件 [acl] 节，README 有示例）、--status-socket <path>（"off" 关闭）
 )";
 
 // 64 个 hex 字符 -> 32B PSK
@@ -52,6 +53,33 @@ static void apply_config_file(Config& cfg, const std::string& path) {
     ConfFile cf = parse_config_file(path);
     const char* role_sec = cfg.role == Role::Edge ? "edge" : "supernode";
     cf.for_each([&](const std::string& sec, const std::string& key, const ConfValue& v) {
+        // 改进 24：[acl] 节（仅 edge 生效；supernode 中继不解密 DATA，无执行点）。
+        // 规则合法性在加载时即校验（启动期快速报错，与 psk 一致）
+        if (sec == "acl") {
+            if (cfg.role != Role::Edge) return;
+            cfg.acl_configured = true;
+            if (key == "allow") {
+                if (!v.is_array)
+                    throw std::invalid_argument("config key 'acl.allow' expects an array of strings");
+                for (const auto& r : v.arr) {
+                    AclRule rule;
+                    if (!acl_parse_rule(r, rule))
+                        throw std::invalid_argument("invalid acl allow rule: " + r);
+                }
+                cfg.acl_rules = v.arr;
+            } else if (key == "default") {
+                if (v.is_array)
+                    throw std::invalid_argument("config key 'acl.default' expects a scalar value");
+                bool accept = false;
+                if (!acl_parse_default(v.str, accept))
+                    throw std::invalid_argument("invalid acl default (expect accept/deny): " + v.str);
+                cfg.acl_default = v.str;
+            } else {
+                log(LogLevel::Warn, "config: unknown key '%s' (section [acl]), ignored",
+                    key.c_str());
+            }
+            return;
+        }
         if (!sec.empty() && sec != role_sec) return;  // 其他角色的节不生效
         auto scalar = [&]() -> const std::string& {
             if (v.is_array)

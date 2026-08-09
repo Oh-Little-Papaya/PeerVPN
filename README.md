@@ -12,7 +12,8 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **节点漫游快速收敛**：edge 每 5s 枚举本机接口地址，发现变化立即重注册并对所有 Direct peer 主动 PUNCH 重建映射；收到已知 peer 新地址的合法包立即更新锁定地址；supernode 在节点注册地址变化时主动把新地址推送给其余 peer。漫游后秒级恢复，不再依赖 45s 心跳超时。
 - **多跳路由**：签名距离矢量路由交换（ROUTE_UPDATE，毫秒级时间戳防重放 + **毒化逆转**（下一跳为接收方的路由以跳数=16 回告）+ **失效立即触发不可达通告**），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
 - **出口节点（exit node）**：节点可宣告为出口（带**连通性自测**：周期 TCP 探测 `--exit-probe` 目标，连续失败自动撤回宣告、恢复自动重新宣告）；其他节点自动选择出口（跳数优先——多路径通告按出口节点分别记录取最优，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
-- **子网路由（subnet router）**：节点用 `--route <cidr>`（可重复，v4/v6）把自己所在的内网网段宣告进 overlay（ROUTE_UPDATE 签名传播，复用距离矢量机制），其他节点零配置即可经它访问该网段主机——学到网段路由的节点自动把网段导入 TUN（独立路由表 101 + fwmark 规则防止 peervpn 自身流量回环）；宣告节点开 ip_forward 转发进内网，`--route-snat`（默认开）对转发流量做 MASQUERADE 免配内网回程路由。支持多跳（A→B→R→内网）；多节点宣告同一网段时跳数最小者生效并告警冲突；origin 存活用 ECHO 探测判死，死后网段路由秒级撤销。本批次不做 ACL：宣告即全员可用。
+- **子网路由（subnet router）**：节点用 `--route <cidr>`（可重复，v4/v6）把自己所在的内网网段宣告进 overlay（ROUTE_UPDATE 签名传播，复用距离矢量机制），其他节点零配置即可经它访问该网段主机——学到网段路由的节点自动把网段导入 TUN（独立路由表 101 + fwmark 规则防止 peervpn 自身流量回环）；宣告节点开 ip_forward 转发进内网，`--route-snat`（默认开）对转发流量做 MASQUERADE 免配内网回程路由。支持多跳（A→B→R→内网）；多节点宣告同一网段时跳数最小者生效并告警冲突；origin 存活用 ECHO 探测判死，死后网段路由秒级撤销。默认宣告即全员可用，可用 ACL（下条）限制谁能访问。
+- **ACL 访问控制**：配置文件 `[acl]` 节配置入向白名单（仅 edge 生效）：`allow = ["<源> -> <目的>[:端口]", ...]`（源/目的为虚拟 IP、网段或 `*`，v6 带端口用 `[addr]:port` 写法），`default = "accept"/"deny"`（配了 `[acl]` 缺省即 deny，不配 `[acl]` 全放行保持原行为）。执行点在 DATA 解密之后——源身份是 AEAD 认证过的节点及其绑定虚拟 IP（内层 IP 源地址可伪造，不参与判定）；端口只匹配 TCP/UDP，其他协议按 IP 层匹配；规则按配置顺序首个命中即放行。一个执行点同时覆盖"谁能访问我本机"与"谁能经我访问我宣告的网段/出口"（出口/子网路由节点用它限制使用方）。ACL 在启动时加载，改动需重启节点。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
 - **IPv6 underlay**：节点间 UDP 通道支持 IPv6——双栈 socket（`IPV6_V6ONLY=0`）同端口收发 v4/v6；supernode `--listen '[::]:9000'`，edge `--supernode '[2001:db8::1]:9000'`（v6 字面量必须带方括号）；候选地址 TLV 支持 v6（ADDR6/PEER_ENTRY6/PEER_ADDRS6），打洞/中继/漫游在 v6 下自然工作（v6 无 NAT，不做端口喷扫）。内部 v4 地址一律保持 AF_INET 表示（v4-mapped 只在 socket 收发边界转换），v4 行为零变化。
 - **IPv6 overlay（可选）**：supernode `--pool-v6 fd00:10::/64` 配置 v6 虚拟网段（不配则纯 v4 行为不变）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生，复用 v4 绑定，无额外分配状态），随 REGISTER_ACK（POOL_CIDR6 TLV）下发；TUN 用 `ip -6 addr add` 配置（v6 配置失败只告警退化为纯 v4）。数据面按 v6 目的地址低 32 位反查 peer；exit node 支持 v6 出访（ip6tables NAT66 + v6 策略路由，best effort）。
@@ -98,6 +99,15 @@ name = "edge1"
 # sn_fingerprint = ["1.2.3.4:9000=<64hex>"]   # 数组，对应可重复的 --sn-fingerprint
 # status_socket = "/run/peervpn.sock"
 
+# [acl]   # 访问控制（仅 edge 生效；不配此节 = 全放行；配了缺省 default deny）
+# default = "deny"          # 无规则命中时的策略："accept" / "deny"
+# allow = [                 # 白名单："源 -> 目的[:端口]"，网段/单 IP/* 通配，按顺序首个命中放行
+#   "10.0.0.2 -> 10.0.0.3",         # 只允许 10.0.0.2 访问 10.0.0.3
+#   "10.0.0.0/24 -> 192.168.50.0/24",  # VPN 全网段可经本机访问宣告的内网网段
+#   "* -> 10.0.0.4:22",             # 任何人可访问 10.0.0.4 的 SSH（端口只匹配 TCP/UDP）
+#   "* -> [fd00:10::4]:22",         # v6 目的带端口用方括号写法
+# ]
+
 [supernode]
 # listen = "0.0.0.0:9000"
 # pool = "10.0.0.0/24"
@@ -116,7 +126,7 @@ status socket 文件删除，日志可见 `cleanup:` 逐条记录；退出后 `i
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
 ```bash
-docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 17 个 docker 场景
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 18 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
 docker/run_tests.sh m5 m6           # 只跑指定场景
 docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
@@ -136,7 +146,7 @@ docker/run_tests.sh --list          # 列出所有测试名
 unit           PASS   35s
 m1             PASS   41s
 ...
-总计: 18  通过: 18  失败: 0
+总计: 19  通过: 19  失败: 0
 ALL TESTS PASSED
 ```
 
@@ -144,7 +154,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 签名查重缓存与 supernode 指纹预置 / ECHO 探测认证 / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 / 配置文件解析器（含畸形输入）与 --config 集成 |
+| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 签名查重缓存与 supernode 指纹预置 / ECHO 探测认证 / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 / 配置文件解析器（含畸形输入）与 --config 集成 / ACL 规则解析与匹配 |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP）；**同网段直连走局域网候选地址**（日志断言） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |
@@ -162,6 +172,7 @@ ALL TESTS PASSED
 | `m14` | IPv6 overlay（改进 16）：`--pool-v6 fd00:14::/64`，TUN 派生 v6 虚拟地址（前缀 \| v4 vip 低 32 位，断言派生结果）；edge 间 ping6 虚拟 v6 地址（underlay 故意走 v4）；v6 出访经出口节点（ping6 出口节点 eth0 v6 地址 + NAT66 转发日志断言） |
 | `s1` | 运维三件套（改进 17/18/19）：`peervpn status` 断言 SN/edge 快照关键字段（注册表/路径/会话/计数）；edge 用 `--config` 配置文件启动 + CLI 覆盖断言；SIGTERM 优雅停机后断言 `ip rule`/表 100/MASQUERADE/status socket 无残留 |
 | `s2` | 子网路由（改进 23）：R 配 `--route 192.168.50.0/24` 宣告内网，A 经 B **多跳** ping 通只在内网的主机 H（零配置学到路由 + 表 101 断言 + R 的 SNAT/转发日志 + B 转发 + SN 零中继）；ping 网段内不存在的主机失败（负面对照）；**杀 R 后 A 撤销网段路由**（ECHO 判死 + 毒化传播，实测 19s） |
+| `s3` | ACL 访问控制（改进 24）：A 配 `[acl]` 白名单只允许 B 的虚拟 IP（缺省 default deny）——B→A、A→B、B↔C ping 通，C→A ping 不通且 A 有 `acl: deny <C vip> -> <A vip>` 日志（证明是 ACL 拦截而非连通性问题） |
 
 ## 已知限制
 
@@ -171,5 +182,5 @@ ALL TESTS PASSED
 - supernode 公钥信任默认为 TOFU（首次信任）；可用 `--sn-fingerprint` 预置公钥指纹（`--show-fingerprint` 在 SN 上打印）消除首信窗口，未预置时首次接入被中间人劫持不在防护范围内。
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。
-- 子网路由（改进 23）：**无 ACL**——宣告即全员可用（任何网内节点都能访问任一宣告网段），访问控制留待后续批次；宣告网段与本机接口网段重叠的节点不安装该网段的内核路由（告警冲突），这类节点无法用 overlay 访问该网段；子网转发流量不走 supernode 中继（Relayed 不算可达路径，origin 须经直连/多跳路由可达）；宣告网段内不应包含其他 overlay 节点的 underlay 地址（该网段会被导入各节点 TUN）。
+- 子网路由（改进 23）：默认宣告即全员可用，访问控制用 `[acl]` 配置（改进 24，仅入向白名单、启动时加载改动需重启）；宣告网段与本机接口网段重叠的节点不安装该网段的内核路由（告警冲突），这类节点无法用 overlay 访问该网段；子网转发流量不走 supernode 中继（Relayed 不算可达路径，origin 须经直连/多跳路由可达）；宣告网段内不应包含其他 overlay 节点的 underlay 地址（该网段会被导入各节点 TUN）。
 - IPv6：underlay（节点间 UDP 通道）v4/v6 双栈支持；v6 打洞假设无 NAT（不做端口预测喷扫，NAT66 环境未验证）。overlay 的 v6 出访为 best effort（NAT66 依赖系统 ip6tables；v6 转发/策略路由配置失败只告警退化为纯 v4）；v6 出访仅端到端验证过"目的为出口节点自身 v6 地址"的路径（m14），经第三台主机的完整 NAT66 转发未做端到端验证。v6 虚拟地址派生要求池前缀 ≤ /96。

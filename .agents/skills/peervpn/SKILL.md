@@ -17,7 +17,8 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - 转包统一外层头部 `type(1B)|dst_id(16B)|src_id(16B)|ttl(1B)`，控制消息 payload 是 TLV。转发节点只读头部、ttl-1。
 - 选路优先级：**Direct 直连 > 多跳路由 > supernode 中继**。打洞状态机 Idle/Punching/Direct/Relayed 只决定"到下一跳 peer 的真实地址怎么发"。
 - 路由：签名距离矢量（ROUTE_UPDATE，毒化逆转，跳数上限 16，60s 过期，下一跳失联级联删除；**多路径记录**——同一目的各下一跳记录全保留，最优消失次优回填）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口；出口候选按 origin 分通告者记录跳数取最优。
-- 子网路由（改进 23）：edge `--route <cidr>`（可重复，v4/v6）把内网网段宣告进 overlay（ROUTE_UPDATE 的 SUBNET_ENTRY，"经 origin 可访问 net/prefix"，随路由签名传播）；学习侧按（网段,origin,通告者）三级记录，最长前缀匹配取最优 origin（跳数小者优先，**Relayed 不算可达**——幻影路径防环），网段装表 101（fwmark 0x70 走主表防自身流量回环）；宣告节点 ip_forward 转发 + `--route-snat`（默认开）MASQUERADE 免回程配置；origin 用 ECHO 探测判死（3 次未应答删宣告+毒化）。无 ACL（宣告即全员可用，下一批次）。
+- 子网路由（改进 23）：edge `--route <cidr>`（可重复，v4/v6）把内网网段宣告进 overlay（ROUTE_UPDATE 的 SUBNET_ENTRY，"经 origin 可访问 net/prefix"，随路由签名传播）；学习侧按（网段,origin,通告者）三级记录，最长前缀匹配取最优 origin（跳数小者优先，**Relayed 不算可达**——幻影路径防环），网段装表 101（fwmark 0x70 走主表防自身流量回环）；宣告节点 ip_forward 转发 + `--route-snat`（默认开）MASQUERADE 免回程配置；origin 用 ECHO 探测判死（3 次未应答删宣告+毒化）。
+- ACL 访问控制（改进 24）：配置文件 `[acl]` 节入向白名单（仅 edge），`allow = ["src -> dst[:port]", ...]` + `default`（不配 [acl] 全放行；配了缺省 deny）。执行点在 handle_data 解密后——源取 AEAD 认证的对端绑定 vip（内层源 IP 可伪造不用），首个命中放行，端口只匹配 TCP/UDP；同一执行点覆盖本机/宣告网段/出口三种访问。启动时加载，改动需重启。
 - 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
 
 ## 代码地图（src/）
@@ -32,6 +33,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - `edge.*`：**核心状态机**（注册/打洞/会话/选路/转发/出口选择/rekey，改动最频繁）。打洞增强（M8）：注册时枚举本机接口上报局域网候选地址；Punching 中向全部候选并行 PUNCH；与普通打洞并行做端口预测喷扫 send_spray（5 轮 × 64 端口 × 200ms）。on_punch_tick/select_exit 的决策逻辑已抽出到 punch_tick/select_best_exit，本类只留副作用（日志/毒化/收发）
 - `supernode.*`：注册表（验签 + 可选 PSK 准入，每节点记录多候选地址并全量下发）、地址分配（`--pool` 为 VPN 网段唯一事实来源，REGISTER_ACK 经 POOL_CIDR TLV 下发；**`--pool-v6` 可选 v6 网段**（POOL_CIDR6 下发，v6 vip 由前缀 | v4 vip 低 32 位派生，无额外绑定，改进 16）；node_id→vip 绑定持久化在 `<data-dir>/bindings`，原子重写、启动加载）、PEER_QUERY 协助、中继转发（源端认证：src 已注册且注册地址==来源地址）
 - `binding.*`：supernode 绑定表持久化（保存/加载/原子重写）与地址分配策略（改进 13，单测 tests/test_binding.cpp）
+- `acl.*`：ACL 规则解析与匹配（改进 24，纯逻辑可单测 tests/test_acl.cpp；执行点在 edge handle_data 解密后）
 - `log.h`：日志 + LogThrottle 限速
 
 ## 构建与测试
@@ -61,7 +63,7 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 
 ## 调试技巧
 
-- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`spray:`（端口预测喷扫轮次）、`learned peer ... candidates=N`（候选地址数）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）、`exit probe ... ok/failed`、`withdrawing exit advertisement` / `advertising exit capability`（出口自测状态切换）、`subnet route <cidr> via <id>`（网段路由学习/生效/撤销）、`route: forward`（子网转发）、`subnet origin ... lost`（origin 探测判死）。
+- 关键日志：`session established`（E2E 握手）、`path to ...: direct/relayed`（打洞结果）、`spray:`（端口预测喷扫轮次）、`learned peer ... candidates=N`（候选地址数）、`fwd:`（多跳转发）、`relay:`（SN 中继）、`exit: forward`（出口转发）、`exit node: <id> (hops=N)`（出口选择）、`exit probe ... ok/failed`、`withdrawing exit advertisement` / `advertising exit capability`（出口自测状态切换）、`subnet route <cidr> via <id>`（网段路由学习/生效/撤销）、`route: forward`（子网转发）、`subnet origin ... lost`（origin 探测判死）、`acl: deny <src> -> <dst>`（ACL 拒绝，限速）。
 - 判路径是否正确：数 supernode 的中继 DATA 数——直连/多跳场景应为 0。
 - 进容器看状态：`docker exec <c> ip -4 -o addr show dev pvpn0`、`ip rule`、`ip route show table 100`、conntrack 表查打洞映射。
 - 转发类日志已限速（LogThrottle，+N suppressed 是正常计数不是丢包）。
@@ -90,6 +92,6 @@ peervpn edge --supernode 1.2.3.4:9000 --route 192.168.1.0/24  # 子网路由：�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥默认 TOFU 首信风险（可用 --sn-fingerprint 预置指纹消除）；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）；v6 出访 NAT66 为 best effort 且仅验证过到出口节点自身的路径（m14），v6 打洞假设无 NAT（NAT66 环境未验证）；子网路由无 ACL（宣告即全员可用）、子网流量不走中继。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥默认 TOFU 首信风险（可用 --sn-fingerprint 预置指纹消除）；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的真·conntrack 死锁喷扫无法稳定覆盖（中继兜底）；v6 出访 NAT66 为 best effort 且仅验证过到出口节点自身的路径（m14），v6 打洞假设无 NAT（NAT66 环境未验证）；子网流量不走中继；ACL 仅入向白名单、启动时加载（改动需重启）。
 - docker 出口场景（m6/m7_failover/m10）必须给 exit 容器传 `--exit-probe 203.0.113.1`（默认探测目标在测试拓扑不可达，不传则 exit 永不宣告）。
-- 后续增强候选：子网路由 ACL、exit 多探测点表决。
+- 后续增强候选：exit 多探测点表决、ACL 热加载（SIGHUP 重读配置）。

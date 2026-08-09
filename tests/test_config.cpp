@@ -267,6 +267,61 @@ static void test_sn_fingerprint_args() {
     assert(threw);  // 配置文件里的坏指纹同样报错
 }
 
+// 改进 24：[acl] 节集成——edge 生效（规则原文/默认策略进 Config，合法性加载时校验），
+// supernode 忽略；畸形规则/非法 default 抛 invalid_argument
+static void test_acl_config() {
+    std::string conf = write_conf("acl.conf", R"(
+supernode = ["172.33.0.2:9000"]
+
+[acl]
+default = "accept"
+allow = ["10.0.0.2 -> 10.0.0.3", "* -> 10.0.0.4:22", "10.0.0.0/24 -> 192.168.50.0/24"]
+unknown_acl_key = 1   # 未知 key 告警忽略，不报错
+)");
+    {
+        Config cfg = run_args({"peervpn", "edge", "--config", conf});
+        assert(cfg.acl_configured);
+        assert(cfg.acl_default == "accept");
+        assert(cfg.acl_rules.size() == 3);
+        assert(cfg.acl_rules[1] == "* -> 10.0.0.4:22");
+    }
+    // supernode 角色忽略 [acl]（中继不解密 DATA，无执行点）
+    {
+        Config cfg = run_args({"peervpn", "supernode", "--config", conf});
+        assert(!cfg.acl_configured);
+        assert(cfg.acl_rules.empty());
+    }
+    // 畸形规则 / 非法 default 加载即报错
+    bool threw = false;
+    try {
+        run_args({"peervpn", "edge", "--config",
+                  write_conf("badacl1.conf", "supernode = [\"1.1.1.1:9000\"]\n"
+                                             "[acl]\nallow = [\"10.0.0.2\"]\n")});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+    threw = false;
+    try {
+        run_args({"peervpn", "edge", "--config",
+                  write_conf("badacl2.conf", "supernode = [\"1.1.1.1:9000\"]\n"
+                                             "[acl]\ndefault = \"drop\"\n")});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+    // allow 写成标量同样报错
+    threw = false;
+    try {
+        run_args({"peervpn", "edge", "--config",
+                  write_conf("badacl3.conf", "supernode = [\"1.1.1.1:9000\"]\n"
+                                             "[acl]\nallow = \"* -> 10.0.0.4\"\n")});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+}
+
 int main() {
     char tmpl[] = "/tmp/pvpn-test-config-XXXXXX";
     const char* dir = mkdtemp(tmpl);
@@ -280,6 +335,7 @@ int main() {
     test_config_file_integration();
     test_config_bad_values();
     test_sn_fingerprint_args();
+    test_acl_config();
     std::printf("test_config PASSED\n");
     return 0;
 }

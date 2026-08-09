@@ -40,6 +40,12 @@ struct Config {
     // 做 MASQUERADE（SNAT 到本节点内网 IP），内网主机无需配回 10.x 的回程路由
     bool route_snat = true;
 
+    // 改进 24：ACL 访问控制（仅配置文件 [acl] 节，仅 edge 生效；语义见 acl.h）。
+    // 规则原文形如 "10.0.0.2 -> 10.0.0.3" / "* -> 10.0.0.4:22"，启动时解析（acl_parse_rule）
+    bool acl_configured = false;          // 配置文件出现 [acl] 节条目
+    std::string acl_default;              // "accept"/"deny"；空 = 缺省（配了 [acl] 时缺省 deny）
+    std::vector<std::string> acl_rules;   // allow 规则原文（"src -> dst[:port]"）
+
     // edge / supernode 共用
     std::string data_dir = "/var/lib/peervpn";  // 身份密钥（identity.key）持久化目录
     std::optional<std::array<uint8_t, 32>> psk;  // --psk <64hex>：控制面 PSK 准入门（改进 3，双向一致才准入）

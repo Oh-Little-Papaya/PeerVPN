@@ -26,6 +26,7 @@ add_executable(peervpn
     src/main.cpp
     src/config.cpp
     src/configfile.cpp
+    src/acl.cpp
     src/status.cpp
     src/tun.cpp
     src/transport.cpp
@@ -101,8 +102,15 @@ add_executable(test_config
     tests/test_config.cpp
     src/config.cpp
     src/configfile.cpp
+    src/acl.cpp
 )
 target_include_directories(test_config PRIVATE ${SODIUM_INCLUDE_DIR})
+
+# 改进 24：ACL 规则解析与匹配
+add_executable(test_acl
+    tests/test_acl.cpp
+    src/acl.cpp
+)
 
 enable_testing()
 add_test(NAME proto COMMAND test_proto)
@@ -113,6 +121,7 @@ add_test(NAME peer COMMAND test_peer)
 add_test(NAME binding COMMAND test_binding)
 add_test(NAME edge COMMAND test_edge)
 add_test(NAME config COMMAND test_config)
+add_test(NAME acl COMMAND test_acl)
 
 # 改进 15 基准：批量收发 vs 逐包收发吞吐对比（不接入 ctest，手动运行）
 add_executable(bench_mmsg

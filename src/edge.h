@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "config.h"
+#include "acl.h"
 #include "crypto.h"
 #include "log.h"
 #include "peer.h"
@@ -230,6 +231,10 @@ private:
     std::chrono::steady_clock::time_point last_echo_{};
     std::set<std::pair<uint32_t, uint32_t>> exit_fwd_seen_;  // 出口/子网转发日志去重
     LogThrottle fwd_log_throttle_;                           // 转发日志限速（M7）
+
+    // 改进 24：ACL 访问控制（配置文件 [acl] 节；handle_data 解密后执行，语义见 acl.h）
+    Acl acl_;
+    LogThrottle acl_throttle_;  // ACL 拒绝日志限速
 
     // 改进 23：子网路由
     std::vector<SubnetKey> local_subnets_;   // --route 解析结果（启动时校验，已掩码）

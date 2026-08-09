@@ -1171,6 +1171,55 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
             node_id_hex(h.src).c_str(), (unsigned long long)counter);
         return;
     }
+    // 改进 24：ACL 访问控制（配置了 [acl] 节才生效）。源身份 = 外层 src 节点（AEAD 认证通过，
+    // 其绑定虚拟 IP 可信），匹配用对端虚拟 IP 而不是内层 IP 源地址（后者可伪造）。一个执行点
+    // 同时覆盖"谁能访问我本机"与"谁能经我访问我宣告的网段/出口"；拒绝则丢弃 + 限速日志
+    if (acl_.configured && plain.size() >= 20) {
+        int aver = plain[0] >> 4;
+        bool denied = false;
+        std::string src_s, dst_s;
+        if (aver == 4) {
+            uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
+                           (static_cast<uint32_t>(plain[17]) << 16) |
+                           (static_cast<uint32_t>(plain[18]) << 8) | plain[19];
+            uint8_t proto = plain[9];
+            // TCP/UDP 且非后续分片（首片/未分片才带端口）时提取目的端口；其余只按 IP 层匹配
+            uint16_t dport = 0;
+            size_t ihl = (plain[0] & 0x0f) * 4;
+            uint16_t frag = static_cast<uint16_t>((plain[6] << 8) | plain[7]);
+            if ((proto == 6 || proto == 17) && (frag & 0x1fff) == 0 && plain.size() >= ihl + 4)
+                dport = static_cast<uint16_t>((plain[ihl + 2] << 8) | plain[ihl + 3]);
+            std::array<uint8_t, 16> s{}, d{};
+            s[0] = static_cast<uint8_t>(peer->vip >> 24);
+            s[1] = static_cast<uint8_t>(peer->vip >> 16);
+            s[2] = static_cast<uint8_t>(peer->vip >> 8);
+            s[3] = static_cast<uint8_t>(peer->vip);
+            std::memcpy(d.data(), plain.data() + 16, 4);
+            denied = !acl_.allow(false, s, false, d, dport);
+            src_s = ip_to_string(peer->vip);
+            dst_s = ip_to_string(dst) + (dport != 0 ? ":" + std::to_string(dport) : "");
+        } else if (aver == 6 && plain.size() >= 40) {
+            std::array<uint8_t, 16> dst6{}, src6{};
+            std::memcpy(dst6.data(), plain.data() + 24, 16);
+            // 源 = 对端 v4 虚拟 IP 派生的 v6 虚拟地址（无 v6 池时全零，只命中 * / ::/0 规则）
+            if (pool6_set_) src6 = vip6_from_vip4(pool6_net_, peer->vip);
+            uint8_t proto = plain[6];
+            uint16_t dport = 0;  // v6 扩展头部不解析，next header 直接是 TCP/UDP 才提取端口
+            if ((proto == 6 || proto == 17) && plain.size() >= 44)
+                dport = static_cast<uint16_t>((plain[42] << 8) | plain[43]);
+            denied = !acl_.allow(true, src6, true, dst6, dport);
+            src_s = "[" + ip6_to_string(src6) + "]";
+            dst_s = "[" + ip6_to_string(dst6) + "]" +
+                    (dport != 0 ? ":" + std::to_string(dport) : "");
+        }
+        if (denied) {
+            uint64_t suppressed = 0;
+            if (acl_throttle_.allow(suppressed))
+                log(LogLevel::Warn, "acl: deny %s -> %s, dropped (+%llu suppressed)",
+                    src_s.c_str(), dst_s.c_str(), (unsigned long long)suppressed);
+            return;
+        }
+    }
     note_peer_packet(*peer, from);  // 解密成功且来自直连地址则确认直连
     peer->last_seen = now;
     sess.last_activity = now;
@@ -2294,6 +2343,20 @@ int Edge::run_inner() {
         for (const auto& e : local_subnets_)
             if (e == sk) dup = true;
         if (!dup) local_subnets_.push_back(sk);
+    }
+    // 改进 24：ACL（配置文件 [acl] 节）。规则合法性在配置加载时已校验，这里组装匹配表；
+    // 显式配置了 [acl] 而未写 default 时缺省 deny（白名单语义），未配 [acl] 全放行
+    if (cfg_.acl_configured) {
+        acl_.configured = true;
+        acl_.default_accept = cfg_.acl_default == "accept";  // 空（缺省）=> deny
+        for (const auto& r : cfg_.acl_rules) {
+            AclRule rule;
+            if (!acl_parse_rule(r, rule))
+                throw std::invalid_argument("invalid acl rule (expect src -> dst[:port]): " + r);
+            acl_.rules.push_back(rule);
+        }
+        log(LogLevel::Info, "acl: %zu allow rule(s), default %s", acl_.rules.size(),
+            acl_.default_accept ? "accept" : "deny");
     }
 
     tun_fd_ = tun_open(cfg_.tun_name);
