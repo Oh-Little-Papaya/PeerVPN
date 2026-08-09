@@ -1,5 +1,8 @@
 #include "routing.h"
 
+#include <arpa/inet.h>
+#include <cstring>
+
 namespace pvpn {
 
 const Route* RouteTable::best_of(const std::map<NodeId, Route>& paths) {
@@ -227,6 +230,16 @@ uint8_t ExitPathBook::best_hops() const {
     return best;
 }
 
+std::vector<NodeId> ExitPathBook::advertisers() const {
+    std::vector<NodeId> out;
+    out.reserve(paths_.size());
+    for (const auto& [adv, p] : paths_) {
+        (void)p;
+        out.push_back(adv);
+    }
+    return out;
+}
+
 NodeId select_best_exit(const std::map<NodeId, ExitScore>& cands) {
     NodeId best{};
     uint8_t best_hops = 255;
@@ -244,6 +257,180 @@ NodeId select_best_exit(const std::map<NodeId, ExitScore>& cands) {
         }
     }
     return best;
+}
+
+// ---------- 改进 23：子网路由簿 ----------
+
+bool subnet_key_of(const SubnetEntry& e, SubnetKey& out) {
+    if (e.prefix == 0) return false;  // /0 留给出口节点（0.0.0.0/0）语义，子网路由不收
+    out.is_v6 = e.is_v6;
+    out.prefix = e.prefix;
+    out.net.fill(0);
+    if (e.is_v6) {
+        if (e.prefix > 128) return false;
+        out.net = ip6_mask_prefix(e.net, e.prefix);
+    } else {
+        if (e.prefix > 32) return false;
+        uint32_t be;
+        std::memcpy(&be, e.net.data(), 4);
+        uint32_t masked = ntohl(be) & (~0u << (32 - e.prefix));
+        be = htonl(masked);
+        std::memcpy(out.net.data(), &be, 4);
+    }
+    return true;
+}
+
+SubnetApply SubnetRouteTable::apply(const NodeId& self, const NodeId& adv, const SubnetEntry& e) {
+    SubnetApply res;
+    if (e.origin == self) return res;  // 自己宣告的网段不学
+    SubnetKey sk;
+    if (!subnet_key_of(e, sk)) return res;
+    auto& origins = routes_[sk];
+    if (e.hops >= kMaxHops) {
+        // 撤回（不可达宣告）：只删经通告者 adv 学到的记录（改进 11 语义，防误伤其他路径）
+        auto it = origins.find(e.origin);
+        if (it == origins.end()) return res;
+        if (!it->second.remove_via(adv)) return res;
+        res.changed = true;
+        if (it->second.empty()) {
+            origins.erase(it);
+            res.origin_gone = true;
+            if (origins.empty()) routes_.erase(sk);
+        }
+        return res;
+    }
+    if (e.hops + 1 >= kMaxHops) return res;  // 跳数随传播 +1 后超限，不学
+    origins[e.origin].update(adv, e.hops + 1);
+    res.changed = true;
+    return res;
+}
+
+size_t SubnetRouteTable::expire(std::chrono::milliseconds timeout,
+                                std::vector<std::pair<SubnetKey, NodeId>>* gone) {
+    size_t n = 0;
+    for (auto sit = routes_.begin(); sit != routes_.end();) {
+        auto& origins = sit->second;
+        for (auto oit = origins.begin(); oit != origins.end();) {
+            oit->second.expire(timeout);  // 各通告者记录按自身刷新时间分别过期
+            if (oit->second.empty()) {
+                if (gone != nullptr) gone->push_back({sit->first, oit->first});
+                oit = origins.erase(oit);
+                n++;
+            } else {
+                ++oit;
+            }
+        }
+        if (origins.empty())
+            sit = routes_.erase(sit);
+        else
+            ++sit;
+    }
+    return n;
+}
+
+size_t SubnetRouteTable::remove_via(const NodeId& adv,
+                                    std::vector<std::pair<SubnetKey, NodeId>>* gone) {
+    size_t n = 0;
+    for (auto sit = routes_.begin(); sit != routes_.end();) {
+        auto& origins = sit->second;
+        for (auto oit = origins.begin(); oit != origins.end();) {
+            if (oit->second.remove_via(adv)) {
+                n++;
+                if (oit->second.empty()) {
+                    if (gone != nullptr) gone->push_back({sit->first, oit->first});
+                    oit = origins.erase(oit);
+                    continue;
+                }
+            }
+            ++oit;
+        }
+        if (origins.empty())
+            sit = routes_.erase(sit);
+        else
+            ++sit;
+    }
+    return n;
+}
+
+// 删除某 origin 在全部网段下的记录（探测判死）；affected 回填该 origin 有记录的网段
+size_t SubnetRouteTable::remove_origin(const NodeId& origin, std::vector<SubnetKey>* affected) {
+    size_t n = 0;
+    for (auto sit = routes_.begin(); sit != routes_.end();) {
+        auto& origins = sit->second;
+        if (origins.erase(origin) > 0) {
+            n++;
+            if (affected != nullptr) affected->push_back(sit->first);
+        }
+        if (origins.empty())
+            sit = routes_.erase(sit);
+        else
+            ++sit;
+    }
+    return n;
+}
+
+// 全部通告者 node_id（去重；edge 的下一跳失联级联用）
+std::vector<NodeId> SubnetRouteTable::advertisers() const {
+    std::set<NodeId> out;
+    for (const auto& [sk, origins] : routes_) {
+        (void)sk;
+        for (const auto& [origin, book] : origins) {
+            (void)origin;
+            for (const auto& adv : book.advertisers()) out.insert(adv);
+        }
+    }
+    return {out.begin(), out.end()};
+}
+
+NodeId SubnetRouteTable::best_origin(const SubnetKey& s,
+                                     const std::function<bool(const NodeId&)>& has_path) const {
+    NodeId best{};
+    uint8_t best_hops = 255;
+    bool first = true;
+    auto it = routes_.find(s);
+    if (it == routes_.end()) return best;
+    // map 按 node_id 升序迭代：严格更优才替换，跳数并列时自然取 id 小者（确定性）
+    for (const auto& [origin, book] : it->second) {
+        if (!has_path(origin)) continue;  // 无通往 origin 的路径不参选
+        uint8_t hops = book.best_hops();
+        if (first || hops < best_hops) {
+            best = origin;
+            best_hops = hops;
+            first = false;
+        }
+    }
+    return first ? NodeId{} : best;
+}
+
+bool SubnetRouteTable::match_v4(uint32_t ip_host_order, SubnetKey& out) const {
+    bool found = false;
+    for (const auto& [sk, origins] : routes_) {
+        (void)origins;
+        if (sk.is_v6) continue;
+        uint32_t be;
+        std::memcpy(&be, sk.net.data(), 4);
+        uint32_t net = ntohl(be);
+        if ((ip_host_order & (~0u << (32 - sk.prefix))) != net) continue;
+        if (!found || sk.prefix > out.prefix) {  // 最长前缀匹配
+            out = sk;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool SubnetRouteTable::match_v6(const std::array<uint8_t, 16>& ip, SubnetKey& out) const {
+    bool found = false;
+    for (const auto& [sk, origins] : routes_) {
+        (void)origins;
+        if (!sk.is_v6) continue;
+        if (!ip6_in_pool(ip, sk.net, sk.prefix)) continue;
+        if (!found || sk.prefix > out.prefix) {  // 最长前缀匹配
+            out = sk;
+            found = true;
+        }
+    }
+    return found;
 }
 
 } // namespace pvpn

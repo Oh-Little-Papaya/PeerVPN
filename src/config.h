@@ -33,6 +33,12 @@ struct Config {
     bool use_exit = false;                 // 非 VPN 网段流量经自动选择的出口节点出访
     std::string exit_via;                  // 手动指定出口节点虚拟 IP（覆盖自动选择，隐含 use_exit）
     std::string exit_probe = "114.114.114.114";  // --exit-probe：出口连通性自测目标（TCP/53，改进 10）
+    // --route <cidr>（可重复，改进 23）：把本节点所在的内网网段宣告进 overlay（子网路由，
+    // Tailscale subnet router 语义）；其他节点经本节点访问该网段的主机（开 ip_forward 转发）
+    std::vector<std::string> routes;
+    // --route-snat / --no-route-snat（默认开）：子网路由对"VPN 网段 -> 宣告网段"的转发流量
+    // 做 MASQUERADE（SNAT 到本节点内网 IP），内网主机无需配回 10.x 的回程路由
+    bool route_snat = true;
 
     // edge / supernode 共用
     std::string data_dir = "/var/lib/peervpn";  // 身份密钥（identity.key）持久化目录

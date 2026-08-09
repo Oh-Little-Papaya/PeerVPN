@@ -135,19 +135,24 @@ InitAction classify_handshake_init(SessionState state, uint64_t last_init_ts, ui
 
 // ---------- ROUTE_UPDATE（距离矢量通告，长期密钥签名） ----------
 
-// payload = TIMESTAMP(8B BE) + ROUTE_ENTRY(17B)*n + EXIT_ENTRY(17B)*m + SIGNATURE(64B)，TLV 编码。
+// payload = TIMESTAMP(8B BE) + ROUTE_ENTRY(17B)*n + EXIT_ENTRY(17B)*m
+// + SUBNET_ENTRY(22B)*k / SUBNET_ENTRY6(34B)*k（子网路由，改进 23）+ SIGNATURE(64B)，TLV 编码。
 // EXIT_ENTRY 的 dest 是出口节点的 node_id（即宣告 "0.0.0.0/0 via 该节点"）。
+// SUBNET_ENTRY 宣告 "经 origin 可访问 net/prefix 网段"（Tailscale subnet router 语义）。
 // 时间戳为墙钟毫秒（改进 9，与握手 INIT 时间戳同风格）：秒级精度下同秒两次通告后者会被
 // 误拒，毫秒级避免该问题。与旧 4B 秒级格式不兼容（项目无线上旧节点顾虑，直接切换）。
-// 签名覆盖："PVPN-RTU" || advertiser_id || timestamp(8B BE) || 0x01 || 路由条目 || 0x02 || 出口条目。
+// 签名覆盖："PVPN-RTU" || advertiser_id || timestamp(8B BE) || 0x01 || 路由条目
+//   || 0x02 || 出口条目 || 0x03 || 网段条目（网段条目编码为定长规范形式：
+//   origin(16B) || is_v6(1B) || net(16B，v4 置前 4 字节) || prefix(1B) || hops(1B)）。
 // last_accepted_ts：本端已接受的该通告者最大时间戳，防旧通告重放。
 std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
                                         const std::vector<RouteEntry>& entries,
-                                        const std::vector<RouteEntry>& exit_entries);
+                                        const std::vector<RouteEntry>& exit_entries,
+                                        const std::vector<SubnetEntry>& subnet_entries);
 bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& expected_pk,
                          const NodeId& advertiser_id, uint64_t last_accepted_ts,
                          uint64_t& ts_out, std::vector<RouteEntry>& out,
-                         std::vector<RouteEntry>& exits_out);
+                         std::vector<RouteEntry>& exits_out, std::vector<SubnetEntry>& subnets_out);
 
 // ---------- 控制面签名 + PSK 准入 + supernode 公钥 TOFU（改进 3）----------
 //

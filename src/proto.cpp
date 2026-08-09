@@ -434,6 +434,51 @@ uint32_t vip4_from_vip6(const std::array<uint8_t, 16>& vip6) {
     return ntohl(be);
 }
 
+bool cidr_from_string(const std::string& s, bool& is_v6, std::array<uint8_t, 16>& net_masked,
+                      uint8_t& prefix) {
+    auto slash = s.find('/');
+    if (slash == std::string::npos) return false;
+    std::string ip = s.substr(0, slash);
+    std::string plen = s.substr(slash + 1);
+    if (plen.empty() || plen.size() > 3) return false;
+    int p = 0;
+    for (char c : plen) {  // 前缀长度必须是纯十进制数字
+        if (c < '0' || c > '9') return false;
+        p = p * 10 + (c - '0');
+    }
+    net_masked.fill(0);
+    if (ip.find(':') != std::string::npos) {  // v6
+        if (p < 0 || p > 128) return false;
+        std::array<uint8_t, 16> a{};
+        if (!ip6_from_string(ip, a)) return false;
+        is_v6 = true;
+        prefix = static_cast<uint8_t>(p);
+        net_masked = ip6_mask_prefix(a, p);
+        return true;
+    }
+    if (p < 0 || p > 32) return false;  // v4
+    uint32_t a = 0;
+    if (!ip_from_string(ip, a)) return false;
+    is_v6 = false;
+    prefix = static_cast<uint8_t>(p);
+    uint32_t masked = p == 0 ? 0 : (a & (~0u << (32 - p)));
+    uint32_t be = htonl(masked);
+    std::memcpy(net_masked.data(), &be, 4);
+    return true;
+}
+
+std::string cidr_to_string(bool is_v6, const std::array<uint8_t, 16>& net, uint8_t prefix) {
+    std::string ip;
+    if (is_v6) {
+        ip = ip6_to_string(net);
+    } else {
+        uint32_t be;
+        std::memcpy(&be, net.data(), 4);
+        ip = ip_to_string(ntohl(be));
+    }
+    return ip + "/" + std::to_string(prefix);
+}
+
 std::string node_id_hex(const NodeId& id) {
     static const char* digits = "0123456789abcdef";
     std::string out;

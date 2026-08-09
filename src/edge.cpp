@@ -38,6 +38,10 @@ constexpr auto kEchoInterval = std::chrono::seconds(5);       // 出口候选 RT
 constexpr int kExitMaxFail = 3;         // ECHO 连续失败这么多次判出口死亡（M7 快速切换）
 constexpr uint32_t kSelfFwmark = 0x70;  // peervpn 自身 UDP 的 SO_MARK（策略路由例外）
 constexpr int kExitTable = 100;         // use-exit 策略路由表号
+// 改进 23：学到的子网路由装在独立表 101（主表之前经 priority 250 规则查阅）；
+// peervpn 自身 UDP（SO_MARK 0x70）经 priority 150 规则永远走主表——否则打洞/注册包
+// 的目的地址落在宣告网段内时会被网段路由劫回 TUN，经 overlay 绕回形成环路
+constexpr int kSubnetTable = 101;
 // 改进 10：出口连通性自测参数（TCP connect 到 --exit-probe，不依赖 raw socket）
 constexpr auto kExitProbeInterval = std::chrono::seconds(10);  // 自测周期
 constexpr auto kExitProbeTimeout = std::chrono::seconds(3);    // 单次探测超时
@@ -249,6 +253,8 @@ void Edge::handle_register_ack(const Header& h, const uint8_t* payload, size_t l
         // M6：出口/用出口的节点在 TUN 配好后做一次性系统配置
         if (cfg_.exit_node) setup_exit_node();
         if (cfg_.use_exit) setup_exit_client();
+        // 改进 23：配了 --route 的节点启用子网路由（ip_forward + 宣告网段的 SNAT）
+        if (!local_subnets_.empty()) setup_subnet_router();
     } else if (vip != my_vip_) {
         // M1 简化：同一会话内 IP 变化只记录，不重新配置（重启后即恢复）
         log(LogLevel::Warn, "supernode reassigned vip %s -> %s, keeping current",
@@ -564,6 +570,18 @@ void Edge::handle_punch(const Header& h, const sockaddr_storage& from) {
 void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
     if (cfg_.relay_only) return;
     if (is_sn_addr(from)) return;  // 经中继来的包不能证明直连
+    // 改进 23：来源地址落在 VPN 网段内的"合法包"是经 overlay 绕回来的（如远端节点学到
+    // 网段路由后把打洞包打进自己的 TUN，经隧道送达本机 UDP socket），不能据此确认
+    // underlay 直连——否则会锁出指向虚拟 IP 的假直连，回包全部回环进隧道形成环路
+    if (from.ss_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&from);
+        if (vip_configured_ && in_vpn_net(ntohl(sin->sin_addr.s_addr))) return;
+    } else if (from.ss_family == AF_INET6 && pool6_set_) {
+        std::array<uint8_t, 16> a{};
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&from);
+        std::memcpy(a.data(), sin6->sin6_addr.s6_addr, 16);
+        if (in_pool6(a)) return;
+    }
     // 来源地址属于另一个已知 peer => 包是经它转发的，不能据此确认与本 peer 直连
     const Peer* fwd = peers_.find_by_addr(from);
     if (fwd != nullptr && fwd->id != peer.id) return;
@@ -835,6 +853,30 @@ void Edge::on_route_tick() {
             }
         }
     }
+    // 改进 23：网段簿中级联删除——通告者不再一跳可达（Direct/Relayed）的记录全部删除，
+    // origin 记录全空的传播撤回并重选最优（与上面路由表的下一跳失联级联同理）
+    {
+        std::set<NodeId> dead_adv;
+        for (const auto& adv : subnet_routes_.advertisers()) {
+            const Peer* p = peers_.find_by_id(adv);
+            bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
+                                              p->path.state == PathState::Relayed);
+            if (!reachable) dead_adv.insert(adv);
+        }
+        for (const auto& adv : dead_adv) {
+            std::vector<std::pair<SubnetKey, NodeId>> sgone;
+            if (subnet_routes_.remove_via(adv, &sgone) == 0) continue;
+            for (const auto& g : sgone) {
+                poisoned_subnets_[g] = now + kPoisonHold;  // 撤回继续传播（触发更新）
+                routes_dirty_ = true;
+                log(LogLevel::Info,
+                    "subnet route %s via %s: advertiser %s unreachable, removed",
+                    cidr_to_string(g.first.is_v6, g.first.net, g.first.prefix).c_str(),
+                    node_id_hex(g.second).c_str(), node_id_hex(adv).c_str());
+            }
+            refresh_subnet_routes();
+        }
+    }
     std::vector<NodeId> expired, exp_changed;
     routes_.expire(kRouteExpire, &expired, &exp_changed);
     for (const auto& d : expired) poison_route(d);  // 改进 8：过期同样毒化传播
@@ -860,9 +902,32 @@ void Edge::on_route_tick() {
         else
             ++it;
     }
+    // 改进 23：网段簿过期清理（origin 记录全空 => 传播撤回 + 重选最优）+ 撤回窗口清理
+    {
+        std::vector<std::pair<SubnetKey, NodeId>> sgone;
+        if (subnet_routes_.expire(kRouteExpire, &sgone) > 0) {
+            for (const auto& g : sgone) {
+                poisoned_subnets_[g] = now + kPoisonHold;
+                routes_dirty_ = true;
+                log(LogLevel::Info, "subnet route %s via %s expired, removed",
+                    cidr_to_string(g.first.is_v6, g.first.net, g.first.prefix).c_str(),
+                    node_id_hex(g.second).c_str());
+            }
+            refresh_subnet_routes();
+        }
+        for (auto it = poisoned_subnets_.begin(); it != poisoned_subnets_.end();) {
+            if (now >= it->second)
+                it = poisoned_subnets_.erase(it);
+            else
+                ++it;
+        }
+    }
     if (cfg_.exit_node) exit_probe_tick();  // 改进 10：出口连通性自测
     select_exit();        // M6：出口自动选择（含候选过期）
     send_echo_probes();   // M6：候选出口 RTT 探测
+    send_subnet_probes(); // 改进 23：网段 origin 存活探测（判死 => 撤宣告传播）
+    // 改进 23：路径可达性可能随本 tick 的路由维护变化（影响 has_path(origin)），重选网段最优
+    refresh_subnet_routes();
     if (routes_dirty_ || now - last_advertise_ >= kRouteAdvertise) {
         advertise_routes();
         routes_dirty_ = false;
@@ -917,11 +982,42 @@ void Edge::advertise_routes() {
             if (exit_cands_.count(xid) > 0) continue;  // 已重新学到有效路径（一致性兜底）
             exits.push_back({xid, kMaxHops});
         }
+        // 改进 23 子网路由条目：自己宣告的网段（--route）记 {self, 0}；学到的继续传播
+        std::vector<SubnetEntry> subnets;
+        for (const auto& sk : local_subnets_)
+            subnets.push_back({identity_.id, sk.is_v6, sk.net, sk.prefix, 0});
+        for (const auto& [sk, origins] : subnet_routes_.all()) {
+            for (const auto& [origin, book] : origins) {
+                if (origin == x->id) continue;
+                NodeId nh{};
+                const Peer* p = peers_.find_by_id(origin);
+                // 严格路径（改进 23）：Relayed 的 origin 不传播（无存活证明，防幻影路径）
+                if (p != nullptr && p->path.state == PathState::Direct)
+                    nh = origin;  // origin 本身是 Direct 一跳 peer
+                else if (const Route* r = routes_.find(origin))
+                    nh = r->next_hop;
+                else
+                    continue;  // 无路径，不传播
+                // 毒化逆转：到 origin 的路径经 X 时以 kMaxHops 回告；
+                // 跳数取该 origin 各通告者记录的最优（最小）值
+                subnets.push_back({origin, sk.is_v6, sk.net, sk.prefix,
+                                   nh == x->id ? kMaxHops : book.best_hops()});
+            }
+        }
+        // 网段撤回在持有窗口内随通告传播不可达（触发更新）
+        for (const auto& [key, until] : poisoned_subnets_) {
+            if (until <= now || key.second == x->id || key.second == identity_.id) continue;
+            auto sit = subnet_routes_.all().find(key.first);
+            if (sit != subnet_routes_.all().end() && sit->second.count(key.second) > 0)
+                continue;  // 已重新学到有效宣告（一致性兜底）
+            subnets.push_back(
+                {key.second, key.first.is_v6, key.first.net, key.first.prefix, kMaxHops});
+        }
         // 改进 9：时间戳改墙钟毫秒（8B，签名覆盖同步更新）；保证单调（接收方据此防重放）
         uint64_t ts = hs_ts_now();
         if (ts <= route_ts_) ts = route_ts_ + 1;
         route_ts_ = ts;
-        auto payload = build_route_update(identity_, ts, entries, exits);
+        auto payload = build_route_update(identity_, ts, entries, exits, subnets);
         Header h;
         h.type = kMsgRouteUpdate;
         h.dst = x->id;
@@ -946,10 +1042,11 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
     if (adv == nullptr) return;  // 只接受 peer 表内节点的通告
     uint64_t ts = 0;
     std::vector<RouteEntry> entries, exits;
+    std::vector<SubnetEntry> subnets;
     uint64_t last = 0;
     auto it = route_ts_accepted_.find(h.src);
     if (it != route_ts_accepted_.end()) last = it->second;
-    if (!verify_route_update(payload, len, adv->pk, h.src, last, ts, entries, exits)) {
+    if (!verify_route_update(payload, len, adv->pk, h.src, last, ts, entries, exits, subnets)) {
         log(LogLevel::Warn, "bad ROUTE_UPDATE from %s, ignored", node_id_hex(h.src).c_str());
         return;
     }
@@ -1005,6 +1102,35 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
         exit_cands_[e.dest].paths.update(h.src, e.hops + 1);
         poisoned_exits_.erase(e.dest);  // 重新学到有效宣告，停止撤回传播
     }
+    // 改进 23 子网路由条目：簿内按（网段, origin, 通告者）记录；撤回（hops>=kMaxHops）
+    // 只删经该通告者的记录，origin 记录全空则传播撤回并重选最优
+    bool subnet_changed = false;
+    for (const auto& e : subnets) {
+        SubnetKey sk;
+        if (!subnet_key_of(e, sk)) continue;  // 前缀非法（含 /0）忽略
+        auto now = std::chrono::steady_clock::now();
+        auto res = subnet_routes_.apply(identity_.id, h.src, e);
+        if (res.origin_gone) {
+            poisoned_subnets_[{sk, e.origin}] = now + kPoisonHold;  // 撤回继续传播（触发更新）
+            routes_dirty_ = true;
+            subnet_changed = true;
+            log(LogLevel::Info, "subnet route %s via %s withdrawn (by %s), removed",
+                cidr_to_string(sk.is_v6, sk.net, sk.prefix).c_str(),
+                node_id_hex(e.origin).c_str(), node_id_hex(h.src).c_str());
+        } else if (res.changed && e.hops < kMaxHops) {
+            poisoned_subnets_.erase({sk, e.origin});  // 重新学到有效宣告，停止撤回传播
+            routes_dirty_ = true;
+            subnet_changed = true;
+            log(LogLevel::Info, "subnet route %s via %s hops=%d (from %s)",
+                cidr_to_string(sk.is_v6, sk.net, sk.prefix).c_str(),
+                node_id_hex(e.origin).c_str(), e.hops + 1, node_id_hex(h.src).c_str());
+        } else if (res.changed) {
+            subnet_changed = true;  // 部分路径记录被撤回（origin 仍在）
+        }
+    }
+    if (subnet_changed) refresh_subnet_routes();  // 同步内核路由/最优 origin
+    // 节点路由变化可能影响 has_path(origin)（如 origin 的多跳路由被毒化），同样触发重选
+    if (changed && !subnet_changed) refresh_subnet_routes();
     if (changed) routes_dirty_ = true;
 }
 
@@ -1048,8 +1174,11 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
     note_peer_packet(*peer, from);  // 解密成功且来自直连地址则确认直连
     peer->last_seen = now;
     sess.last_activity = now;
-    // M6 出口：内层 IP 目的不在 VPN 网段 => 写 TUN 后由内核转发+MASQUERADE 出访
-    if (cfg_.exit_node && plain.size() >= 20) {
+    // 内层 IP 目的不是本机、不在 VPN 网段的包：exit node 放行交内核 NAT 出访（M6）；
+    // 子网路由宣告节点（改进 23）只放行落在本机宣告网段内的（防被当成任意流量的开放
+    // 转发器），其余丢弃；普通节点维持原样写 TUN（内核无转发即丢弃）
+    bool deliver = true;
+    if (plain.size() >= 20) {
         int ver = plain[0] >> 4;
         if (ver == 4) {
             uint32_t dst = (static_cast<uint32_t>(plain[16]) << 24) |
@@ -1059,25 +1188,61 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
                 uint32_t src = (static_cast<uint32_t>(plain[12]) << 24) |
                                (static_cast<uint32_t>(plain[13]) << 16) |
                                (static_cast<uint32_t>(plain[14]) << 8) | plain[15];
-                if (exit_fwd_seen_.insert({src, dst}).second)
-                    log(LogLevel::Info, "exit: forward %s -> %s via kernel NAT",
-                        ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+                if (cfg_.exit_node) {
+                    if (exit_fwd_seen_.insert({src, dst}).second)
+                        log(LogLevel::Info, "exit: forward %s -> %s via kernel NAT",
+                            ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+                } else if (!local_subnets_.empty()) {
+                    if (local_subnet_covers_v4(dst)) {
+                        if (exit_fwd_seen_.insert({src, dst}).second)
+                            log(LogLevel::Info, "route: forward %s -> %s via kernel (subnet)",
+                                ip_to_string(src).c_str(), ip_to_string(dst).c_str());
+                    } else {
+                        deliver = false;  // 不在本机宣告网段内：不放行
+                        uint64_t suppressed = 0;
+                        if (fwd_log_throttle_.allow(suppressed))
+                            log(LogLevel::Warn,
+                                "route: %s -> %s not in advertised subnets, dropped "
+                                "(+%llu suppressed)",
+                                ip_to_string(src).c_str(), ip_to_string(dst).c_str(),
+                                (unsigned long long)suppressed);
+                    }
+                }
             }
-        } else if (ver == 6 && plain.size() >= 40 && pool6_set_) {
-            // 改进 16：v6 出访——目的不在 v6 池网段 => 写 TUN 由内核转发 + NAT66 出访
+        } else if (ver == 6 && plain.size() >= 40) {
             std::array<uint8_t, 16> dst6{}, src6{};
             std::memcpy(src6.data(), plain.data() + 8, 16);
             std::memcpy(dst6.data(), plain.data() + 24, 16);
-            if (dst6 != my_vip6_ && !in_pool6(dst6)) {
+            bool mine = pool6_set_ && dst6 == my_vip6_;
+            bool inpool = pool6_set_ && in_pool6(dst6);
+            if (!mine && !inpool) {
                 // 日志去重复用 exit_fwd_seen_（v6 地址折进低 32 位，仅用于日志去重）
                 std::pair<uint32_t, uint32_t> key{vip4_from_vip6(src6), vip4_from_vip6(dst6)};
-                if (exit_fwd_seen_.insert(key).second)
-                    log(LogLevel::Info, "exit: forward6 [%s] -> [%s] via kernel NAT66",
-                        ip6_to_string(src6).c_str(), ip6_to_string(dst6).c_str());
+                if (cfg_.exit_node && pool6_set_) {
+                    // 改进 16：v6 出访——写 TUN 由内核转发 + NAT66 出访
+                    if (exit_fwd_seen_.insert(key).second)
+                        log(LogLevel::Info, "exit: forward6 [%s] -> [%s] via kernel NAT66",
+                            ip6_to_string(src6).c_str(), ip6_to_string(dst6).c_str());
+                } else if (!local_subnets_.empty()) {
+                    if (local_subnet_covers_v6(dst6)) {
+                        if (exit_fwd_seen_.insert(key).second)
+                            log(LogLevel::Info, "route: forward6 [%s] -> [%s] via kernel (subnet)",
+                                ip6_to_string(src6).c_str(), ip6_to_string(dst6).c_str());
+                    } else {
+                        deliver = false;
+                        uint64_t suppressed = 0;
+                        if (fwd_log_throttle_.allow(suppressed))
+                            log(LogLevel::Warn,
+                                "route: [%s] -> [%s] not in advertised subnets, dropped "
+                                "(+%llu suppressed)",
+                                ip6_to_string(src6).c_str(), ip6_to_string(dst6).c_str(),
+                                (unsigned long long)suppressed);
+                    }
+                }
             }
         }
     }
-    if (!plain.empty()) {
+    if (deliver && !plain.empty()) {
         if (write(tun_fd_, plain.data(), plain.size()) < 0)
             log(LogLevel::Warn, "write tun failed");
         else
@@ -1087,8 +1252,8 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
 
 // ---------- 出口节点（M6） ----------
 
-void Edge::setup_exit_node() {
-    // 开内核转发。容器里 /proc/sys 只读时写不进去——但已置 1 即可（测试用 --sysctl 预置）
+// 开内核 v4 转发（exit node 与子网路由共用）。容器里 /proc/sys 只读时写不进去——已置 1 即可
+static bool enable_ipv4_forward() {
     const char* kFwd = "/proc/sys/net/ipv4/ip_forward";
     auto read_val = [&] {
         std::ifstream in(kFwd);
@@ -1100,10 +1265,15 @@ void Edge::setup_exit_node() {
         std::ofstream out(kFwd, std::ios::trunc);
         out << "1";
         out.close();
-        if (read_val() != "1")
-            throw std::runtime_error(
-                "exit-node: cannot enable ip_forward（容器请用 --sysctl net.ipv4.ip_forward=1）");
     }
+    return read_val() == "1";
+}
+
+void Edge::setup_exit_node() {
+    // 容器内 /proc/sys 只读时请用 --sysctl net.ipv4.ip_forward=1 预置
+    if (!enable_ipv4_forward())
+        throw std::runtime_error(
+            "exit-node: cannot enable ip_forward（容器请用 --sysctl net.ipv4.ip_forward=1）");
     // NAT：VPN 网段出访流量做 MASQUERADE。网段为 supernode 下发的地址池（改进 12，不再写死 /24）。
     // 依赖系统 iptables 命令（M7+ 可考虑内置 netlink 实现）
     if (!ensure_masquerade(pool_net_, pool_prefix_))
@@ -1161,6 +1331,250 @@ bool Edge::ensure_masquerade6() {
     if (std::system(add.c_str()) != 0) return false;
     cleanup_cmds_.push_back("ip6tables -t nat -D POSTROUTING -s " + cidr + " -j MASQUERADE");
     return true;
+}
+
+// ---------- 改进 23：子网路由（subnet router） ----------
+
+// 宣告节点的一次性系统配置：开 ip_forward（内网转发必需）；--route-snat（默认开）时
+// 对"VPN 网段 -> 宣告网段"的转发流量做 MASQUERADE——内网主机看到的来源是宣告节点的
+// 内网 IP，回包自然回到它，免配回 VPN 网段的回程路由
+void Edge::setup_subnet_router() {
+    if (!enable_ipv4_forward())
+        throw std::runtime_error(
+            "subnet router: cannot enable ip_forward（容器请用 --sysctl net.ipv4.ip_forward=1）");
+    std::string cidrs;
+    bool any_v6 = false;
+    for (const auto& sk : local_subnets_) {
+        cidrs += (cidrs.empty() ? "" : ",") + cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+        if (sk.is_v6) {
+            any_v6 = true;
+            continue;  // v6 网段的 NAT66 在下面统一处理（依赖 v6 池已下发）
+        }
+        if (cfg_.route_snat && !ensure_subnet_masquerade(sk))
+            log(LogLevel::Warn, "subnet router: MASQUERADE setup failed for %s（需要 iptables）",
+                cidr_to_string(sk.is_v6, sk.net, sk.prefix).c_str());
+    }
+    log(LogLevel::Info, "subnet router enabled: ip_forward=1, advertising %s%s", cidrs.c_str(),
+        cfg_.route_snat ? " (snat)" : " (no snat)");
+    // v6 宣告网段：开 v6 转发 + NAT66（源为 v6 池网段）。best effort——失败只告警不影响 v4
+    if (any_v6) {
+        const char* kFwd6 = "/proc/sys/net/ipv6/conf/all/forwarding";
+        std::ofstream out(kFwd6, std::ios::trunc);
+        out << "1";
+        out.close();
+        std::ifstream in(kFwd6);
+        std::string v;
+        in >> v;
+        if (v != "1") {
+            log(LogLevel::Warn, "subnet router: cannot enable ipv6 forwarding，v6 网段不可用");
+        } else if (cfg_.route_snat && pool6_set_) {
+            for (const auto& sk : local_subnets_) {
+                if (sk.is_v6 && !ensure_subnet_masquerade(sk))
+                    log(LogLevel::Warn,
+                        "subnet router: ip6tables MASQUERADE setup failed for %s",
+                        cidr_to_string(sk.is_v6, sk.net, sk.prefix).c_str());
+            }
+        }
+    }
+}
+
+// 对"VPN 网段 -> 宣告网段"的流量确保 MASQUERADE 规则存在（幂等：先 -C 检查再 -A 追加）。
+// 改进 18：本进程新添加的规则登记撤销命令，优雅停机时删除
+bool Edge::ensure_subnet_masquerade(const SubnetKey& sk) {
+    std::string dst = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+    if (sk.is_v6) {
+        if (!pool6_set_) return false;
+        std::string src =
+            ip6_to_string(pool6_net_) + "/" + std::to_string(pool6_prefix_len_);
+        std::string check = "ip6tables -t nat -C POSTROUTING -s " + src + " -d " + dst +
+                            " -j MASQUERADE >/dev/null 2>&1";
+        std::string add =
+            "ip6tables -t nat -A POSTROUTING -s " + src + " -d " + dst + " -j MASQUERADE";
+        if (std::system(check.c_str()) == 0) return true;
+        if (std::system(add.c_str()) != 0) return false;
+        cleanup_cmds_.push_back("ip6tables -t nat -D POSTROUTING -s " + src + " -d " + dst +
+                                " -j MASQUERADE");
+        return true;
+    }
+    std::string src = ip_to_string(pool_net_) + "/" + std::to_string(pool_prefix_);
+    std::string check = "iptables -t nat -C POSTROUTING -s " + src + " -d " + dst +
+                        " -j MASQUERADE >/dev/null 2>&1";
+    std::string add =
+        "iptables -t nat -A POSTROUTING -s " + src + " -d " + dst + " -j MASQUERADE";
+    if (std::system(check.c_str()) == 0) return true;
+    if (std::system(add.c_str()) != 0) return false;
+    cleanup_cmds_.push_back("iptables -t nat -D POSTROUTING -s " + src + " -d " + dst +
+                            " -j MASQUERADE");
+    return true;
+}
+
+bool Edge::local_subnet_covers_v4(uint32_t ip) const {
+    for (const auto& sk : local_subnets_) {
+        if (sk.is_v6) continue;
+        uint32_t be;
+        std::memcpy(&be, sk.net.data(), 4);
+        if ((ip & (~0u << (32 - sk.prefix))) == ntohl(be)) return true;
+    }
+    return false;
+}
+
+bool Edge::local_subnet_covers_v6(const std::array<uint8_t, 16>& ip) const {
+    for (const auto& sk : local_subnets_)
+        if (sk.is_v6 && ip6_in_pool(ip, sk.net, sk.prefix)) return true;
+    return false;
+}
+
+// 宣告网段与本机某接口网段重叠（互相包含）=> 装内核路由会抢走本地直连路由，只告警不装
+bool Edge::subnet_overlaps_local(const SubnetKey& sk) const {
+    ifaddrs* ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) return false;
+    bool overlap = false;
+    for (ifaddrs* it = ifs; it != nullptr && !overlap; it = it->ifa_next) {
+        if (it->ifa_addr == nullptr || it->ifa_netmask == nullptr) continue;
+        if ((it->ifa_flags & IFF_LOOPBACK) != 0) continue;
+        if (cfg_.tun_name == it->ifa_name) continue;  // VPN 网卡不算
+        if (!sk.is_v6 && it->ifa_addr->sa_family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(it->ifa_addr);
+            auto* nm = reinterpret_cast<sockaddr_in*>(it->ifa_netmask);
+            uint32_t addr = ntohl(sin->sin_addr.s_addr);
+            uint32_t mask = ntohl(nm->sin_addr.s_addr);
+            uint32_t be;
+            std::memcpy(&be, sk.net.data(), 4);
+            uint32_t net = ntohl(be);
+            uint32_t smask = ~0u << (32 - sk.prefix);
+            // 互相包含即重叠：较宽掩码下两网段地址相等
+            uint32_t wide = mask & smask;
+            overlap = (addr & wide) == (net & wide);
+        } else if (sk.is_v6 && it->ifa_addr->sa_family == AF_INET6) {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(it->ifa_addr);
+            auto* nm6 = reinterpret_cast<sockaddr_in6*>(it->ifa_netmask);
+            int plen = 0;  // 从 netmask 数前缀长度
+            for (int i = 0; i < 16; i++) {
+                uint8_t b = nm6->sin6_addr.s6_addr[i];
+                while (b != 0) {
+                    plen += b & 1;
+                    b >>= 1;
+                }
+            }
+            int wide = std::min(plen, static_cast<int>(sk.prefix));
+            std::array<uint8_t, 16> addr{};
+            std::memcpy(addr.data(), sin6->sin6_addr.s6_addr, 16);
+            overlap = ip6_mask_prefix(addr, wide) == ip6_mask_prefix(sk.net, wide);
+        }
+    }
+    freeifaddrs(ifs);
+    return overlap;
+}
+
+// 网段路由用的策略路由规则（幂等，v4/v6 各自一次性）：
+// - fwmark 0x70 -> 主表（priority 150）：peervpn 自身 UDP 不被表 101 的网段路由劫走；
+// - 其余流量查阅表 101（priority 250，先于主表 32766）：宣告网段进 TUN
+void Edge::ensure_subnet_rules(bool v6) {
+    bool& done = v6 ? subnet_rules6_installed_ : subnet_rules_installed_;
+    if (done) return;
+    std::string ipcmd = v6 ? "ip -6" : "ip";
+    std::string tab = std::to_string(kSubnetTable);
+    std::string c1 = ipcmd + " rule add fwmark 0x70 lookup main priority 150 2>/dev/null";
+    std::string c2 = ipcmd + " rule add lookup " + tab + " priority 250 2>/dev/null";
+    if (std::system(c1.c_str()) != 0 || std::system(c2.c_str()) != 0) {
+        log(LogLevel::Warn, "subnet route: '%s rule add' failed（需要 ip 命令），下轮重试",
+            ipcmd.c_str());
+        return;
+    }
+    done = true;
+    // 改进 18：登记撤销命令，优雅停机时逆序清理
+    cleanup_cmds_.push_back(ipcmd + " rule del fwmark 0x70 lookup main priority 150");
+    cleanup_cmds_.push_back(ipcmd + " rule del lookup " + tab + " priority 250");
+}
+
+void Edge::install_subnet_route(const SubnetKey& sk) {
+    std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+    if (subnet_overlaps_local(sk)) {
+        log(LogLevel::Warn,
+            "subnet route %s overlaps a local interface network, kernel route NOT installed "
+            "(conflict)",
+            cidr.c_str());
+        return;
+    }
+    ensure_subnet_rules(sk.is_v6);
+    std::string ipcmd = sk.is_v6 ? "ip -6 route" : "ip route";
+    std::string tab = std::to_string(kSubnetTable);
+    std::string cmd = ipcmd + " replace " + cidr + " dev " + cfg_.tun_name + " table " + tab;
+    if (std::system(cmd.c_str()) != 0)
+        log(LogLevel::Warn, "subnet route %s: 'ip route replace' failed（需要 ip 命令）",
+            cidr.c_str());
+    else
+        // 改进 18：登记撤销命令，优雅停机时清理（进程异常退出也兜得住）
+        cleanup_cmds_.push_back(ipcmd + " del " + cidr + " dev " + cfg_.tun_name + " table " +
+                                tab);
+}
+
+void Edge::remove_subnet_route(const SubnetKey& sk) {
+    std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+    std::string ipcmd = sk.is_v6 ? "ip -6 route" : "ip route";
+    std::string del = ipcmd + " del " + cidr + " dev " + cfg_.tun_name + " table " +
+                      std::to_string(kSubnetTable);
+    std::system((del + " 2>/dev/null").c_str());  // best effort（可能本就因重叠未装）
+    // 同步摘掉已登记的清理命令，避免停机时对已删路由报 warn
+    for (auto it = cleanup_cmds_.begin(); it != cleanup_cmds_.end(); ++it) {
+        if (*it == del) {
+            cleanup_cmds_.erase(it);
+            break;
+        }
+    }
+}
+
+// 重算各网段的最优 origin 并同步内核路由：新最优 => ip route replace <cidr> dev tun；
+// 网段消失/origin 全不可达 => 删路由。多 origin 宣告同一网段时告警冲突（选最优者）。
+void Edge::refresh_subnet_routes() {
+    if (!vip_configured_) return;
+    auto has_path = [this](const NodeId& id) { return has_real_path_to(id); };  // Relayed 不算
+    NodeId zero{};
+    // 已生效但网段已消失的：撤销内核路由
+    for (auto it = subnet_best_.begin(); it != subnet_best_.end();) {
+        if (subnet_routes_.all().count(it->first) == 0) {
+            log(LogLevel::Info, "subnet route %s lost (all origins withdrawn)",
+                cidr_to_string(it->first.is_v6, it->first.net, it->first.prefix).c_str());
+            remove_subnet_route(it->first);
+            it = subnet_best_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& [sk, origins] : subnet_routes_.all()) {
+        NodeId best = subnet_routes_.best_origin(sk, has_path);
+        auto cur = subnet_best_.find(sk);
+        NodeId old = cur != subnet_best_.end() ? cur->second : zero;
+        if (best == old) continue;
+        std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+        if (best == zero) {
+            // 全部 origin 不可达：撤销内核路由（簿中记录留着，等过期/撤回清理）
+            remove_subnet_route(sk);
+            subnet_best_.erase(cur);
+            log(LogLevel::Info, "subnet route %s lost (all origins unreachable)", cidr.c_str());
+            continue;
+        }
+        subnet_best_[sk] = best;
+        install_subnet_route(sk);
+        uint8_t hops = origins.at(best).best_hops();
+        log(LogLevel::Info, "subnet route %s via %s (hops=%d), installed on %s", cidr.c_str(),
+            node_id_hex(best).c_str(), hops, cfg_.tun_name.c_str());
+    }
+    // 冲突告警：多节点宣告同一网段——选最优者生效，记录一次（恢复单 origin 后复位）
+    for (const auto& [sk, origins] : subnet_routes_.all()) {
+        std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+        if (origins.size() > 1) {
+            if (subnet_conflict_logged_.insert(sk).second) {
+                auto cur = subnet_best_.find(sk);
+                log(LogLevel::Warn,
+                    "subnet %s advertised by %zu routers (conflict), using %s", cidr.c_str(),
+                    origins.size(),
+                    cur != subnet_best_.end() ? node_id_hex(cur->second).c_str() : "(none)");
+            }
+        } else {
+            subnet_conflict_logged_.erase(sk);
+        }
+    }
 }
 
 void Edge::setup_exit_client() {
@@ -1297,6 +1711,13 @@ bool Edge::has_path_to(const NodeId& id) const {
     if (p != nullptr && (p->path.state == PathState::Direct ||
                          p->path.state == PathState::Relayed))
         return true;
+    return routes_.find(id) != nullptr;
+}
+
+// 改进 23：子网路由的严格路径判定（Relayed 不算，见头文件注释）
+bool Edge::has_real_path_to(const NodeId& id) const {
+    const Peer* p = peers_.find_by_id(id);
+    if (p != nullptr && p->path.state == PathState::Direct) return true;
     return routes_.find(id) != nullptr;
 }
 
@@ -1457,6 +1878,78 @@ void Edge::handle_echo_reply(const Header& h, const uint8_t* payload, size_t len
         c->second.fail_count = 0;   // 应答即存活
         c->second.outstanding = 0;
     }
+    // 改进 23：网段 origin 的存活探测同样以验通过的应答为准
+    auto sp = subnet_probes_.find(h.src);
+    if (sp != subnet_probes_.end()) {
+        sp->second.fail_count = 0;
+        sp->second.outstanding = 0;
+    }
+}
+
+// 改进 23：网段 origin 的 ECHO 存活探测（与出口探测同机制，改进 20 的 HMAC 认证）。
+// 对簿中全部已知 origin 周期探测；无会话的先握手（本轮不计失败）；连续 kExitMaxFail 次
+// 未应答判死。判死是必须的：peer 表 Relayed 状态无存活性，死 origin 会被当成一跳可达
+// 继续通告，其网段宣告在各节点的路由簿间互相刷新、永不消失（幻影路径）
+void Edge::send_subnet_probes() {
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_subnet_echo_ < kEchoInterval) return;
+    last_subnet_echo_ = now;
+    // 簿中全部已知 origin（无论当前是否被选中——幻影路径下的 origin 也要探测判死）
+    std::set<NodeId> origins;
+    for (const auto& [sk, ob] : subnet_routes_.all()) {
+        (void)sk;
+        for (const auto& [origin, book] : ob) {
+            (void)book;
+            origins.insert(origin);
+        }
+    }
+    for (const auto& origin : origins) {
+        auto& pr = subnet_probes_[origin];
+        // 上一轮探测未应答 => 记一次失败；连续失败判死（删宣告 + 毒化传播）
+        if (pr.outstanding != 0 && ++pr.fail_count >= kExitMaxFail) {
+            subnet_origin_dead(origin);
+            continue;
+        }
+        Peer* p = peers_.find_by_id(origin);
+        if (p == nullptr) continue;  // 不在 peer 表：无法认证也无法握手，跳过（不计失败）
+        if (p->session.state != SessionState::Established) {
+            maybe_initiate_handshake(*p);  // 先建会话，本轮不探测（不计失败）
+            continue;
+        }
+        uint64_t cookie = ++echo_cookie_;
+        echo_pending_[cookie] = now;
+        pr.outstanding = cookie;
+        auto pl = build_echo_payload(p->session.tx_key, identity_.id, origin, cookie,
+                                     /*reply=*/false);
+        Header h;
+        h.type = kMsgEcho;
+        h.dst = origin;
+        h.src = identity_.id;
+        auto pkt = encode_packet(h, pl);
+        route_send(origin, pkt.data(), pkt.size(), false);
+    }
+    // 清理已不在簿中的 origin 的探测状态
+    for (auto it = subnet_probes_.begin(); it != subnet_probes_.end();) {
+        if (origins.count(it->first) == 0)
+            it = subnet_probes_.erase(it);
+        else
+            ++it;
+    }
+}
+
+// origin 判死：删除其在全部网段下的宣告记录并逐个毒化传播（触发更新），重选最优
+void Edge::subnet_origin_dead(const NodeId& origin) {
+    log(LogLevel::Info, "subnet origin %s lost (probe timeout x%d), withdrawing its routes",
+        node_id_hex(origin).c_str(), kExitMaxFail);
+    std::vector<SubnetKey> affected;
+    subnet_routes_.remove_origin(origin, &affected);
+    auto now = std::chrono::steady_clock::now();
+    for (const auto& sk : affected) poisoned_subnets_[{sk, origin}] = now + kPoisonHold;
+    subnet_probes_.erase(origin);
+    if (!affected.empty()) {
+        routes_dirty_ = true;
+        refresh_subnet_routes();
+    }
 }
 
 void Edge::on_tun() {
@@ -1483,8 +1976,15 @@ void Edge::on_tun() {
                     query_peer(dst_vip);
                     continue;
                 }
+                // 改进 23 子网路由：目的落在学到的宣告网段 => 发给该网段的最优 origin
+                // （比出口默认路由更具体，优先匹配；之后复用既有选路：Direct > 多跳 > 中继）
+                SubnetKey sk;
+                if (subnet_routes_.match_v4(dst_vip, sk)) {
+                    auto bit = subnet_best_.find(sk);
+                    if (bit != subnet_best_.end()) peer = peers_.find_by_id(bit->second);
+                }
                 // 外网流量：走出口节点（M6）
-                if (cfg_.use_exit && exit_selected_ != NodeId{})
+                if (peer == nullptr && cfg_.use_exit && exit_selected_ != NodeId{})
                     peer = peers_.find_by_id(exit_selected_);
                 if (peer == nullptr) {
                     auto now = std::chrono::steady_clock::now();
@@ -1511,8 +2011,14 @@ void Edge::on_tun() {
                     continue;
                 }
             } else {
+                // 改进 23：v6 宣告网段同样最长前缀匹配（优先于出口默认路由）
+                SubnetKey sk;
+                if (subnet_routes_.match_v6(dst6, sk)) {
+                    auto bit = subnet_best_.find(sk);
+                    if (bit != subnet_best_.end()) peer = peers_.find_by_id(bit->second);
+                }
                 // v6 外网流量：走出口节点（NAT66 出访）
-                if (cfg_.use_exit && exit_selected_ != NodeId{})
+                if (peer == nullptr && cfg_.use_exit && exit_selected_ != NodeId{})
                     peer = peers_.find_by_id(exit_selected_);
                 if (peer == nullptr) {
                     auto now = std::chrono::steady_clock::now();
@@ -1688,6 +2194,22 @@ std::string Edge::build_status() const {
     }
     if (cfg_.exit_node)
         o += std::string("exit_self_ok=") + (exit_self_ok_ ? "1" : "0") + "\n";
+    // 改进 23：子网路由——本机宣告的网段 + 学到的网段路由（最优 origin 与跳数）
+    for (const auto& sk : local_subnets_)
+        o += "route_advertised=" + cidr_to_string(sk.is_v6, sk.net, sk.prefix) + "\n";
+    for (const auto& [sk, best] : subnet_best_) {
+        o += "subnet_route net=" + cidr_to_string(sk.is_v6, sk.net, sk.prefix);
+        o += " via=" + node_id_hex(best);
+        auto sit = subnet_routes_.all().find(sk);
+        if (sit != subnet_routes_.all().end()) {
+            auto oit = sit->second.find(best);
+            if (oit != sit->second.end()) {
+                std::snprintf(num, sizeof(num), " hops=%d", oit->second.best_hops());
+                o += num;
+            }
+        }
+        o += "\n";
+    }
     std::snprintf(num, sizeof(num),
                   "counters udp_rx_pkts=%llu udp_rx_bytes=%llu udp_tx_pkts=%llu udp_tx_bytes=%llu"
                   " tun_rx_pkts=%llu tun_tx_pkts=%llu\n",
@@ -1761,6 +2283,18 @@ int Edge::run_inner() {
         throw std::invalid_argument("invalid --exit-via vip: " + cfg_.exit_via);
     if (!ip_from_string(cfg_.exit_probe, exit_probe_ip_))
         throw std::invalid_argument("invalid --exit-probe ip: " + cfg_.exit_probe);
+    // 改进 23：--route 宣告的内网网段（cidr 解析 + 前缀校验，启动期快速报错）
+    for (const auto& s : cfg_.routes) {
+        SubnetKey sk;
+        if (!cidr_from_string(s, sk.is_v6, sk.net, sk.prefix))
+            throw std::invalid_argument("invalid --route cidr (expect <ip>/<prefix>): " + s);
+        if (sk.prefix == 0)
+            throw std::invalid_argument("--route /0 is meaningless (use --exit-node): " + s);
+        bool dup = false;
+        for (const auto& e : local_subnets_)
+            if (e == sk) dup = true;
+        if (!dup) local_subnets_.push_back(sk);
+    }
 
     tun_fd_ = tun_open(cfg_.tun_name);
     // edge 的 UDP 端口无需固定：supernode 按 REGISTER 来源地址记录并下发给其他 peer

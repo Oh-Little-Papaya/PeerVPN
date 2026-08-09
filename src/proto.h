@@ -58,6 +58,8 @@ constexpr uint8_t kTagAddr6 = 14;      // 18B：IPv6(16B 网络序) + port(2B �
 constexpr uint8_t kTagPeerEntry6 = 15; // 70B：node_id(16B) + vip(4B) + ip6(16B) + port(2B) + ed25519_pk(32B)（改进 16）
 constexpr uint8_t kTagPeerAddrs6 = 16; // node_id(16B) + addr6(18B)*n：peer 的 v6 候选地址（改进 16）
 constexpr uint8_t kTagPoolCidr6 = 17;  // 17B：v6 地址池前缀(16B) + 前缀长度(1B)，REGISTER_ACK 下发（改进 16）
+constexpr uint8_t kTagSubnetEntry = 18;   // 22B：origin node_id(16B) + IPv4 网段(4B 网络序) + 前缀长度(1B) + hops(1B)（子网路由，改进 23）
+constexpr uint8_t kTagSubnetEntry6 = 19;  // 34B：origin node_id(16B) + IPv6 网段(16B 网络序) + 前缀长度(1B) + hops(1B)（改进 23）
 
 constexpr size_t kHeaderLen = 1 + 16 + 16 + 1;
 constexpr size_t kHeaderTtlOffset = 33;  // ttl 在头部中的偏移（中继可变，AAD 计算时置 0）
@@ -100,6 +102,17 @@ struct PeerInfo {
 // 一条路由通告条目（ROUTE_UPDATE 用）
 struct RouteEntry {
     NodeId dest{};
+    uint8_t hops = 0;
+};
+
+// 一条子网路由通告条目（ROUTE_UPDATE 用，改进 23）：语义为"经 origin 可访问 net/prefix
+// 网段"（origin 是宣告该网段的子网路由器节点）。net 为网络序、已按 prefix 掩码；
+// v4 网段仅前 4 字节有效（其余字节为 0）
+struct SubnetEntry {
+    NodeId origin{};
+    bool is_v6 = false;
+    std::array<uint8_t, 16> net{};
+    uint8_t prefix = 0;
     uint8_t hops = 0;
 };
 
@@ -198,6 +211,12 @@ bool ip6_in_pool(const std::array<uint8_t, 16>& addr, const std::array<uint8_t, 
 std::array<uint8_t, 16> vip6_from_vip4(const std::array<uint8_t, 16>& pool6_masked,
                                        uint32_t vip4_host_order);
 uint32_t vip4_from_vip6(const std::array<uint8_t, 16>& vip6);  // 取最低 32 位（主机序）
+
+// CIDR 字符串 <-> 网段（改进 23，子网路由）："192.168.1.0/24" 或 "fd00:50::/64"。
+// 解析成功时 net 已按前缀掩码（v4 仅前 4 字节有效）；非法输入返回 false
+bool cidr_from_string(const std::string& s, bool& is_v6, std::array<uint8_t, 16>& net_masked,
+                      uint8_t& prefix);
+std::string cidr_to_string(bool is_v6, const std::array<uint8_t, 16>& net, uint8_t prefix);
 
 std::string node_id_hex(const NodeId& id);
 bool node_id_from_hex(const std::string& hex, NodeId& out);

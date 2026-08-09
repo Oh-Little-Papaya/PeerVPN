@@ -347,11 +347,14 @@ bool derive_session_keys(const X25519Sk& eph_sk, const X25519Pk& peer_eph_pk,
 
 namespace {
 constexpr size_t kMaxRouteEntries = 64;
+constexpr size_t kMaxSubnetEntries = 32;  // 网段条目上限（改进 23）
 
-// 签名内容：advertiser_id || timestamp(8B BE 毫秒，改进 9) || 0x01 || 路由条目 || 0x02 || 出口条目
+// 签名内容：advertiser_id || timestamp(8B BE 毫秒，改进 9) || 0x01 || 路由条目
+//   || 0x02 || 出口条目 || 0x03 || 网段条目（改进 23，定长规范编码）
 std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint64_t ts,
                                      const std::vector<RouteEntry>& entries,
-                                     const std::vector<RouteEntry>& exits) {
+                                     const std::vector<RouteEntry>& exits,
+                                     const std::vector<SubnetEntry>& subnets) {
     std::vector<uint8_t> m;
     m.insert(m.end(), advertiser.begin(), advertiser.end());
     put_be64(m, ts);
@@ -365,13 +368,22 @@ std::vector<uint8_t> rtu_signed_body(const NodeId& advertiser, uint64_t ts,
         m.insert(m.end(), e.dest.begin(), e.dest.end());
         m.push_back(e.hops);
     }
+    m.push_back(0x03);
+    for (const auto& e : subnets) {
+        m.insert(m.end(), e.origin.begin(), e.origin.end());
+        m.push_back(e.is_v6 ? 1 : 0);
+        m.insert(m.end(), e.net.begin(), e.net.end());
+        m.push_back(e.prefix);
+        m.push_back(e.hops);
+    }
     return m;
 }
 } // namespace
 
 std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
                                         const std::vector<RouteEntry>& entries,
-                                        const std::vector<RouteEntry>& exit_entries) {
+                                        const std::vector<RouteEntry>& exit_entries,
+                                        const std::vector<SubnetEntry>& subnet_entries) {
     ensure_sodium();
     // 超过上限截断（拷贝后截，入参是 const）
     std::vector<RouteEntry> es(entries.begin(),
@@ -379,7 +391,10 @@ std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
     std::vector<RouteEntry> xs(
         exit_entries.begin(),
         exit_entries.begin() + std::min(exit_entries.size(), kMaxRouteEntries));
-    auto body = rtu_signed_body(self.id, ts, es, xs);
+    std::vector<SubnetEntry> ss(
+        subnet_entries.begin(),
+        subnet_entries.begin() + std::min(subnet_entries.size(), kMaxSubnetEntries));
+    auto body = rtu_signed_body(self.id, ts, es, xs, ss);
     Ed25519Sig sig;
     sign(self.sk, "PVPN-RTU", body, sig);
 
@@ -400,6 +415,22 @@ std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
         tmp[16] = e.hops;
         w.put(kTagExitEntry, tmp, sizeof(tmp));
     }
+    for (const auto& e : ss) {
+        // 改进 23：网段条目——v4 走 kTagSubnetEntry（22B），v6 走 kTagSubnetEntry6（34B）
+        uint8_t tmp[34];
+        std::memcpy(tmp, e.origin.data(), 16);
+        if (e.is_v6) {
+            std::memcpy(tmp + 16, e.net.data(), 16);
+            tmp[32] = e.prefix;
+            tmp[33] = e.hops;
+            w.put(kTagSubnetEntry6, tmp, 34);
+        } else {
+            std::memcpy(tmp + 16, e.net.data(), 4);
+            tmp[20] = e.prefix;
+            tmp[21] = e.hops;
+            w.put(kTagSubnetEntry, tmp, 22);
+        }
+    }
     w.put(kTagSignature, sig.data(), static_cast<uint16_t>(sig.size()));
     return w.buf();
 }
@@ -407,13 +438,14 @@ std::vector<uint8_t> build_route_update(const Identity& self, uint64_t ts,
 bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& expected_pk,
                          const NodeId& advertiser_id, uint64_t last_accepted_ts,
                          uint64_t& ts_out, std::vector<RouteEntry>& out,
-                         std::vector<RouteEntry>& exits_out) {
+                         std::vector<RouteEntry>& exits_out, std::vector<SubnetEntry>& subnets_out) {
     ensure_sodium();
     bool got_ts = false, got_sig = false;
     uint64_t ts = 0;
     Ed25519Sig sig{};
     out.clear();
     exits_out.clear();
+    subnets_out.clear();
     TlvReader r(payload, len);
     uint8_t tag;
     const uint8_t* value;
@@ -429,6 +461,17 @@ bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& ex
             std::memcpy(e.dest.data(), value, 16);
             e.hops = value[16];
             dst_list.push_back(e);
+        } else if ((tag == kTagSubnetEntry && vlen == 22) ||
+                   (tag == kTagSubnetEntry6 && vlen == 34)) {
+            // 改进 23：网段条目（v4 22B / v6 34B）
+            if (subnets_out.size() >= kMaxSubnetEntries) return false;
+            SubnetEntry e;
+            std::memcpy(e.origin.data(), value, 16);
+            e.is_v6 = tag == kTagSubnetEntry6;
+            std::memcpy(e.net.data(), value + 16, e.is_v6 ? 16 : 4);
+            e.prefix = value[e.is_v6 ? 32 : 20];
+            e.hops = value[e.is_v6 ? 33 : 21];
+            subnets_out.push_back(e);
         } else if (tag == kTagSignature && vlen == 64) {
             std::memcpy(sig.data(), value, 64);
             got_sig = true;
@@ -438,7 +481,7 @@ bool verify_route_update(const uint8_t* payload, size_t len, const Ed25519Pk& ex
     if (!got_ts || !got_sig) return false;
     if (ts <= last_accepted_ts) return false;  // 旧通告/重放
 
-    auto body = rtu_signed_body(advertiser_id, ts, out, exits_out);
+    auto body = rtu_signed_body(advertiser_id, ts, out, exits_out, subnets_out);
     if (!verify_sig(expected_pk, "PVPN-RTU", body, sig.data())) return false;
     ts_out = ts;
     return true;

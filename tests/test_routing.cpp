@@ -2,9 +2,12 @@
 // 改进 8：毒化逆转通告内容、不可达通告删除路由、断链后防环收敛模拟。
 // 改进 9：ROUTE_UPDATE 时间戳毫秒级——同秒不同毫秒都接受、回退拒绝。
 // 改进 11：多路径记录——最优消失回填次优、撤回只影响该通告者的记录、ExitPathBook。
+// 改进 23：子网路由簿（学习/撤销/冲突选择/最长前缀匹配/级联/过期）+ 网段条目签名覆盖。
 
+#include <arpa/inet.h>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <thread>
 #include <vector>
@@ -25,6 +28,126 @@ static bool has_entry(const std::vector<RouteEntry>& es, const NodeId& dest, uin
         if (e.dest == dest && e.hops == hops) return true;
     }
     return false;
+}
+
+// 改进 23：构造 v4 网段通告条目（net 主机序）
+static SubnetEntry make_subnet(const NodeId& origin, uint32_t net_host, int prefix, uint8_t hops) {
+    SubnetEntry e;
+    e.origin = origin;
+    e.is_v6 = false;
+    uint32_t be = htonl(net_host);
+    std::memcpy(e.net.data(), &be, 4);
+    e.prefix = static_cast<uint8_t>(prefix);
+    e.hops = hops;
+    return e;
+}
+
+// 改进 23：构造 v6 网段通告条目（net = seed 00::，如 0xfd -> fd00::/64）
+static SubnetEntry make_subnet6(const NodeId& origin, uint8_t seed, int prefix, uint8_t hops) {
+    SubnetEntry e;
+    e.origin = origin;
+    e.is_v6 = true;
+    e.net[0] = seed;
+    e.prefix = static_cast<uint8_t>(prefix);
+    e.hops = hops;
+    return e;
+}
+
+// 改进 23：子网路由簿——学习/跳数传播/撤销（分通告者）/多 origin 冲突选择/
+// 最长前缀匹配/下一跳失联级联/过期
+static void test_subnet_routes() {
+    NodeId self = make_id(0x01);
+    NodeId b = make_id(0x0b), c = make_id(0x0c);    // 通告者（下一跳）
+    NodeId r1 = make_id(0x31), r2 = make_id(0x32);  // 两个 origin（宣告同一网段，冲突场景）
+    SubnetRouteTable t;
+    auto all_reachable = [](const NodeId&) { return true; };
+
+    // 学习：b 通告"经 r1 可到 192.168.50.0/24，hops=1" => 簿中记 hops+1=2
+    auto res = t.apply(self, b, make_subnet(r1, 0xc0a83200, 24, 1));
+    assert(res.changed && !res.origin_gone);
+    SubnetKey sk;
+    assert(subnet_key_of(make_subnet(r1, 0xc0a83200, 24, 1), sk));
+    assert(t.size() == 1);
+    assert(t.best_origin(sk, all_reachable) == r1);
+    assert(t.all().at(sk).at(r1).best_hops() == 2);
+    // 通告者集合（级联用）
+    assert(t.advertisers().size() == 1 && t.advertisers()[0] == b);
+
+    // 自己宣告的条目忽略；/0（留给出口语义）与非法前缀忽略
+    assert(!t.apply(self, b, make_subnet(self, 0xc0a83200, 24, 1)).changed);
+    assert(!t.apply(self, b, make_subnet(r1, 0xc0a83200, 0, 1)).changed);
+    assert(!t.apply(self, b, make_subnet(r1, 0xc0a83200, 33, 1)).changed);
+    // 网段地址带主机位：按键掩码规范化（同键刷新）
+    assert(t.apply(self, b, make_subnet(r1, 0xc0a83299, 24, 1)).changed);
+    assert(t.size() == 1);
+
+    // 冲突：c 通告"经 r2 可到同网段，hops=3" => 两 origin 并存，跳数小者（r1，2 跳）生效
+    assert(t.apply(self, c, make_subnet(r2, 0xc0a83200, 24, 3)).changed);
+    assert(t.all().at(sk).size() == 2);
+    assert(t.best_origin(sk, all_reachable) == r1);
+    // 跳数并列取 node_id 小者（r1 < r2，确定性）
+    assert(t.apply(self, c, make_subnet(r2, 0xc0a83200, 24, 1)).changed);
+    assert(t.best_origin(sk, all_reachable) == r1);
+    // 不可达的 origin 不参选：r1 无路径 => 切 r2
+    auto r1_down = [&](const NodeId& id) { return id != r1; };
+    assert(t.best_origin(sk, r1_down) == r2);
+
+    // 撤销只影响经该通告者的记录：c 撤回 r1 但 r1 只有经 b 的记录 => 无效果
+    res = t.apply(self, c, make_subnet(r1, 0xc0a83200, 24, kMaxHops));
+    assert(!res.changed && !res.origin_gone);
+    // b 撤回 r1 => r1 记录全空消失；r2 不受影响
+    res = t.apply(self, b, make_subnet(r1, 0xc0a83200, 24, kMaxHops));
+    assert(res.changed && res.origin_gone);
+    assert(t.all().at(sk).count(r1) == 0);
+    assert(t.best_origin(sk, all_reachable) == r2);
+    // c 再撤 r2 => 网段整体消失
+    res = t.apply(self, c, make_subnet(r2, 0xc0a83200, 24, kMaxHops));
+    assert(res.changed && res.origin_gone);
+    assert(t.size() == 0);
+
+    // 多通告者记录同一 origin：最优通告者撤回，次优回填（origin 不消失）
+    assert(t.apply(self, b, make_subnet(r1, 0xc0a83200, 24, 1)).changed);
+    assert(t.apply(self, c, make_subnet(r1, 0xc0a83200, 24, 5)).changed);
+    res = t.apply(self, b, make_subnet(r1, 0xc0a83200, 24, kMaxHops));
+    assert(res.changed && !res.origin_gone);
+    assert(t.all().at(sk).at(r1).best_hops() == 6);
+
+    // 最长前缀匹配：/24 与 /16 并存时命中更具体的
+    assert(t.apply(self, b, make_subnet(r2, 0xc0a80000, 16, 1)).changed);
+    SubnetKey m;
+    assert(t.match_v4(0xc0a83207, m) && m.prefix == 24);
+    assert(t.match_v4(0xc0a80107, m) && m.prefix == 16);
+    assert(!t.match_v4(0xc0a90007, m));
+    // v6 网段匹配
+    assert(t.apply(self, b, make_subnet6(r1, 0xfd, 64, 1)).changed);
+    std::array<uint8_t, 16> ip6{};
+    ip6[0] = 0xfd;
+    ip6[15] = 0x07;
+    assert(t.match_v6(ip6, m) && m.is_v6 && m.prefix == 64);
+    ip6[0] = 0xfe;
+    assert(!t.match_v6(ip6, m));
+
+    // 级联：b 失联 => 经 b 的记录删除（r2/16 与 fd00::/64 仅经 b => origin 消失；
+    // r1/24 经 b 的记录已在上面撤回，仅剩经 c 的记录不受影响）
+    std::vector<std::pair<SubnetKey, NodeId>> gone;
+    assert(t.remove_via(b, &gone) == 2);
+    assert(gone.size() == 2);
+    assert(t.all().at(sk).at(r1).best_hops() == 6);
+    assert(t.size() == 1);
+
+    // origin 判死删除（edge 的 ECHO 存活探测判死时用）：r1 的全部宣告移除
+    std::vector<SubnetKey> affected;
+    assert(t.remove_origin(r1, &affected) == 1);
+    assert(affected.size() == 1 && affected[0] == sk);
+    assert(t.size() == 0);
+
+    // 过期：重学一条，超时后 origin 与网段消失
+    assert(t.apply(self, c, make_subnet(r2, 0xc0a83200, 24, 1)).changed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    gone.clear();
+    assert(t.expire(std::chrono::milliseconds(10), &gone) == 1);
+    assert(gone.size() == 1 && gone[0].second == r2);
+    assert(t.size() == 0);
 }
 
 static void test_route_learn() {
@@ -116,44 +239,65 @@ static void test_route_update_sign() {
     Identity other = generate_identity();
     std::vector<RouteEntry> entries = {{make_id(0x11), 1}, {make_id(0x22), 2}};
     std::vector<RouteEntry> exits = {{make_id(0xee), 0}};
+    // 改进 23：网段条目（v4 + v6 各一）
+    std::vector<SubnetEntry> subnets = {make_subnet(make_id(0x33), 0xc0a80100, 24, 0),
+                                        make_subnet6(make_id(0x44), 0xfd, 64, 2)};
 
     // 改进 9：时间戳毫秒级
     const uint64_t base = 1700000000000ULL;  // 某秒起点（毫秒）
-    auto payload = build_route_update(adv, base, entries, exits);
+    auto payload = build_route_update(adv, base, entries, exits, subnets);
     uint64_t ts = 0;
     std::vector<RouteEntry> out, xout;
+    std::vector<SubnetEntry> sout;
     // 正常验签
-    assert(verify_route_update(payload.data(), payload.size(), adv.pk, adv.id, 0, ts, out, xout));
+    assert(
+        verify_route_update(payload.data(), payload.size(), adv.pk, adv.id, 0, ts, out, xout, sout));
     assert(ts == base);
     assert(out.size() == 2 && out[0].dest == entries[0].dest && out[0].hops == 1 &&
            out[1].hops == 2);
     assert(xout.size() == 1 && xout[0].dest == exits[0].dest && xout[0].hops == 0);
+    // 网段条目往返一致（v4/v6 线格式不同，解码后内容不变）
+    assert(sout.size() == 2);
+    assert(sout[0].origin == subnets[0].origin && !sout[0].is_v6 && sout[0].prefix == 24 &&
+           sout[0].hops == 0 && sout[0].net == subnets[0].net);
+    assert(sout[1].origin == subnets[1].origin && sout[1].is_v6 && sout[1].prefix == 64 &&
+           sout[1].hops == 2 && sout[1].net == subnets[1].net);
     // 同秒不同毫秒的两条通告：后者也被接受（旧秒级格式会误拒）
-    auto payload2 = build_route_update(adv, base + 500, entries, exits);
+    auto payload2 = build_route_update(adv, base + 500, entries, exits, subnets);
     assert(verify_route_update(payload2.data(), payload2.size(), adv.pk, adv.id, base, ts, out,
-                               xout));
+                               xout, sout));
     assert(ts == base + 500);
     // 时间戳回退（重放旧通告）：拒绝
     assert(!verify_route_update(payload.data(), payload.size(), adv.pk, adv.id, base + 500, ts,
-                                out, xout));
+                                out, xout, sout));
     assert(!verify_route_update(payload2.data(), payload2.size(), adv.pk, adv.id, base + 500,
-                                ts, out, xout));
+                                ts, out, xout, sout));
     // 错误公钥：拒绝
-    assert(!verify_route_update(payload.data(), payload.size(), other.pk, adv.id, 0, ts, out, xout));
+    assert(!verify_route_update(payload.data(), payload.size(), other.pk, adv.id, 0, ts, out,
+                                xout, sout));
     // 通告者 id 不符：拒绝
-    assert(!verify_route_update(payload.data(), payload.size(), adv.pk, other.id, 0, ts, out, xout));
+    assert(!verify_route_update(payload.data(), payload.size(), adv.pk, other.id, 0, ts, out,
+                                xout, sout));
     // 篡改条目：拒绝
     auto bad = payload;
     for (size_t i = 0; i < bad.size(); i++) {
         if (bad[i] == 0x11) { bad[i] ^= 0xff; break; }
     }
-    assert(!verify_route_update(bad.data(), bad.size(), adv.pk, adv.id, 0, ts, out, xout));
+    assert(!verify_route_update(bad.data(), bad.size(), adv.pk, adv.id, 0, ts, out, xout, sout));
+    // 篡改网段条目（签名覆盖网段）：拒绝——找到 v4 网段首字节 0xc0 翻转
+    auto bad2 = payload;
+    for (size_t i = 0; i + 1 < bad2.size(); i++) {
+        if (bad2[i] == 0xc0 && bad2[i + 1] == 0xa8) { bad2[i] ^= 0xff; break; }
+    }
+    assert(!verify_route_update(bad2.data(), bad2.size(), adv.pk, adv.id, 0, ts, out, xout, sout));
     // 截断：拒绝
-    assert(!verify_route_update(payload.data(), payload.size() - 10, adv.pk, adv.id, 0, ts, out, xout));
+    assert(!verify_route_update(payload.data(), payload.size() - 10, adv.pk, adv.id, 0, ts, out,
+                                xout, sout));
     // 空 entries 合法
-    auto empty = build_route_update(adv, base + 600, {}, {});
-    assert(verify_route_update(empty.data(), empty.size(), adv.pk, adv.id, base + 500, ts, out, xout));
-    assert(ts == base + 600 && out.empty() && xout.empty());
+    auto empty = build_route_update(adv, base + 600, {}, {}, {});
+    assert(verify_route_update(empty.data(), empty.size(), adv.pk, adv.id, base + 500, ts, out,
+                               xout, sout));
+    assert(ts == base + 600 && out.empty() && xout.empty() && sout.empty());
 }
 
 // 改进 8：毒化逆转通告内容
@@ -334,6 +478,7 @@ int main() {
     test_unreachable_withdrawal();
     test_exit_path_book();
     test_loop_convergence();
+    test_subnet_routes();  // 改进 23
     std::printf("all routing tests passed\n");
     return 0;
 }

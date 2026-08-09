@@ -18,6 +18,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "proto.h"
@@ -99,6 +100,8 @@ public:
     uint8_t best_hops() const;                     // 有效跳数（无记录返回 kMaxHops）
     bool empty() const { return paths_.empty(); }
     size_t size() const { return paths_.size(); }
+    // 全部通告者 node_id（改进 23：子网路由簿的下一跳失联级联用）
+    std::vector<NodeId> advertisers() const;
 
 private:
     struct Path {
@@ -120,5 +123,71 @@ struct ExitScore {
 // 选择规则：可达候选中跳数最少优先，同跳数比 RTT（无 RTT 视为极大值），
 // 再按 node_id 小者优先（cands 按 id 升序迭代 + 严格更优才替换，保证确定性）。
 NodeId select_best_exit(const std::map<NodeId, ExitScore>& cands);
+
+// ---------- 改进 23：子网路由（subnet router）----------
+//
+// 节点用 --route <cidr> 把自己所在的内网网段宣告进 overlay（ROUTE_UPDATE 的
+// SUBNET_ENTRY："经 origin 可访问 net/prefix"），随距离矢量传播。学习侧按
+// （网段, origin, 通告者）三级记录路径（与出口候选同构，复用 ExitPathBook 的
+// 改进 11 多路径语义）；生效路由取最优 origin（跳数最小、并列取 node_id 小者）。
+
+// 宣告网段的键：v4 网段仅存前 4 字节（网络序，已掩码），其余字节为 0
+struct SubnetKey {
+    bool is_v6 = false;
+    std::array<uint8_t, 16> net{};
+    uint8_t prefix = 0;
+    bool operator<(const SubnetKey& o) const {
+        if (is_v6 != o.is_v6) return is_v6 < o.is_v6;
+        if (net != o.net) return net < o.net;
+        return prefix < o.prefix;
+    }
+    bool operator==(const SubnetKey& o) const {
+        return is_v6 == o.is_v6 && net == o.net && prefix == o.prefix;
+    }
+};
+
+// 通告条目 -> 网段键（net 按 prefix 掩码规范化；v4 高字节清零）。
+// 前缀非法（v4>32 / v6>128 / 为 0——/0 留给出口节点语义）返回 false，调用方忽略该条目。
+bool subnet_key_of(const SubnetEntry& e, SubnetKey& out);
+
+// 某网段各 origin 的按通告者路径记录：origin node_id -> ExitPathBook
+using SubnetOriginBook = std::map<NodeId, ExitPathBook>;
+
+// 一条网段通告的应用结果
+struct SubnetApply {
+    bool changed = false;      // 有学习或删除发生
+    bool origin_gone = false;  // 该 origin 的全部路径记录消失（调用方传播撤回 + 重选最优）
+};
+
+// 子网路由簿：网段 -> (origin -> 各通告者路径记录)
+class SubnetRouteTable {
+public:
+    // 应用来自通告者 adv 的单条网段通告：origin==self / 前缀非法忽略；
+    // hops>=kMaxHops 为撤回——只删经 adv 学到的记录（防误伤其他通告者的记录），
+    // 该 origin 记录全空则 origin_gone=true；否则学习 hops+1
+    SubnetApply apply(const NodeId& self, const NodeId& adv, const SubnetEntry& e);
+    // 过期清理；gone 回填因此完全消失的 (网段, origin)
+    size_t expire(std::chrono::milliseconds timeout,
+                  std::vector<std::pair<SubnetKey, NodeId>>* gone = nullptr);
+    // 删除经通告者 adv 学到的全部记录（下一跳失联级联）；gone 同上
+    size_t remove_via(const NodeId& adv, std::vector<std::pair<SubnetKey, NodeId>>* gone = nullptr);
+    // 删除某 origin 的全部宣告（改进 23：ECHO 探测判死用），affected 回填受影响的网段
+    size_t remove_origin(const NodeId& origin, std::vector<SubnetKey>* gone = nullptr);
+    // 网段的最优 origin：有效跳数（各通告者记录取最小）最小优先，并列取 node_id 小者；
+    // has_path 判定到 origin 有可达路径（Direct/Relayed peer 或多跳路由），不可达不参选。
+    // 无可选返回全零
+    NodeId best_origin(const SubnetKey& s,
+                       const std::function<bool(const NodeId&)>& has_path) const;
+    // 目的地址的最长前缀匹配网段；未命中返回 false
+    bool match_v4(uint32_t ip_host_order, SubnetKey& out) const;
+    bool match_v6(const std::array<uint8_t, 16>& ip, SubnetKey& out) const;
+    const std::map<SubnetKey, SubnetOriginBook>& all() const { return routes_; }
+    // 全部通告者 node_id（edge 据此做下一跳失联级联）
+    std::vector<NodeId> advertisers() const;
+    size_t size() const { return routes_.size(); }
+
+private:
+    std::map<SubnetKey, SubnetOriginBook> routes_;
+};
 
 } // namespace pvpn

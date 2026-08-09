@@ -23,6 +23,17 @@ namespace pvpn {
 //   解密出的非 VPN 网段 IP 包写 TUN 交内核转发，回包反向。
 // - --use-exit：策略路由（表 100 默认进 TUN，peervpn 自身 UDP 打 SO_MARK 走主表防回环）；
 //   出口自动选择：跳数最少优先，同跳数比 ECHO RTT，当前出口不失联不切换；--exit-via 手动覆盖。
+// 改进 23 子网路由（subnet router）：
+// - --route <cidr>：ROUTE_UPDATE 宣告"经我可访问该网段"（跳数 0，签名传播，随距离矢量扩散）；
+//   开 ip_forward；--route-snat（默认开）对"VPN 网段 -> 宣告网段"的流量做 MASQUERADE，
+//   内网主机免配回程路由。解密出的目的落在本机宣告网段的包写 TUN 交内核转发到内网。
+// - 使用侧零配置：学到网段路由的节点自动把该网段导入 TUN——独立路由表 101
+//   （priority 250 规则先于主表查阅；peervpn 自身 UDP 打 SO_MARK 0x70 经 priority 150
+//   规则永远走主表，防止打洞/注册包被网段路由劫回 TUN 形成环路）；网段撤销/全 origin
+//   失联时删路由。规则与路由在添加成功时登记撤销命令，优雅停机清理（改进 18 同机制）。
+//   on_tun 按最长前缀匹配网段路由簿取最优 origin（跳数最小、并列 node_id 小者）作为
+//   DATA 目的节点——之后复用既有选路（Direct > 多跳 > 中继），多跳子网路由天然成立。
+//   网段与本机接口网段重叠时不安装内核路由（告警），避免抢走本地直连路由。
 class Edge {
 public:
     explicit Edge(const Config& cfg);
@@ -67,14 +78,37 @@ private:
     bool ensure_masquerade6();
     void setup_exit_client();  // --use-exit：策略路由
     void select_exit();        // 自动出口选择
+    // 改进 23 子网路由
+    void setup_subnet_router();  // --route：ip_forward + 宣告网段的 SNAT（--route-snat）
+    // 对"VPN 网段 -> 宣告网段"的流量确保 MASQUERADE 规则存在（免配内网回程路由）；幂等
+    bool ensure_subnet_masquerade(const SubnetKey& sk);
+    // 目的地址是否落在本机宣告的网段内（子网路由器据此放行转发）
+    bool local_subnet_covers_v4(uint32_t ip) const;
+    bool local_subnet_covers_v6(const std::array<uint8_t, 16>& ip) const;
+    // 重算各网段的最优 origin（安装/撤销对应的内核路由，冲突告警）；路由变化后调用
+    void refresh_subnet_routes();
+    // 网段路由的策略规则（fwmark 0x70 -> 主表防自身流量回环 + 查阅表 101），幂等
+    void ensure_subnet_rules(bool v6);
+    void install_subnet_route(const SubnetKey& sk);   // ip route replace <cidr> dev tun table 101
+    void remove_subnet_route(const SubnetKey& sk);    // 撤销内核路由 + 清理登记
+    // 宣告网段与本机接口网段重叠检测（重叠时不装内核路由，避免抢走本地直连路由）
+    bool subnet_overlaps_local(const SubnetKey& sk) const;
     // ECHO 出口探测（改进 20 起 E2E 会话密钥 HMAC 认证；无会话的候选先握手、跳数兜底）
     void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
     void handle_echo(const Header& h, const uint8_t* payload, size_t len);
     void handle_echo_reply(const Header& h, const uint8_t* payload, size_t len);
+    // 改进 23：网段 origin 存活探测（复用 ECHO/HMAC 机制）。死 origin 必须主动判死删除——
+    // 否则 peer 状态 Relayed 的幻影可达会让死 origin 的网段宣告在节点间互相刷新、永不消失
+    void send_subnet_probes();          // 向全部已知网段 origin 发 ECHO（无会话先握手）
+    void subnet_origin_dead(const NodeId& origin);  // 判死：删全部宣告 + 毒化传播
     // 改进 10：出口连通性自测 tick（探测失败停止宣告，恢复重新宣告）
     void exit_probe_tick();
     // 是否有通往 id 的路径（Direct/Relayed peer 或多跳路由）
     bool has_path_to(const NodeId& id) const;
+    // 改进 23：子网路由的更严路径判定——Relayed（经中继"可达"）不算：Relayed 状态没有
+    // 存活证明，死 origin 会被当作一跳可达继续通告，其网段宣告在节点间互相刷新永不消失
+    // （幻影路径）；且子网转发流量本不应占用中继带宽。只认 Direct peer 或多跳路由
+    bool has_real_path_to(const NodeId& id) const;
     // 按需查询 vip 对应的 peer（每 vip 限速 2s）
     void query_peer(uint32_t vip);
     void handle_peer_info(const Header& h, const uint8_t* payload, size_t len,
@@ -194,8 +228,26 @@ private:
     uint64_t echo_cookie_ = 0;
     std::map<uint64_t, std::chrono::steady_clock::time_point> echo_pending_;  // cookie -> 发出时间
     std::chrono::steady_clock::time_point last_echo_{};
-    std::set<std::pair<uint32_t, uint32_t>> exit_fwd_seen_;  // 出口转发日志去重
+    std::set<std::pair<uint32_t, uint32_t>> exit_fwd_seen_;  // 出口/子网转发日志去重
     LogThrottle fwd_log_throttle_;                           // 转发日志限速（M7）
+
+    // 改进 23：子网路由
+    std::vector<SubnetKey> local_subnets_;   // --route 解析结果（启动时校验，已掩码）
+    SubnetRouteTable subnet_routes_;          // 学到的网段路由（网段 -> origin -> 各通告者记录）
+    // 网段撤回持有窗口（(网段, origin) -> 不可达通告持有截止时间），触发更新传播用
+    std::map<std::pair<SubnetKey, NodeId>, std::chrono::steady_clock::time_point>
+        poisoned_subnets_;
+    std::map<SubnetKey, NodeId> subnet_best_;   // 各网段当前生效的最优 origin（全零行不出现）
+    std::set<SubnetKey> subnet_conflict_logged_;  // 多 origin 冲突已告警的网段（去重）
+    bool subnet_rules_installed_ = false;    // 表 101 策略规则（v4）已配置
+    bool subnet_rules6_installed_ = false;   // 同上（v6）
+    // 网段 origin 的 ECHO 存活探测状态（origin -> 未应答 cookie / 连续失败数）
+    struct SubnetProbe {
+        uint64_t outstanding = 0;
+        int fail_count = 0;
+    };
+    std::map<NodeId, SubnetProbe> subnet_probes_;
+    std::chrono::steady_clock::time_point last_subnet_echo_{};
 
     // 改进 17：状态查询 IPC（unix socket，默认 <data-dir>/peervpn.sock）+ 收发计数
     StatusServer status_;
