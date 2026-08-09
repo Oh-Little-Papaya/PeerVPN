@@ -14,7 +14,7 @@ using namespace pvpn;
 
 namespace {
 constexpr size_t kPackets = 200000;   // 每种方式收发的总包数
-constexpr size_t kChunk = kUdpBatchMax;  // 每轮收发 32 包（与批量上限一致，便于对齐对比）
+constexpr size_t kChunk = kUdpBatchMax;  // 每轮收发与批量上限一致的包数（便于对齐对比）
 constexpr size_t kPayload = 1200;        // 模拟常见 MTU 尺寸的 DATA 包
 
 // 接收侧榨干直到收满 want 个包（old_style=true 用逐包 udp_recv，否则批量 UdpBatchBuf）；

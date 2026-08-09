@@ -42,7 +42,7 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from);
 
 // ---------- 批量收发（改进 15，recvmmsg/sendmmsg）----------
 
-constexpr size_t kUdpBatchMax = 32;      // 每次 epoll 唤醒最多批量收取/刷出的包数
+constexpr size_t kUdpBatchMax = 64;      // 每次 epoll 唤醒最多批量收取/刷出的包数
 constexpr size_t kUdpPacketCap = 65536;  // 单包缓冲上限（与单包 recvfrom 时代的缓冲一致）
 
 // UDP 批量收包缓冲（recvmmsg）。内部缓冲区堆上一次分配，对象长期复用（每个 UDP fd 一份）。

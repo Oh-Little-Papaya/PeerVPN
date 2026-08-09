@@ -7,6 +7,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_compile_options(-Wall -Wextra)
 
+# 批次 8 项 13：未指定 CMAKE_BUILD_TYPE 时默认 -O2。数据面热点（edge/proto 的逐包处理）
+# 全在本仓库代码，-O0 下用户态逐包开销被放大数倍（e2e 基准：overlay 吞吐约 2x 差距）。
+# 不直接默认 Release：其附带 -DNDEBUG 会让单测的 assert 全部失效。
+if(NOT CMAKE_BUILD_TYPE)
+    add_compile_options(-O2)
+endif()
+
 # libsodium：头文件优先取 third_party/libsodium（由 third_party/fetch_libsodium.sh 拉取），
 # 其次系统路径；链接系统运行库 libsodium.so.23。
 find_path(SODIUM_INCLUDE_DIR sodium.h
@@ -128,6 +135,16 @@ add_executable(bench_mmsg
     tests/bench_mmsg.cpp
     src/transport.cpp
 )
+
+# 批次 8 项 13 基准：DATA 数据面逐包开销拆解（加解密/分配/拷贝，不接入 ctest，手动运行）
+add_executable(bench_data
+    tests/bench_data.cpp
+    src/crypto.cpp
+    src/proto.cpp
+    src/transport.cpp
+)
+target_include_directories(bench_data PRIVATE ${SODIUM_INCLUDE_DIR})
+target_link_libraries(bench_data PRIVATE ${SODIUM_LIBRARY})
 
 # 批次 7 项 12：fuzz 目标（默认 OFF，不进默认构建——sanitizer 编译选项只作用于这些目标）。
 # 构建：cmake -B build-fuzz -DPVPN_FUZZ=ON && cmake --build build-fuzz

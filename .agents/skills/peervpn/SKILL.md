@@ -25,7 +25,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 
 - `main.cpp`/`config.*`：参数解析与角色分发（`--supernode` 可重复、`--relay-only`、`--exit-node`、`--use-exit`、`--exit-via`、`--name`、`--data-dir`、`--pool-v6`）
 - `tun.*`：TUN 创建 + **ioctl 配置 v4 地址**（SIOCSIFADDR 等，不依赖 ip 命令）；v6 地址用 fork/exec `ip -6 addr add`（改进 16，失败只告警退化为纯 v4）
-- `transport.*`：UDP socket + epoll 事件循环；**地址泛化为 sockaddr_storage（改进 16）**：单个 AF_INET6 双栈 socket（V6ONLY=0）同端口收发 v4/v6，v4-mapped 只在收发边界转换、内部一律 AF_INET/AF_INET6 原生表示，内核无 v6 时回退 AF_INET；parse_addr 支持 `[v6]:port`（必须带方括号）；**批量收发**（改进 15）：`UdpBatchBuf`（recvmmsg，每 epoll 唤醒最多 32 包，level-trigger 兜底剩余）+ `UdpSendQueue`（攒批，处理周期末一次 sendmmsg；拼接缓冲 arena 无逐包堆分配）；`_GNU_SOURCE` 在 transport.cpp 顶部定义
+- `transport.*`：UDP socket + epoll 事件循环；**地址泛化为 sockaddr_storage（改进 16）**：单个 AF_INET6 双栈 socket（V6ONLY=0）同端口收发 v4/v6，v4-mapped 只在收发边界转换、内部一律 AF_INET/AF_INET6 原生表示，内核无 v6 时回退 AF_INET；parse_addr 支持 `[v6]:port`（必须带方括号）；**批量收发**（改进 15，批次 8 起批量上限 64）：`UdpBatchBuf`（recvmmsg，每 epoll 唤醒最多 64 包，level-trigger 兜底剩余）+ `UdpSendQueue`（攒批，处理周期末一次 sendmmsg；拼接缓冲 arena 无逐包堆分配）；`_GNU_SOURCE` 在 transport.cpp 顶部定义
 - `proto.*`：外层头部 + TLV 编解码（改协议必同步 tests/test_proto.cpp，含畸形输入 fuzz 用例）；**AddrCand 统一 v4/v6 地址**（is_v6 + 16B 网络序 IP + 主机序 port；v4 线格式不变，v6 走新 tag ADDR6=14/PEER_ENTRY6=15/PEER_ADDRS6=16/POOL_CIDR6=17）；v6 地址工具：ip6_from/to_string、ip6_mask_prefix、ip6_in_pool、**vip6_from_vip4/vip4_from_vip6**（v6 虚拟地址 = 池前缀 | v4 vip 低 32 位，确定性派生）
 - `crypto.*`：身份、握手（INIT 带签名时间戳防旧 INIT 重放）、AEAD、ROUTE_UPDATE 签名、防重放窗口、PeerSession（含 rekey 依据/平滑切换宽限期旧密钥）、控制面签名 control_sign/verify（含 PSK 门 + **签名查重缓存 SeenSigCache**，600s 覆盖 ±300s 时间戳窗口，改进 22）、supernode 公钥 TofuStore（含 **pin 指纹预置**，改进 21）、**ECHO 探测 HMAC 认证 build/verify_echo_payload**（E2E 会话密钥，改进 20）
 - `peer.*`：peer 表 + PathState 打洞状态；打洞候选地址合并 merge_candidate_addrs（去重/上限 8）与端口预测喷扫端口生成 spray_ports（round 0 = 观察端口 ±1..±32，round 1..4 = 确定性伪随机 64 端口）；**打洞 tick 决策 punch_tick**（改进 14 从 edge 抽出的纯状态机，单测 tests/test_edge.cpp；状态机参数 kPunchTimeout/kDirectTimeout 等在本头文件；改进 25 起签名带 sym_spray_enabled，普通打洞 5s 未通迁移出 sym_start/sym_punch/sym_stop 动作进入多 socket 阶段——kSymSprayWindow 10s 窗口 + kSymSprayGrace 10s 关闭宽限 + kSymSprayRounds 15 轮喷扫上限 + kSymSockets 128 临时 socket）
@@ -40,10 +40,12 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
-cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
+cmake -B build && cmake --build build # -Wall -Wextra 必须零警告；默认 -O2（批次 8，勿用 Release——NDEBUG 会关掉单测 assert）
 docker/run_tests.sh                   # 完整回归：干净构建+ctest+21 场景（约 12 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
+./build/bench_mmsg / ./build/bench_data   # loopback 批量收发基准 / 数据面逐包开销拆解
+bash docker/bench_e2e.sh [秒] [并发流]    # 端到端 overlay 吞吐基准（ping flood + peervpn CPU user/sys 拆分）
 tests/fuzz/run_fuzz.sh [--seconds N]  # 解析器 fuzz（AFL 风格驱动+ASan/UBSan；-DPVPN_FUZZ=ON 独立构建在 build-fuzz/，崩溃输入在 build-fuzz/fuzz-crashes/，用对应 fuzz_xxx 回放）
 ```
 
@@ -63,6 +65,7 @@ tests/fuzz/run_fuzz.sh [--seconds N]  # 解析器 fuzz（AFL 风格驱动+ASan/U
 8. **docker IPv6 网络**（m13/m14）：`docker network create --ipv6 --subnet <v4> --subnet fd00:xx::/64`，容器用 `--ip6` 指定 v6 地址；镜像里 v6 配置依赖 `ip -6` 与 `ip6tables`（prepare_rootfs 已收集）。**v6 地址字面量只能是十六进制**——`fd00:pvpn::` 这类带非 hex 字符的写法 inet_pton 直接失败（踩过）。
 9. **多段 docker v6 网络做隔离拓扑必须 `--internal`**（s6 踩过）：普通 docker v6 网桥会在宿主机装 per-网段 ip6tables MASQUERADE（dockerd ip6tables），宿主网桥还发 RA/应答 NDP——"私网"段经宿主转发 + 宿主 NAT66 互通且端口被改判，打洞会锁定到宿主网桥地址（fd00:xx::fe）的假直连、NAT 场景前提全毁。`--internal` 网不装宿主 MASQUERADE、不下发默认路由（edge 需手工 `ip -6 route replace default via <gw>`）。另：容器 `--sysctl net.ipv6.conf.all/default.accept_ra=0` 对已创建的 eth0 不生效（per-接口值优先）。宿主机无 root 时可用 `docker run --network host --cap-add NET_ADMIN` 的容器看宿主 ip6tables/conntrack 排查；tcpdump 可 bind-mount 宿主二进制 + 非 glibc 依赖库（LD_LIBRARY_PATH 指独立目录，**绝不能挂宿主 libc**，坑 #2）。
 10. **CI（GitHub runner）glibc 方向与本地相反**（批次 7 踩过）：ubuntu-latest 的 glibc 比 bookworm-slim 测试镜像**新**，坑 #2 的"跳过 glibc 核心库"策略反向不成立（新 glibc 链接的 ping/libstdc++ 在镜像里跑不动，GLIBCXX_3.4.29 not found）；且**每个场景脚本自己都会先跑 prepare_rootfs**（在"宿主"重新收集，前置收集一次没用）。解法：整个 `docker/run_tests.sh` 在 `debian:bookworm` 容器内跑（挂 `/var/run/docker.sock` 建兄弟容器——场景不 bind-mount、仓库挂同路径使 docker build 上下文有效；容器内需 apt 装 docker.io + 全部构建/网络工具；结尾 chown 产物给 workspace 属主否则日志目录写不了）。见 `.github/workflows/ci.yml`。
+11. **dash 非交互模式 `jobs -p` 不可靠**（批次 8 踩过）：容器内 `sh -c "... & kill -INT $(jobs -p)"` 杀不掉后台进程（ping -f 永不退出、打点输出写到上百 MB）。后台 job 要显式记 `$!` 再 kill；`ping -f` 必须加 `-q` 抑制逐包打点。
 
 ## 调试技巧
 

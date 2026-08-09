@@ -259,7 +259,7 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from) {
 // ---------- 批量收发（改进 15） ----------
 
 struct UdpBatchBuf::Impl {
-    // kUdpBatchMax × kUdpPacketCap（32 × 64KB = 2MB，堆上一次分配复用）
+    // kUdpBatchMax × kUdpPacketCap（64 × 64KB = 4MB，堆上一次分配复用）
     std::vector<std::vector<uint8_t>> bufs{kUdpBatchMax, std::vector<uint8_t>(kUdpPacketCap)};
     std::vector<sockaddr_storage> addrs{kUdpBatchMax};
     std::vector<iovec> iov{kUdpBatchMax};

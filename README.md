@@ -19,7 +19,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **IPv6 overlay（可选）**：supernode `--pool-v6 fd00:10::/64` 配置 v6 虚拟网段（不配则纯 v4 行为不变）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生，复用 v4 绑定，无额外分配状态），随 REGISTER_ACK（POOL_CIDR6 TLV）下发；TUN 用 `ip -6 addr add` 配置（v6 配置失败只告警退化为纯 v4）。数据面按 v6 目的地址低 32 位反查 peer；exit node 支持 v6 出访（ip6tables NAT66 + v6 策略路由，best effort）。
 - **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放 + **签名查重缓存**——窗口内逐字节相同的重放直接拒，缓存 600s 覆盖 ±300s 时间戳窗口，容量上限 + FIFO 淘汰）；supernode 公钥 TOFU 持久化防中间人，**可预置指纹消除首信窗口**（edge `--sn-fingerprint <addr>=<64hex>`，supernode `--show-fingerprint` 打印指纹）；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
 - **出口探测认证**：出口 RTT 探测 ECHO/ECHO_REPLY 用探测方与出口节点间的 E2E 会话密钥做 HMAC-SHA256 认证（覆盖 cookie + 双方 node_id，与传输路径无关，可经多跳/中继转发）；无会话的候选先握手再探测（本轮跳数兜底），伪造/篡改的 REPLY 直接丢弃，不再能操纵出口选择。
-- **批量收发**：UDP 收包用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包）、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/32；TUN 读保持非阻塞 read 循环榨干。loopback 基准（200k 包 × 1200B）：接收吞吐 +约 30%，发送持平无回归。
+- **批量收发与构建优化**：UDP 收包用 `recvmmsg`、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/64（批次 8 起批量上限 64）；TUN 读保持非阻塞 read 循环榨干；默认编译带 `-O2`（数据面热点在本仓库代码，-O0 会放大用户态逐包开销近 2 倍）。loopback 基准（200k 包 × 1200B）：收发 syscall 大幅摊薄；端到端 overlay 基准（docker/bench_e2e.sh，1200B ICMP 往返）：16 并发流容量约 44~47k pps、单流 RTT 约 18µs。批次 8 定量评估过 io_uring/多线程收发：饱和负载下进程 CPU 约 2/3 在内核态协议栈（用户态无法削减），两者预期收益分别 <10% 与 <30%，相对复杂度和风险不划算，维持单线程 epoll 架构（论证数据见 docs/design.md §10 M20）。
 - **状态查询 IPC**：运行中的节点监听 unix socket（默认 `<data-dir>/peervpn.sock`，`--status-socket` 可改），`peervpn status [--socket <path>]` 输出纯文本 kv 快照——角色/node_id/虚拟 IP/supernode 连接状态/peer 列表（路径状态、会话年龄、出口 RTT）/当前出口/收发计数；supernode 侧为注册表、候选地址数与中继/注册计数。
 - **优雅停机**：SIGINT/SIGTERM 退出前逐项撤销本进程添加的系统配置——use-exit 的 `ip rule`（fwmark 0x70 / not to <网段>）与路由表 100、exit node 的 iptables/ip6tables MASQUERADE（v4+v6 策略路由同理），并删除 status socket 文件；规则在添加成功时登记删除命令，退出时逆序执行，不留残留。
 - **配置文件**：`--config <file>` 支持 TOML 子集（手写解析不引库）：`#` 注释、可选 `[edge]`/`[supernode]` 节（角色专属项，顶层为公共项）、`key = value`（字符串/布尔/字符串数组）。所有命令行参数都有同名配置项（`supernode = ["ip:9000", ...]` 数组对应可重复的 `--supernode`）；命令行同名项覆盖配置文件（CLI 出现 `--supernode` 时整体替换数组）。
@@ -33,8 +33,10 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 bash third_party/fetch_libsodium.sh
 
 cmake -B build && cmake --build build
-ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状态机与出口选择 / 绑定 / 配置文件，共 8 项）
+ctest --test-dir build   # 单元测试（协议 / 加密 / 路由 / 打洞状态机与出口选择 / 绑定 / 配置文件，共 9 项）
 ./build/bench_mmsg       # 批量收发（recvmmsg/sendmmsg）vs 逐包收发的 loopback 吞吐基准
+./build/bench_data       # 数据面逐包开销拆解（raw AEAD 上限 / 发送路径 / 解密路径 / 分配开销）
+bash docker/bench_e2e.sh # 端到端 overlay 吞吐基准（docker，1 SN + 2 edge 直连 ping flood）
 ```
 
 ## 快速上手

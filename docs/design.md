@@ -219,9 +219,9 @@ PeerVPN/
 └── tests/                  # 单元测试（v1 可少量，先保证协议编解码和路由逻辑）
 ```
 
-并发模型：单线程 epoll 事件循环（TUN fd + UDP socket + 定时器），够用且无锁；后续性能需要再考虑多线程/io_uring。
+并发模型：单线程 epoll 事件循环（TUN fd + UDP socket + 定时器），够用且无锁。**批次 8（项 13）对"是否上 io_uring/多线程"做了定量评估，结论：不做架构改动**（数据见 §10 M20）——饱和负载下 peervpn 进程 CPU 的约 2/3 是内核态（UDP/veth/TUN 协议栈逐包处理，用户态无法削减），用户态约 1/3 且大半在 libsodium 内部（AVX2 chacha20poly1305 已是预编译优化代码）；多线程加解密卸载理论上限约 +25~30%（主线程仍独占全部内核路径，同步开销另计），io_uring 只能省 syscall 入口（5.10 内核无 multishot recv，预估 <10%）。实际落地的是两件零风险事项：默认编译加 `-O2`（此前 -O0，用户态逐包开销被放大近 2 倍）+ 收发批量上限 32→64。
 
-批量收发（已实现，改进 15）：UDP 收包改用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包，socket 队列有剩余时 level-trigger 再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价）；发送改为攒批——一个事件/定时器处理周期内的发送先入 `UdpSendQueue`（拼接缓冲，push 无逐包堆分配），周期结束一次 `sendmmsg` 刷出；TUN 读保持非阻塞 read 循环榨干。语义不变（非阻塞、UDP 尽力而为、地址学习不受影响），收发两侧系统调用次数降为 1/32。`_GNU_SOURCE` 在 transport.cpp 顶部显式定义（g++ 编译 C++ 默认已带）。
+批量收发（已实现，改进 15；批次 8 起批量上限 64）：UDP 收包改用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 64 包，socket 队列有剩余时 level-trigger 再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价）；发送改为攒批——一个事件/定时器处理周期内的发送先入 `UdpSendQueue`（拼接缓冲，push 无逐包堆分配），周期结束一次 `sendmmsg` 刷出；TUN 读保持非阻塞 read 循环榨干。语义不变（非阻塞、UDP 尽力而为、地址学习不受影响），收发两侧系统调用次数降为 1/64。`_GNU_SOURCE` 在 transport.cpp 顶部显式定义（g++ 编译 C++ 默认已带）。
 
 ## 9. 技术选型
 
@@ -314,6 +314,13 @@ PeerVPN/
 - **M19 测试基建**：CI（GitHub Actions）+ 解析器 fuzz（批次 7）。✅ 已完成
   - CI（.github/workflows/ci.yml，push/PR 到 master 触发）：job 1 ubuntu-latest 干净构建（-Wall -Wextra）+ ctest + fuzz 冒烟；job 2 docker 场景全量。job 2 整个 `run_tests.sh` 在 `debian:bookworm` 容器内执行（挂宿主机 docker.sock 建兄弟容器，场景不 bind-mount、仓库挂同路径使 build 上下文对 daemon 有效）——runner 的 glibc 比 bookworm-slim 测试镜像新，而每个场景脚本都会跑 prepare_rootfs 从"宿主"收集工具，其"跳过 glibc 核心库"策略只在收集方 glibc ≤ 镜像 glibc 时成立（本地 Debian 宿主成立，runner 上必须进 bookworm 容器收集）。
   - fuzz：tests/fuzz/ 六个 AFL 风格手写驱动目标——TLV（proto）、握手消息（verify_handshake_init/resp、DATA 解密、ECHO 认证）、ROUTE_UPDATE（verify_route_update）、控制消息（control_verify 签名拆分/PSK/查重）、ACL 规则、配置文件（TOML 子集）。宿主 g++ 10.2 无 `-fsanitize=fuzzer`，驱动为内置合法种子 + 随机变异循环，配合 `-fsanitize=address,undefined -fno-sanitize-recover=all`；每轮迭代先把输入落盘再调解析器，sanitizer 中止后崩溃文件即为触发输入。`-DPVPN_FUZZ=ON` 独立构建目录（build-fuzz/），sanitizer 选项只作用于 fuzz 目标，不进默认构建。首轮 60s×6（约 1000 万次迭代）无崩溃——解析器在单测畸形用例之外再确认无越界/UB。
+
+- **M20 性能评估与构建优化**：项 13（io_uring/多线程收发评估）。✅ 已完成
+  - 测量先行（批次 8）：新增两个可复跑基准——tests/bench_data.cpp（数据面逐包开销拆解：raw AEAD 上下限 / 当前发送路径 / 接收解密路径 / 堆分配裸开销）与 docker/bench_e2e.sh（1 SN + 2 edge 直连拓扑，ping flood 打流：underlay 单流上限、overlay 单流延迟节奏、overlay 16 并发流吞吐容量 + 两端 peervpn 进程 user/sys CPU 拆分）。
+  - 基线数据（Xeon E5-2696 v3 / 内核 5.10 / docker veth，1200B ICMP 往返）：-O0 下 overlay 容量 28.7k pps（16 并发）、单流 32.9k pps（RTT ~30µs），CPU 拆分 user 39% / sys 51%。瓶颈定位：bench_data 显示 raw AEAD 加密 408k pps（3.9 Gbps，libsodium 1.0.18 走 AVX2）、malloc/free 33M/s 无感，但"当前发送路径内存段"仅 270k pps——**低于 raw 加密本身，说明开销大头是 -O0 编译的本仓库代码而非密码学**。
+  - 实施（两项，零架构改动）：① 未指定 CMAKE_BUILD_TYPE 时默认 `-O2`（不用 Release 是避免其附带 -DNDEBUG 关掉单测 assert）；② `kUdpBatchMax` 32→64（UdpBatchBuf 内存 2MB→4MB/实例）。
+  - 结果：overlay 容量 28.7k → 44~47k pps（**+55%~64%**），单流 32.9k → 53~55k pps（RTT ~30µs → ~18µs）；饱和点 CPU 变为 user ~33% / sys ~64%。
+  - 不做 io_uring/多线程的理由（定量）：-O2 后饱和负载下 sys 时间约占 2/3——内核 UDP/veth/TUN 逐包协议栈处理，任何用户态改动都无法削减；用户态 1/3 中大半是 libsodium 内部（已是预编译优化代码，AVX2 生效）。多线程加解密卸载的理论上限仅 +25~30%（主线程仍独占全部内核路径），而会话密钥/rekey/防重放窗口的跨线程归属是 edge.cpp 最要害状态机的实质侵入；io_uring 只省 syscall 入口开销（5.10 内核无 multishot recv），预估 <10%。判定当前已接近"用户态 UDP VPN 单线程 + 内核协议栈"成本结构的极限，不为改而改。
 
 每个里程碑都保持可运行、可演示。
 
