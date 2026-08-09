@@ -146,28 +146,56 @@ std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed) 
     return out;
 }
 
-PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now) {
+PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now,
+                        bool sym_spray_enabled) {
     PunchActions a;
     if (path.state == PathState::Punching) {
-        if (now - path.punch_started > kPunchTimeout) {
-            // 打洞超时 -> 回退中继，kRelayRetry 后重试
+        if (!path.sym_active) {
+            if (now - path.punch_started > kPunchTimeout) {
+                if (sym_spray_enabled) {
+                    // 改进 25：普通打洞 + 单 socket 喷扫未通 => 升级多 socket 生日悖论喷扫
+                    // （状态保持 Punching，DATA 仍丢弃；命中或窗口超时见下）
+                    path.sym_active = true;
+                    path.sym_started = now;
+                    path.last_sym_punch = {};
+                    a.sym_start = true;
+                } else {
+                    // 打洞超时 -> 回退中继，kRelayRetry 后重试
+                    path.state = PathState::Relayed;
+                    path.relay_retry = now + kRelayRetry;
+                    a.transition = PunchTransition::PunchTimeout;
+                }
+            } else {
+                if (now - path.last_punch >= kPunchInterval) a.send_punch = true;
+                // 端口预测喷扫与普通打洞并行（限时限量）：喷扫突发抢在对端 PUNCH 到达前
+                // 建立 conntrack，晚了会被抢占元组毒化出向端口（确定性输掉竞态）
+                if (path.spray_round < kSprayRounds && now - path.last_spray >= kSprayInterval)
+                    a.send_spray = true;
+            }
+        } else if (now - path.sym_started > kSymSprayWindow) {
+            // 多 socket 窗口耗尽仍未命中 -> 回退中继（调用方关闭全部临时 socket）
             path.state = PathState::Relayed;
             path.relay_retry = now + kRelayRetry;
+            path.sym_active = false;
             a.transition = PunchTransition::PunchTimeout;
+            a.sym_stop = true;
         } else {
+            // 多 socket 阶段（改进 25）：普通 PUNCH 维持主 socket 映射；喷扫继续
+            // （本端喷扫包是对端临时 socket 映射端口的命中源，反之亦然）；
+            // 各临时 socket 周期 PUNCH 维持映射（生日碰撞的 "N" 侧目标）
             if (now - path.last_punch >= kPunchInterval) a.send_punch = true;
-            // 端口预测喷扫与普通打洞并行（限时限量）：喷扫突发抢在对端 PUNCH 到达前
-            // 建立 conntrack，晚了会被抢占元组毒化出向端口（确定性输掉竞态）
-            if (path.spray_round < kSprayRounds && now - path.last_spray >= kSprayInterval)
+            if (path.spray_round < kSymSprayRounds && now - path.last_spray >= kSprayInterval)
                 a.send_spray = true;
+            if (now - path.last_sym_punch >= kPunchInterval) a.sym_punch = true;
         }
     } else if (path.state == PathState::Direct) {
         if (now - path.direct_verified > kDirectTimeout) {
-            // 直连无确认 -> 回 Punching 重打洞（喷扫进度复位）
+            // 直连无确认 -> 回 Punching 重打洞（喷扫/多 socket 进度复位）
             path.state = PathState::Punching;
             path.punch_started = now;
             path.spray_round = 0;
             path.last_spray = {};
+            path.sym_active = false;
             a.transition = PunchTransition::DirectTimeout;
             a.send_punch = true;
         } else if (now - path.last_tx > kDirectKeepalive) {
@@ -179,6 +207,7 @@ PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point no
             path.punch_started = now;
             path.spray_round = 0;
             path.last_spray = {};
+            path.sym_active = false;
             a.transition = PunchTransition::RelayRetry;
             a.send_punch = true;
         }

@@ -104,6 +104,9 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
 
     void add_fd(int fd, std::function<void()> on_readable);
+    // 移除 fd（改进 25：多 socket 喷扫的临时 socket 动态开关）。在 fd 自己的可读回调内
+    // 调用安全：run 按 epoll_wait 快照分发，摘除后同批残留事件查 fds_ 落空即跳过
+    void remove_fd(int fd);
     void add_timer(std::chrono::milliseconds period, std::function<void()> cb);
     void run();
     void stop() { running_ = false; }

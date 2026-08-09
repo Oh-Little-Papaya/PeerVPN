@@ -8,7 +8,7 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **虚拟 IP 统一分配**：supernode 持有地址池（`--pool`，VPN 网段唯一事实来源，随 REGISTER_ACK 下发，edge 据此配 TUN 前缀/策略路由/MASQUERADE），edge 注册时分配；**node ID → IP 绑定持久化在 `<data-dir>/bindings`**（每次分配原子重写，supernode 重启不丢，新节点拿不到已绑定的 IP）。
 - **节点身份**：每个节点一对长期 Ed25519 密钥（持久化在 data-dir），节点 ID = SHA-256(公钥) 前 16 字节；supernode 校验公钥哈希防冒名注册。
 - **端到端加密**：X25519 临时密钥握手 + Ed25519 签名双向认证，HKDF 导出双向会话密钥；DATA 用 ChaCha20-Poly1305 AEAD 加密，外层头部作为 AAD，滑动窗口防重放；定期 rekey（120s，平滑切换：旧接收密钥保留 15s 宽限期解密在途包；INIT 带签名时间戳，旧 INIT 重放不会重置会话）。中间节点（relay / 多跳转发者）看不到明文。
-- **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；**多候选地址并行打洞**（edge 注册上报局域网地址，supernode 下发每节点最多 8 个候选，同网段直接局域网直连）；**端口预测喷扫**（打洞期间固定源端口，向对端观察端口 ±32 窗口 + 伪随机端口段限量喷扫，缓解端口被改判的受限/顺序分配型 NAT）；打洞失败自动回退 supernode 中继，打通自动切回直连。
+- **NAT 打洞**：PUNCH 同时打洞，supernode 协助（查询时向目标推送地址）；**多候选地址并行打洞**（edge 注册上报局域网地址，supernode 下发每节点最多 8 个候选，同网段直接局域网直连）；**端口预测喷扫**（打洞期间固定源端口，向对端观察端口 ±32 窗口 + 伪随机端口段限量喷扫，缓解端口被改判的受限/顺序分配型 NAT）；**真·对称 NAT 多 socket 生日悖论喷扫**（普通打洞 5s 未通自动升级：开 128 个临时 UDP socket 同时打洞，与对端喷扫包形成 N×M 生日碰撞，单窗口命中率约 92%，命中 socket 保留为该 peer 专用通道；10s 窗口未命中关闭回退中继，`--no-symmetric-spray` 可关闭升级）；打洞失败自动回退 supernode 中继，打通自动切回直连。
 - **节点漫游快速收敛**：edge 每 5s 枚举本机接口地址，发现变化立即重注册并对所有 Direct peer 主动 PUNCH 重建映射；收到已知 peer 新地址的合法包立即更新锁定地址；supernode 在节点注册地址变化时主动把新地址推送给其余 peer。漫游后秒级恢复，不再依赖 45s 心跳超时。
 - **多跳路由**：签名距离矢量路由交换（ROUTE_UPDATE，毫秒级时间戳防重放 + **毒化逆转**（下一跳为接收方的路由以跳数=16 回告）+ **失效立即触发不可达通告**），用户态 overlay 转发，A→B→C 多跳互通。选路优先级：Direct 直连 > 多跳路由 > supernode 中继。
 - **出口节点（exit node）**：节点可宣告为出口（带**连通性自测**：周期 TCP 探测 `--exit-probe` 目标，连续失败自动撤回宣告、恢复自动重新宣告）；其他节点自动选择出口（跳数优先——多路径通告按出口节点分别记录取最优，同跳数比 RTT，失联自动切换）把外网流量经 overlay 发给它出访；支持多跳出口（A→B→C→外网）。
@@ -67,6 +67,8 @@ peervpn edge --supernode 1.2.3.4:9000 --route 192.168.1.0/24
 
 # 其他常用开关
 #   --relay-only   强制所有流量经 supernode 中继（打洞失败的兜底/调试用）
+#   --no-symmetric-spray  关闭对称 NAT 多 socket 喷扫自动升级（默认开：普通打洞 5s 未通
+#                         后开 128 个临时 socket 生日悖论喷扫 10s，未命中回退中继）
 #   --name edge1   节点名（仅日志）
 #   --psk <hex64>  预共享密钥准入（supernode 与 edge 双向配置一致才准入；不配则开放注册）
 #   --config <file>      配置文件（TOML 子集，见下）；命令行同名项覆盖配置文件
@@ -95,6 +97,7 @@ name = "edge1"
 # exit_probe = "114.114.114.114"
 # route = ["192.168.1.0/24", "fd00:50::/64"]   # 数组，对应可重复的 --route（子网路由宣告）
 # route_snat = false                           # 关闭子网路由默认的 MASQUERADE
+# symmetric_spray = false                      # 关闭对称 NAT 多 socket 喷扫自动升级
 # psk = "<hex64>"
 # sn_fingerprint = ["1.2.3.4:9000=<64hex>"]   # 数组，对应可重复的 --sn-fingerprint
 # status_socket = "/run/peervpn.sock"
@@ -126,7 +129,7 @@ status socket 文件删除，日志可见 `cleanup:` 逐条记录；退出后 `i
 统一入口：`docker/run_tests.sh`（需 docker；默认先干净重建再跑全部）。
 
 ```bash
-docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 18 个 docker 场景
+docker/run_tests.sh                 # 全流程：干净构建 -> ctest -> 19 个 docker 场景
 docker/run_tests.sh --fast          # 跳过干净重建，用现有 build/
 docker/run_tests.sh m5 m6           # 只跑指定场景
 docker/run_tests.sh --only m4,m5    # 同上（逗号分隔）
@@ -173,12 +176,13 @@ ALL TESTS PASSED
 | `s1` | 运维三件套（改进 17/18/19）：`peervpn status` 断言 SN/edge 快照关键字段（注册表/路径/会话/计数）；edge 用 `--config` 配置文件启动 + CLI 覆盖断言；SIGTERM 优雅停机后断言 `ip rule`/表 100/MASQUERADE/status socket 无残留 |
 | `s2` | 子网路由（改进 23）：R 配 `--route 192.168.50.0/24` 宣告内网，A 经 B **多跳** ping 通只在内网的主机 H（零配置学到路由 + 表 101 断言 + R 的 SNAT/转发日志 + B 转发 + SN 零中继）；ping 网段内不存在的主机失败（负面对照）；**杀 R 后 A 撤销网段路由**（ECHO 判死 + 毒化传播，实测 19s） |
 | `s3` | ACL 访问控制（改进 24）：A 配 `[acl]` 白名单只允许 B 的虚拟 IP（缺省 default deny）——B→A、A→B、B↔C ping 通，C→A ping 不通且 A 有 `acl: deny <C vip> -> <A vip>` 日志（证明是 ACL 拦截而非连通性问题） |
+| `s4` | 真·对称 NAT 多 socket 生日悖论喷扫（改进 25）：双网关确定性构造对称 NAT 行为（观察端口入向 DROP = 端点相关过滤，普通打洞/单 socket 喷扫确定性失败；其余端口静态 DNAT = 端点无关过滤，生日碰撞点）——5s 未通自动升级 128 临时 socket 喷扫，命中认领专用通道，双方锁定 direct，ping 通，SN 无新增中继 DATA |
 
 ## 已知限制
 
 - **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由/多 supernode 分段场景）。
 - 路由协议是距离矢量：已有毒化逆转 + 触发更新加速收敛，但故障检测本身仍靠 45s 心跳超时（检测到后传播收敛为秒级）。
-- restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包抢占 conntrack 元组导致 NAT 把出向端口伪随机改判，双方目标端口永远错位）；已实现端口预测喷扫（观察端口 ±32 窗口 + 伪随机段，与普通打洞并行），可打通**顺序分配/小步长改判**型 NAT（docker m8 端到端验证），但伪随机改判 + 元组互抢的真·死锁场景 ±N 窗口无法稳定覆盖，仍靠同时打洞 + 中继兜底；真·对称 NAT 环境未做端到端验证（docker 的 Linux NAT 模拟不了）。
+- restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包抢占 conntrack 元组导致 NAT 把出向端口伪随机改判，双方目标端口永远错位）；已实现两级喷扫：端口预测喷扫（观察端口 ±32 窗口 + 伪随机段，与普通打洞并行）打通**顺序分配/小步长改判**型 NAT（docker m8 端到端验证），真·对称 NAT（端点相关映射 + 端点无关/地址相关过滤）由**多 socket 生日悖论喷扫**覆盖（普通打洞 5s 未通自动升级，128 临时 socket × 640 喷扫端口，单窗口命中率约 92%，docker s4 端到端验证）；双端严格端点相关过滤（如双 Linux conntrack NAT 默认行为）理论上任何打洞方法都无法穿透，仍靠中继兜底。
 - supernode 公钥信任默认为 TOFU（首次信任）；可用 `--sn-fingerprint` 预置公钥指纹（`--show-fingerprint` 在 SN 上打印）消除首信窗口，未预置时首次接入被中间人劫持不在防护范围内。
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。

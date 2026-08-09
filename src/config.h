@@ -39,6 +39,10 @@ struct Config {
     // --route-snat / --no-route-snat（默认开）：子网路由对"VPN 网段 -> 宣告网段"的转发流量
     // 做 MASQUERADE（SNAT 到本节点内网 IP），内网主机无需配回 10.x 的回程路由
     bool route_snat = true;
+    // --symmetric-spray / --no-symmetric-spray（默认开，改进 25）：普通打洞 + 单 socket
+    // 喷扫 5s 未通后自动升级为多 socket 生日悖论喷扫（开 128 个临时 UDP socket，
+    // 限时 10s，命中后保留命中 socket 为该 peer 的专用通道；未命中关闭回退中继）
+    bool symmetric_spray = true;
 
     // 改进 24：ACL 访问控制（仅配置文件 [acl] 节，仅 edge 生效；语义见 acl.h）。
     // 规则原文形如 "10.0.0.2 -> 10.0.0.3" / "* -> 10.0.0.4:22"，启动时解析（acl_parse_rule）

@@ -127,6 +127,27 @@ private:
     void handle_punch(const Header& h, const sockaddr_storage& from);
     // 改进 5：端口预测喷扫——向对端观察 IP 的一批预测端口发 PUNCH（源端口固定）
     void send_spray(Peer& peer);
+    // 改进 25：真·对称 NAT 多 socket 生日悖论喷扫（普通打洞 + 单 socket 喷扫超时未通后
+    // 自动升级，--no-symmetric-spray 关闭）。开 kSymSockets 个临时 UDP socket 同时向对端
+    // 观察地址发 PUNCH（各占一个 NAT 映射端口，作为对端喷扫的命中目标）；任一临时 socket
+    // 收到对端合法包即命中——该 socket 保留为该 peer 的专用通道（对称 NAT 的映射绑定在
+    // socket 上，主 socket 换目的会换端口，所以必须继续用命中 socket 与该 peer 收发），
+    // 其余临时 socket 立即关闭。窗口 kSymSprayWindow 内未命中则全部关闭、回退中继。
+    // 开临时 socket 并立即首轮 PUNCH；一个都没开成（fd 耗尽等）返回 false（调用方回退中继）
+    bool sym_spray_begin(Peer& peer);
+    void sym_spray_punch(Peer& peer);    // 各未命中临时 socket 向对端观察地址发一轮 PUNCH
+    void on_sym_udp(int fd);             // 临时/专用 socket 收包（命中识别 + 共用报文分发）
+    // 命中认领：保留 fd 为专用通道，立即从它回 PUNCH（绕过节流，让对端在窗口关闭前确认
+    // 反向通道），关闭该 peer 其余临时 socket
+    void sym_adopt(int fd, Peer& peer, const sockaddr_storage& from);
+    // 关闭该 peer 的全部多 socket 喷扫 socket（except_fd 除外，-1 表示全关）
+    void close_sym_sockets(const NodeId& id, int except_fd);
+    void close_peer_socket(Peer& peer);  // 关闭已认领的专用 socket（直连失效时）
+    // 向 peer 当前锁定地址发包：有专用 socket（ded_fd）时必须经它直发（NAT 映射绑在该
+    // socket 上），否则入主 socket 攒批队列
+    void peer_xmit(Peer& peer, const uint8_t* data, size_t len);
+    // on_udp/on_sym_udp 共用的单报文分发（解码头 + 按类型处理/转发）
+    void handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& from);
     // 改进 6/16：枚举本机局域网候选地址（v4 + v6 全球地址；排除回环/链路本地/本 VPN TUN 网卡），注册时上报
     std::vector<AddrCand> enum_local_addrs();
     // 当前使用的 supernode（最近有响应的；中继/查询目标）
@@ -259,6 +280,17 @@ private:
     uint64_t st_udp_rx_pkts_ = 0, st_udp_rx_bytes_ = 0;  // UDP 收包计数
     uint64_t st_udp_tx_pkts_ = 0, st_udp_tx_bytes_ = 0;  // UDP 发包计数
     uint64_t st_tun_rx_pkts_ = 0, st_tun_tx_pkts_ = 0;   // TUN 读/写包计数
+    // 改进 25：多 socket 生日悖论喷扫的临时/专用 socket（fd -> 归属 peer 与认领状态）。
+    // 命中认领后仍留在表内（作为该 peer 的长期专用通道），直连失效/停机时关闭
+    struct SymSock {
+        NodeId peer;
+        bool adopted = false;
+    };
+    std::map<int, SymSock> sym_socks_;
+    UdpBatchBuf sym_rx_;  // 临时/专用 socket 批量收包缓冲（单线程内逐 fd 顺序复用）
+    // 多 socket 窗口耗尽后的关闭宽限（peer -> 到期时间）：宽限内临时 socket 只收不发，
+    // 迟到命中/反向确认仍可认领打通；到期关闭（已认领的专用 socket 不受影响）
+    std::map<NodeId, std::chrono::steady_clock::time_point> sym_close_after_;
     // 改进 18：本进程添加的系统配置的撤销命令（添加成功时登记，退出时逆序执行）
     std::vector<std::string> cleanup_cmds_;
 };

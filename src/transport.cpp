@@ -390,6 +390,11 @@ void EventLoop::add_fd(int fd, std::function<void()> on_readable) {
     fds_[fd] = std::move(on_readable);
 }
 
+void EventLoop::remove_fd(int fd) {
+    epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);  // best effort（fd 可能已不在 epoll 中）
+    fds_.erase(fd);
+}
+
 void EventLoop::add_timer(std::chrono::milliseconds period, std::function<void()> cb) {
     Timer t;
     t.next = std::chrono::steady_clock::now() + period;

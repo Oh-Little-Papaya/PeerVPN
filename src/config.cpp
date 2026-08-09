@@ -15,7 +15,7 @@ static const char* kUsage = R"(usage:
   peervpn supernode --show-fingerprint [--data-dir /var/lib/peervpn]   打印 supernode 公钥指纹（64hex）后退出
   peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
                [--sn-fingerprint <ip:port>=<hex64> ...] [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>]
-               [--route <cidr> ... [--no-route-snat]] [--psk <hex64>]
+               [--route <cidr> ... [--no-route-snat]] [--no-symmetric-spray] [--psk <hex64>]
   peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
 
 通用选项：--config <file>（配置文件，命令行同名项覆盖之；访问控制见配置文件 [acl] 节，README 有示例）、--status-socket <path>（"off" 关闭）
@@ -137,6 +137,8 @@ static void apply_config_file(Config& cfg, const std::string& path) {
             cfg.routes = v.arr;
         } else if (key == "route_snat") {
             cfg.route_snat = boolean();
+        } else if (key == "symmetric_spray") {
+            cfg.symmetric_spray = boolean();
         } else if (key == "psk") {
             std::array<uint8_t, 32> key_bin{};
             if (!parse_psk(scalar(), key_bin))
@@ -234,6 +236,10 @@ Config parse_args(int argc, char** argv) {
             cfg.route_snat = true;
         } else if (a == "--no-route-snat") {
             cfg.route_snat = false;
+        } else if (a == "--symmetric-spray") {
+            cfg.symmetric_spray = true;  // 改进 25：多 socket 喷扫（默认开，显式覆盖配置文件）
+        } else if (a == "--no-symmetric-spray") {
+            cfg.symmetric_spray = false;
         } else if (a == "--psk") {
             std::array<uint8_t, 32> key{};
             std::string v = next("--psk");

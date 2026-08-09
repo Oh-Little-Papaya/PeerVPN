@@ -31,6 +31,18 @@ constexpr auto kDirectKeepalive = std::chrono::seconds(15);      // 直连空闲
 constexpr auto kDirectTimeout = std::chrono::seconds(45);        // 直连多久无确认判失效
 constexpr auto kRelayRetry = std::chrono::seconds(30);           // 中继状态下打洞重试周期
 constexpr auto kSprayInterval = std::chrono::milliseconds(200);  // 喷扫轮间隔（改进 5）
+// 改进 25：真·对称 NAT 多 socket 生日悖论喷扫（普通打洞 + 单 socket 喷扫超时未通后自动升级，
+// 可用 --no-symmetric-spray 关闭升级）。对称 NAT 下同一 socket 换目的地址会换映射端口且伪随机
+// 不可预测，单 socket 喷扫无能为力；多 socket 解法以数量换概率：本端开 kSymSockets 个临时
+// UDP socket（各占一个映射端口）同时向对端观察地址发 PUNCH，对端同时向本端观察 IP 的伪随机
+// 端口喷扫，任一对（本端某 socket 的映射端口, 对端某喷扫包的目的端口）命中即打通——生日悖论下
+// 单方向命中率 ≈ 1-exp(-N×M/65535)，双向独立叠加后单次窗口约 92%（N=128, M=640）。
+constexpr auto kSymSprayWindow = std::chrono::seconds(10);  // 多 socket 阶段窗口（过后回退中继）
+// 窗口耗尽后临时 socket 的保留宽限（只收不发）：对端可能在窗口尾声才命中认领，其反向确认
+// 包到达时本端 socket 若已关闭会形成单边死直连；宽限期内迟到命中仍可认领打通
+constexpr auto kSymSprayGrace = std::chrono::seconds(10);
+constexpr uint32_t kSymSprayRounds = 15;   // 含普通阶段的总喷扫轮数上限（生日碰撞的 "M" 侧）
+constexpr int kSymSockets = 128;           // 每 peer 临时 socket 数（生日碰撞的 "N" 侧，fd 占用上限）
 
 struct PeerPath {
     PathState state = PathState::Idle;
@@ -41,6 +53,11 @@ struct PeerPath {
     std::chrono::steady_clock::time_point relay_retry{};      // Relayed 状态下次重试打洞时间
     uint32_t spray_round = 0;                                 // 已喷扫轮数（改进 5）
     std::chrono::steady_clock::time_point last_spray{};       // 最近一轮喷扫时间
+    // 改进 25：多 socket 喷扫阶段状态（edge 侧使用；supernode 不用）
+    bool sym_active = false;                                  // 处于多 socket 喷扫窗口内
+    std::chrono::steady_clock::time_point sym_started{};      // 多 socket 阶段开始时间
+    std::chrono::steady_clock::time_point last_sym_punch{};   // 最近一轮临时 socket PUNCH 时间
+    int ded_fd = -1;  // 命中后保留的专用 socket（对称 NAT 的映射绑定在该 socket 上，必须经它收发）；-1 = 走主 socket
 };
 
 struct Peer {
@@ -122,10 +139,17 @@ struct PunchActions {
     PunchTransition transition = PunchTransition::None;
     bool send_punch = false;  // 发 PUNCH（打洞周期发送 / Direct keepalive / 迁移后立即发）
     bool send_spray = false;  // 发一轮端口预测喷扫（改进 5，Punching 中限时限量）
+    // 改进 25：多 socket 喷扫阶段动作
+    bool sym_start = false;  // 进入多 socket 阶段（调用方开临时 socket 并立即首轮 PUNCH）
+    bool sym_stop = false;   // 离开多 socket 阶段（调用方关闭全部临时 socket）
+    bool sym_punch = false;  // 从每个临时 socket 向对端观察地址发一轮 PUNCH
 };
 
 // 打洞状态机 tick 决策：按当前状态与各计时点就地迁移 path（含 relay_retry/punch_started/
 // 喷扫进度复位等），返回本 tick 的收发动作。各状态语义见 PathState 注释。
-PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now);
+// sym_spray_enabled = false 时普通打洞超时直接回退中继（不进入多 socket 阶段；
+// 调用方对 v6 peer 也传 false——v6 无 NAT，喷扫无意义）。
+PunchActions punch_tick(PeerPath& path, std::chrono::steady_clock::time_point now,
+                        bool sym_spray_enabled);
 
 } // namespace pvpn

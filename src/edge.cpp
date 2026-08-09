@@ -387,7 +387,7 @@ bool Edge::route_send(const NodeId& dst, const uint8_t* data, size_t len, bool i
     Peer* peer = peers_.find_by_id(dst);
     // 优先级 1：Direct 直连
     if (peer != nullptr && peer->path.state == PathState::Direct) {
-        udp_tx_.push(data, len, peer->addr);
+        peer_xmit(*peer, data, len);
         peer->path.last_tx = std::chrono::steady_clock::now();
         return true;
     }
@@ -410,7 +410,7 @@ bool Edge::route_send(const NodeId& dst, const uint8_t* data, size_t len, bool i
 
 void Edge::send_via_peer(Peer& next, const uint8_t* data, size_t len) {
     if (!cfg_.relay_only && next.path.state == PathState::Direct) {
-        udp_tx_.push(data, len, next.addr);
+        peer_xmit(next, data, len);
         next.path.last_tx = std::chrono::steady_clock::now();
     } else {
         // 下一跳 Relayed：经 supernode 转给它（supernode 按其注册地址转发）
@@ -428,7 +428,7 @@ void Edge::forward_packet(uint8_t* buf, size_t n, const Header& h) {
     const char* via = "sn";
     Peer* peer = peers_.find_by_id(h.dst);
     if (!cfg_.relay_only && peer != nullptr && peer->path.state == PathState::Direct) {
-        udp_tx_.push(buf, n, peer->addr);
+        peer_xmit(*peer, buf, n);
         peer->path.last_tx = std::chrono::steady_clock::now();
         via = "direct";
     } else if (!cfg_.relay_only) {
@@ -500,6 +500,7 @@ void Edge::start_punch(Peer& peer) {
     peer.path.punch_started = std::chrono::steady_clock::now();
     peer.path.spray_round = 0;  // 改进 5：喷扫进度随新一轮打洞复位
     peer.path.last_spray = {};
+    peer.path.sym_active = false;  // 改进 25：多 socket 阶段状态一并复位（防御性）
     log(LogLevel::Info, "punching peer %s at %s (+%zu candidate(s))",
         node_id_hex(peer.id).c_str(), addr_to_string(peer.addr).c_str(),
         peer.cand_addrs.size() > 1 ? peer.cand_addrs.size() - 1 : 0);
@@ -517,7 +518,7 @@ void Edge::send_punch(Peer& peer) {
     if (peer.path.state == PathState::Punching && !peer.cand_addrs.empty()) {
         for (const auto& a : peer.cand_addrs) udp_tx_.push(pkt.data(), pkt.size(), a);
     } else {
-        udp_tx_.push(pkt.data(), pkt.size(), peer.addr);
+        peer_xmit(peer, pkt.data(), pkt.size());  // Direct/keepalive：有专用 socket 经它发（改进 25）
     }
     auto now = std::chrono::steady_clock::now();
     peer.path.last_punch = now;
@@ -553,8 +554,157 @@ void Edge::send_spray(Peer& peer) {
     path.spray_round++;
     path.last_spray = std::chrono::steady_clock::now();
     log(LogLevel::Info, "spray: peer %s round %u/%u, %zu ports near %s:%u",
-        node_id_hex(peer.id).c_str(), path.spray_round, kSprayRounds, ports.size(),
+        node_id_hex(peer.id).c_str(), path.spray_round,
+        path.sym_active ? kSymSprayRounds : kSprayRounds, ports.size(),
         addr_to_string(peer.addr).c_str(), base);
+}
+
+// ---------- 改进 25：真·对称 NAT 多 socket 生日悖论喷扫 ----------
+
+// 向 peer 当前锁定地址发包：该 peer 有专用 socket（多 socket 喷扫命中保留）时必须经它
+// 直发——对称 NAT 的出向映射绑定在该 socket 上，换主 socket 发会拿到不同的映射端口，
+// 对端过滤不允许即丢包；无专用 socket 走主 socket 攒批队列（热路径批量优化不变）。
+// 专用通道是打洞失败的冷门兜底路径，逐包 sendto 的开销可接受
+void Edge::peer_xmit(Peer& peer, const uint8_t* data, size_t len) {
+    if (peer.path.ded_fd >= 0) {
+        if (udp_send(peer.path.ded_fd, data, len, peer.addr) >= 0) {
+            st_udp_tx_pkts_++;
+            st_udp_tx_bytes_ += len;
+        }
+        return;
+    }
+    udp_tx_.push(data, len, peer.addr);
+}
+
+// 多 socket 阶段开启：开 kSymSockets 个临时 UDP socket（内核分配随机临时端口，经对称 NAT
+// 后各占一个不可预测的映射端口），全部加入事件循环并立即向对端观察地址发首轮 PUNCH
+// （抢早建立映射/conntrack，与改进 5 喷扫并行的理由相同）。SO_MARK 与主 socket 一致
+// （--use-exit 策略路由下防止打洞包被劫回 TUN）。一个都没开成（fd 耗尽等）返回 false
+bool Edge::sym_spray_begin(Peer& peer) {
+    int opened = 0;
+    for (int i = 0; i < kSymSockets; i++) {
+        int fd = -1;
+        try {
+            fd = udp_socket_bind(make_addr(0, 0));  // 临时端口由内核分配
+            int mark = static_cast<int>(kSelfFwmark);
+            setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));  // best effort，同主 socket
+            loop_.add_fd(fd, [this, fd] { on_sym_udp(fd); });
+        } catch (const std::exception& e) {
+            if (fd >= 0) close(fd);
+            log(LogLevel::Warn, "sym spray: opened %d/%d sockets (%s)", opened, kSymSockets,
+                e.what());
+            break;
+        }
+        sym_socks_[fd] = SymSock{peer.id, false};
+        opened++;
+    }
+    if (opened == 0) return false;
+    log(LogLevel::Info,
+        "sym spray: peer %s unresponsive to normal punch, spraying with %d extra sockets",
+        node_id_hex(peer.id).c_str(), opened);
+    sym_spray_punch(peer);  // 立即首轮，不等 tick
+    return true;
+}
+
+// 各未认领临时 socket 向对端观察地址发一轮 PUNCH（维持 NAT 映射；每个映射端口都是
+// 对端喷扫包的潜在命中目标）。已认领的专用 socket 不参与（其 keepalive 走 Direct 路径）
+void Edge::sym_spray_punch(Peer& peer) {
+    Header h;
+    h.type = kMsgPunch;
+    h.dst = peer.id;
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, {});
+    for (auto& [fd, s] : sym_socks_) {
+        if (s.peer != peer.id || s.adopted) continue;
+        udp_send(fd, pkt.data(), pkt.size(), peer.addr);  // UDP 尽力而为，失败不重试
+    }
+    peer.path.last_sym_punch = std::chrono::steady_clock::now();
+}
+
+// 命中认领：临时 socket 收到对端合法包 => 该 socket 的映射端口对对端可达。保留它为该
+// peer 的专用通道（之后与该 peer 的收发都经它），立即从它回一个 PUNCH（绕过 last_punch
+// 节流——对端可能也处于窗口尾声，及时回包让对端在其临时 socket 关闭前确认反向通道，
+// 避免单边死直连），并关闭该 peer 其余临时 socket
+void Edge::sym_adopt(int fd, Peer& peer, const sockaddr_storage& from) {
+    auto& sock = sym_socks_.at(fd);
+    sock.adopted = true;
+    sock.peer = peer.id;
+    peer.path.ded_fd = fd;
+    close_sym_sockets(peer.id, fd);
+    Header h;
+    h.type = kMsgPunch;
+    h.dst = peer.id;
+    h.src = identity_.id;
+    auto pkt = encode_packet(h, {});
+    udp_send(fd, pkt.data(), pkt.size(), from);  // 立即反向确认（UDP 尽力而为）
+    peer.path.last_punch = std::chrono::steady_clock::now();
+    sockaddr_storage bound{};
+    socklen_t blen = sizeof(bound);
+    uint16_t lport = getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0
+                         ? addr_port(bound)
+                         : 0;
+    log(LogLevel::Info,
+        "sym spray: hit on socket :%u for peer %s, kept as dedicated channel",
+        lport, node_id_hex(peer.id).c_str());
+}
+
+// 关闭该 peer 的全部临时/专用 socket（except_fd 除外，-1 全关）
+void Edge::close_sym_sockets(const NodeId& id, int except_fd) {
+    for (auto it = sym_socks_.begin(); it != sym_socks_.end();) {
+        if (it->second.peer == id && it->first != except_fd) {
+            loop_.remove_fd(it->first);
+            close(it->first);
+            it = sym_socks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// 直连失效（DirectTimeout 重打洞）时关闭已认领的专用 socket：旧映射多半已死，
+// 新一轮打洞从主 socket 重新开始（5s 未通会再次进入多 socket 阶段）
+void Edge::close_peer_socket(Peer& peer) {
+    if (peer.path.ded_fd < 0) return;
+    int fd = peer.path.ded_fd;
+    peer.path.ded_fd = -1;
+    auto it = sym_socks_.find(fd);
+    if (it != sym_socks_.end()) {
+        loop_.remove_fd(fd);
+        close(fd);
+        sym_socks_.erase(it);
+    }
+    log(LogLevel::Info, "sym spray: dedicated socket for %s closed (direct lost)",
+        node_id_hex(peer.id).c_str());
+}
+
+// 临时/专用 socket 收包：未认领 socket 收到某 Punching peer 的合法包即命中认领
+// （该 socket 的映射端口对对端可达），之后与主 socket 走同一报文分发
+void Edge::on_sym_udp(int fd) {
+    auto sit = sym_socks_.find(fd);
+    if (sit == sym_socks_.end()) return;
+    size_t pkts = sym_rx_.recv(fd);
+    st_udp_rx_pkts_ += pkts;
+    for (size_t i = 0; i < pkts; i++) {
+        uint8_t* buf = sym_rx_.data(i);
+        size_t n = sym_rx_.len(i);
+        st_udp_rx_bytes_ += n;
+        const sockaddr_storage& from = sym_rx_.from(i);
+        if (!sit->second.adopted) {
+            Header h;
+            if (decode_header(buf, n, h) && h.dst == identity_.id) {
+                Peer* p = peers_.find_by_id(h.src);
+                // 只认领"尚未直连且还没有专用 socket"的 peer（Punching 或 Relayed——
+                // Relayed 是宽限期内的迟到命中，同样宝贵）：Direct 的 peer 已有可用
+                // 通道，不必为它占用临时 socket
+                if (p != nullptr && p->path.state != PathState::Direct &&
+                    p->path.ded_fd < 0 && !is_sn_addr(from)) {
+                    sym_adopt(fd, *p, from);
+                }
+            }
+        }
+        handle_udp_packet(buf, n, from);
+    }
+    flush_udp_tx();  // 本批收包产生的 queued 发送（如中继方向的包）一次刷出
 }
 
 void Edge::handle_punch(const Header& h, const sockaddr_storage& from) {
@@ -590,6 +740,10 @@ void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
     peer.path.direct_verified = std::chrono::steady_clock::now();
     if (peer.path.state != PathState::Direct) {
         peer.path.state = PathState::Direct;
+        // 改进 25：直连打通，多 socket 喷扫收尾——保留已认领的专用 socket（ded_fd，
+        // 它就是本次打通用的通道），关闭其余临时 socket
+        peer.path.sym_active = false;
+        close_sym_sockets(peer.id, peer.path.ded_fd);
         poisoned_routes_.erase(peer.id);  // 改进 8：重新一跳可达，停止毒化
         routes_dirty_ = true;  // 可达性变化，触发路由通告
         log(LogLevel::Info, "path to %s: direct (%s)", node_id_hex(peer.id).c_str(),
@@ -605,31 +759,63 @@ void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
 void Edge::on_punch_tick() {
     if (cfg_.relay_only) return;
     auto now = std::chrono::steady_clock::now();
-    peers_.for_each([this, now](Peer& p) {
+    // 打洞超时/多 socket 阶段未开启成功 => 回退中继（与 PunchTimeout 迁移的副作用一致）。
+    // 临时 socket 不在这里关：sym_stop 动作走宽限期（见下）
+    auto to_relayed = [this, now](Peer& p) {
+        p.path.state = PathState::Relayed;
+        p.path.sym_active = false;
+        p.path.relay_retry = now + kRelayRetry;
+        poisoned_routes_.erase(p.id);  // 改进 8：经中继恢复一跳可达，停止毒化
+        routes_dirty_ = true;          // 变为中继可达，触发路由通告
+        log(LogLevel::Info, "path to %s: relayed (punch timeout)", node_id_hex(p.id).c_str());
+    };
+    peers_.for_each([this, now, &to_relayed](Peer& p) {
         // 状态机决策是抽出的纯逻辑（peer.cpp::punch_tick，改进 14，单测覆盖）；
-        // 这里只负责按迁移/动作做日志、毒化与实际收发
-        auto act = punch_tick(p.path, now);
+        // 这里只负责按迁移/动作做日志、毒化与实际收发。
+        // 改进 25：多 socket 升级仅对 v4 peer 启用（v6 无 NAT，喷扫无意义）
+        auto act = punch_tick(p.path, now,
+                              cfg_.symmetric_spray && !addr_is_v6(p.addr));
         switch (act.transition) {
             case PunchTransition::PunchTimeout:
-                poisoned_routes_.erase(p.id);  // 改进 8：经中继恢复一跳可达，停止毒化
-                routes_dirty_ = true;  // 变为中继可达，触发路由通告
-                log(LogLevel::Info, "path to %s: relayed (punch timeout)",
-                    node_id_hex(p.id).c_str());
+                to_relayed(p);
                 break;
             case PunchTransition::DirectTimeout:
                 log(LogLevel::Info, "path to %s: direct timeout, re-punching",
                     node_id_hex(p.id).c_str());
+                close_peer_socket(p);  // 改进 25：专用 socket 随直连失效关闭
+                // 新一轮打洞开始：清掉可能残留的宽限期临时 socket（旧映射多半已死）
+                sym_close_after_.erase(p.id);
+                close_sym_sockets(p.id, -1);
                 poison_route(p.id);  // 改进 8：一跳可达性失效，毒化传播（含触发通告）
                 break;
             case PunchTransition::RelayRetry:
                 log(LogLevel::Info, "retry punching %s", node_id_hex(p.id).c_str());
+                // 新一轮打洞开始：关掉上一轮的宽限期临时 socket（占用 fd 且旧映射多半已死）
+                sym_close_after_.erase(p.id);
+                close_sym_sockets(p.id, -1);
                 break;
             case PunchTransition::None:
                 break;
         }
+        if (act.sym_start && !sym_spray_begin(p)) to_relayed(p);  // fd 耗尽等：直接回退中继
+        // 窗口耗尽：临时 socket 进入关闭宽限（只收不发）——对端可能在窗口尾声才命中认领，
+        // 其反向确认/keepalive 到达时本端 socket 若已关会形成单边死直连（打洞包已验证
+        // e2e 可达性，宽限内迟到的命中仍可经 on_sym_udp 认领打通）
+        if (act.sym_stop) sym_close_after_[p.id] = now + kSymSprayGrace;
         if (act.send_punch) send_punch(p);
         if (act.send_spray) send_spray(p);
+        if (act.sym_punch) sym_spray_punch(p);
     });
+    // 宽限期到期的临时 socket 统一关闭（已认领的专用 socket 除外）
+    for (auto it = sym_close_after_.begin(); it != sym_close_after_.end();) {
+        if (now < it->second) {
+            ++it;
+            continue;
+        }
+        const Peer* p = peers_.find_by_id(it->first);
+        close_sym_sockets(it->first, p != nullptr ? p->path.ded_fd : -1);
+        it = sym_close_after_.erase(it);
+    }
 }
 
 // ---------- 握手 ----------
@@ -2126,44 +2312,46 @@ void Edge::on_udp() {
     size_t pkts = udp_rx_.recv(udp_fd_);
     st_udp_rx_pkts_ += pkts;  // 改进 17 统计
     for (size_t i = 0; i < pkts; i++) {
-        uint8_t* buf = udp_rx_.data(i);
-        size_t n = udp_rx_.len(i);
-        st_udp_rx_bytes_ += n;
-        const sockaddr_storage& from = udp_rx_.from(i);
-        Header h;
-        if (!decode_header(buf, n, h)) continue;
-        const uint8_t* payload = buf + kHeaderLen;
-        size_t plen = n - kHeaderLen;
-
-        // dst 不是本节点：转发（M5 多跳）；全零是发给 supernode 的控制消息，edge 不处理
-        if (h.dst != identity_.id) {
-            NodeId zero{};
-            if (h.dst != zero) forward_packet(buf, n, h);
-            continue;
-        }
-
-        if (h.type == kMsgRegisterAck) {
-            handle_register_ack(h, payload, plen, from);
-        } else if (h.type == kMsgPeerInfo) {
-            handle_peer_info(h, payload, plen, from);
-        } else if (h.type == kMsgRouteUpdate) {
-            handle_route_update(h, payload, plen, from);
-        } else if (h.type == kMsgEcho) {
-            handle_echo(h, payload, plen);
-        } else if (h.type == kMsgEchoReply) {
-            handle_echo_reply(h, payload, plen);
-        } else if (h.type == kMsgHandshakeInit) {
-            handle_handshake_init(h, payload, plen, from);
-        } else if (h.type == kMsgHandshakeResp) {
-            handle_handshake_resp(h, payload, plen, from);
-        } else if (h.type == kMsgPunch) {
-            handle_punch(h, from);
-        } else if (h.type == kMsgData) {
-            handle_data(h, buf, payload, plen, from);
-        }
-        // 其余类型不认识，忽略
+        st_udp_rx_bytes_ += udp_rx_.len(i);
+        handle_udp_packet(udp_rx_.data(i), udp_rx_.len(i), udp_rx_.from(i));
     }
     flush_udp_tx();  // 本批收包产生的全部发送一次刷出
+}
+
+// 单报文分发（on_udp 主 socket / on_sym_udp 临时与专用 socket 共用，改进 25）
+void Edge::handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& from) {
+    Header h;
+    if (!decode_header(buf, n, h)) return;
+    const uint8_t* payload = buf + kHeaderLen;
+    size_t plen = n - kHeaderLen;
+
+    // dst 不是本节点：转发（M5 多跳）；全零是发给 supernode 的控制消息，edge 不处理
+    if (h.dst != identity_.id) {
+        NodeId zero{};
+        if (h.dst != zero) forward_packet(buf, n, h);
+        return;
+    }
+
+    if (h.type == kMsgRegisterAck) {
+        handle_register_ack(h, payload, plen, from);
+    } else if (h.type == kMsgPeerInfo) {
+        handle_peer_info(h, payload, plen, from);
+    } else if (h.type == kMsgRouteUpdate) {
+        handle_route_update(h, payload, plen, from);
+    } else if (h.type == kMsgEcho) {
+        handle_echo(h, payload, plen);
+    } else if (h.type == kMsgEchoReply) {
+        handle_echo_reply(h, payload, plen);
+    } else if (h.type == kMsgHandshakeInit) {
+        handle_handshake_init(h, payload, plen, from);
+    } else if (h.type == kMsgHandshakeResp) {
+        handle_handshake_resp(h, payload, plen, from);
+    } else if (h.type == kMsgPunch) {
+        handle_punch(h, from);
+    } else if (h.type == kMsgData) {
+        handle_data(h, buf, payload, plen, from);
+    }
+    // 其余类型不认识，忽略
 }
 
 // ---------- 状态查询快照（改进 17） ----------
@@ -2370,10 +2558,11 @@ int Edge::run_inner() {
 
     std::string sns;
     for (const auto& a : sn_addrs_) sns += (sns.empty() ? "" : ",") + addr_to_string(a);
-    log(LogLevel::Info, "edge %sstarting: node_id=%s tun=%s supernodes=%s%s%s",
+    log(LogLevel::Info, "edge %sstarting: node_id=%s tun=%s supernodes=%s%s%s%s",
         cfg_.name.empty() ? "" : ("'" + cfg_.name + "' ").c_str(),
         node_id_hex(identity_.id).c_str(), cfg_.tun_name.c_str(), sns.c_str(),
-        cfg_.relay_only ? " relay-only" : "", cfg_.psk.has_value() ? " psk" : "");
+        cfg_.relay_only ? " relay-only" : "", cfg_.psk.has_value() ? " psk" : "",
+        cfg_.symmetric_spray ? "" : " no-sym-spray");
 
     loop_.add_fd(tun_fd_, [this] { on_tun(); });
     loop_.add_fd(udp_fd_, [this] { on_udp(); });
@@ -2407,6 +2596,11 @@ int Edge::run_inner() {
     status_.stop();
     run_cleanup();
     if (exit_probe_fd_ >= 0) close(exit_probe_fd_);
+    for (auto& [fd, s] : sym_socks_) {  // 改进 25：临时/专用 socket 全部关闭
+        (void)s;
+        close(fd);
+    }
+    sym_socks_.clear();
     close(tun_fd_);
     close(udp_fd_);
     return 0;
