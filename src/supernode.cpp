@@ -149,11 +149,12 @@ void Supernode::on_udp() {
                 addr_to_string(from).c_str(), node_id_hex(node_id).c_str());
             continue;
         }
-        // 控制面保护（改进 3）：验签（含时间戳防重放）+ PSK 准入门（本端配了 PSK 才强制）
+        // 控制面保护（改进 3）：验签（含时间戳防重放）+ PSK 准入门（本端配了 PSK 才强制）；
+        // 改进 22：验签通过后签名查重，窗口内的重放 REGISTER 直接拒
         uint32_t reg_ts = 0;
         auto auth = control_verify("PVPN-REG", kMsgRegister, h.dst, node_id, pk,
                                    cfg_.psk.has_value() ? cfg_.psk->data() : nullptr, payload,
-                                   plen, now_unix(), reg_ts);
+                                   plen, now_unix(), reg_ts, &seen_sigs_);
         if (auth != CtrlAuth::Ok) {
             log(LogLevel::Warn, "REGISTER from %s (node=%s) rejected: %s",
                 addr_to_string(from).c_str(), node_id_hex(node_id).c_str(),
@@ -248,7 +249,7 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
     uint32_t q_ts = 0;
     auto auth = control_verify("PVPN-PQUERY", kMsgPeerQuery, h.dst, h.src, querier_peer->pk,
                                cfg_.psk.has_value() ? cfg_.psk->data() : nullptr, payload, len,
-                               now_unix(), q_ts);
+                               now_unix(), q_ts, &seen_sigs_);
     if (auth != CtrlAuth::Ok) {
         log(LogLevel::Warn, "PEER_QUERY from %s (node=%s) rejected: %s",
             addr_to_string(from).c_str(), node_id_hex(h.src).c_str(), ctrl_auth_str(auth));

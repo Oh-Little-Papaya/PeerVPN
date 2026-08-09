@@ -37,8 +37,8 @@ constexpr uint8_t kMsgHandshakeInit = 0x11;
 constexpr uint8_t kMsgHandshakeResp = 0x12;
 constexpr uint8_t kMsgPunch = 0x13;  // NAT 打洞/直连 keepalive（仅外层头部，无 payload）
 constexpr uint8_t kMsgRouteUpdate = 0x14;  // 距离矢量路由通告（Ed25519 签名）
-constexpr uint8_t kMsgEcho = 0x15;         // 出口候选 RTT 探测（payload 8B cookie）
-constexpr uint8_t kMsgEchoReply = 0x16;    // 原样带回 cookie
+constexpr uint8_t kMsgEcho = 0x15;   // 出口候选 RTT 探测（payload = cookie 8B + HMAC 32B，改进 20）
+constexpr uint8_t kMsgEchoReply = 0x16;  // ECHO 应答（同样经 E2E 会话密钥 HMAC 认证）
 
 // TLV tags
 constexpr uint8_t kTagNodeId = 1;     // 16B

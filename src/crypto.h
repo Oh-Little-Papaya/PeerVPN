@@ -28,8 +28,10 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "proto.h"
@@ -59,6 +61,10 @@ struct Identity {
 };
 
 NodeId node_id_from_pubkey(const Ed25519Pk& pk);
+
+// 公钥指纹（64 字符 hex）互转：supernode --show-fingerprint 打印、edge --sn-fingerprint 预置（改进 21）
+std::string pubkey_hex(const Ed25519Pk& pk);
+bool pubkey_from_hex(const std::string& hex, Ed25519Pk& out);
 
 // 安全清零（临时私钥等敏感内存）
 void secure_zero(void* p, size_t n);
@@ -164,9 +170,33 @@ enum class CtrlAuth {
     BadSig,       // 签名验不过（篡改/冒名）
     PskMissing,   // 本端配置了 PSK 但消息没有 AUTH_MAC
     PskMismatch,  // AUTH_MAC 不匹配（双方 PSK 不一致）
+    Replay,       // 签名已见过（改进 22：时间戳窗口内的重放）
 };
 
 const char* ctrl_auth_str(CtrlAuth r);
+
+// 签名缓存有效期（秒）：必须 > kControlTsSkew（覆盖整个重放窗口）
+constexpr uint32_t kSeenSigTtl = 600;
+// 默认容量上限（条）：每条约 80B，64k 条 ~5MB，千级节点 10 分钟足够
+constexpr size_t kSeenSigDefaultCap = 65536;
+
+// 控制消息签名短期缓存（改进 22，防重放收紧）：时间戳偏差窗口（±kControlTsSkew）内的
+// 重放消息签名逐字节相同（Ed25519 确定性签名），缓存最近 kSeenSigTtl 秒内见过的签名，
+// 重复直接拒。kSeenSigTtl > kControlTsSkew => 任何还能通过时间戳校验的重放必在缓存内；
+// 缓存条目过期时其时间戳必然也已超窗（由时间戳校验兜底），不会漏拦。
+// 容量有上限：插入时先清过期条目，仍满则淘汰最旧（FIFO），内存可控。
+class SeenSigCache {
+public:
+    explicit SeenSigCache(size_t cap = kSeenSigDefaultCap) : cap_(cap) {}
+    // 签名已见过且未过期返回 true（重放）；否则记录（含过期清理/容量淘汰）并返回 false。
+    // now 为 unix 秒（与控制消息时间戳同一时钟）。
+    bool seen_or_insert(const Ed25519Sig& sig, uint32_t now);
+
+private:
+    size_t cap_;
+    std::map<Ed25519Sig, uint32_t> seen_;              // 签名 -> 记录时间
+    std::deque<std::pair<uint32_t, Ed25519Sig>> order_;  // 按记录时间排序（过期清理/淘汰用）
+};
 
 // 给控制消息 payload 追加 [AUTH_MAC] + TIMESTAMP + SIGNATURE（就地 append）。
 // msg_type/dst 与发送方身份 self 绑定进签名；psk 非空（32B）时追加 AUTH_MAC 准入门。
@@ -174,24 +204,50 @@ void control_sign(const Identity& self, const char* domain, uint8_t msg_type, co
                   uint32_t ts, const uint8_t* psk, std::vector<uint8_t>& payload);
 
 // 校验控制消息：psk 非空时先验 AUTH_MAC，再查时间戳偏差（now 为本地 unix 秒），
-// 最后用 signer_pk 验签。通过返回 CtrlAuth::Ok 且 ts_out 输出消息时间戳；
+// 最后用 signer_pk 验签。seen 非空时验签通过后查重（改进 22：签名已在缓存 = 窗口内重放，
+// 返回 CtrlAuth::Replay；否则记入缓存）。通过返回 CtrlAuth::Ok 且 ts_out 输出消息时间戳；
 // payload 原样交上层解析（TIMESTAMP/SIGNATURE/AUTH_MAC 作为未知 tag 被跳过）。
 CtrlAuth control_verify(const char* domain, uint8_t msg_type, const NodeId& dst,
                         const NodeId& src, const Ed25519Pk& signer_pk, const uint8_t* psk,
-                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out);
+                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out,
+                        SeenSigCache* seen = nullptr);
 
 // supernode 公钥 TOFU 存储：持久化在 <dir>/tofu_supernodes（每行 "<ip:port> <64hex>"）。
 // 首次见到的地址信任其公钥并落盘；之后同一地址公钥不一致返回 false（调用方拒绝并告警）。
+// 改进 21：pin() 预置指纹（--sn-fingerprint）的地址只接受指定公钥——不走 TOFU 首信、
+// 不落盘，不一致一律拒绝。
 class TofuStore {
 public:
     explicit TofuStore(const std::string& dir);
+    // 预置 supernode 公钥指纹（启动时按 --sn-fingerprint 与 --supernode 顺序配对调用）
+    void pin(const std::string& addr, const Ed25519Pk& pk);
     bool check(const std::string& addr, const Ed25519Pk& pk);
 
 private:
     std::string path_;
     std::map<std::string, Ed25519Pk> known_;
+    std::map<std::string, Ed25519Pk> pinned_;  // 预置指纹（改进 21，优先级高于 TOFU）
     void save() const;
 };
+
+// ---------- ECHO 出口探测认证（改进 20）----------
+//
+// ECHO/ECHO_REPLY payload = cookie(8B BE) || mac(32B)：
+//   mac = HMAC-SHA256(session_key, "PVPN-ECHO"/"PVPN-ECHOREPLY" || cookie || prober_id || exit_id)
+// 探测方用自己的 tx_key 签 ECHO，出口节点用对应 rx_key 校验、再以自己的 tx_key 签 REPLY，
+// 探测方用 rx_key 校验——密钥是两端 E2E 会话密钥，ECHO 可经多跳/中继转发，
+// 认证与传输路径无关。无会话的候选先握手再探测（本轮不参与 RTT 比较，跳数兜底）。
+constexpr size_t kEchoCookieLen = 8;
+constexpr size_t kEchoMacLen = 32;
+constexpr size_t kEchoPayloadLen = kEchoCookieLen + kEchoMacLen;
+
+// 构造 ECHO（reply=false）/ECHO_REPLY（reply=true）payload；key 为发送方向的会话密钥
+std::vector<uint8_t> build_echo_payload(const SessionKey& key, const NodeId& prober,
+                                        const NodeId& exit_node, uint64_t cookie, bool reply);
+// 校验并拆出 cookie；key 为接收方向的会话密钥，其余参数须与构造方一致
+bool verify_echo_payload(const uint8_t* payload, size_t len, const SessionKey& key,
+                         const NodeId& prober, const NodeId& exit_node, bool reply,
+                         uint64_t& cookie_out);
 
 // ---------- DATA 加解密 ----------
 

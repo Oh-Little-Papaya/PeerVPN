@@ -181,12 +181,134 @@ static void test_relay_source_ok() {
     assert(!relay_source_ok(peers, a.id, a_addr));
 }
 
+// 改进 20：ECHO 出口探测认证——合法往返正常；伪造/篡改/方向混淆/节点对混淆全部拒绝
+static void test_echo_auth() {
+    Identity prober = generate_identity();
+    Identity exit_node = generate_identity();
+    Identity other = generate_identity();
+    // 模拟两端 E2E 会话密钥：prober->exit 方向 p2x（prober tx == exit rx），反向 x2p
+    SessionKey p2x{}, x2p{}, wrong{};
+    for (size_t i = 0; i < p2x.size(); i++) {
+        p2x[i] = static_cast<uint8_t>(i + 1);
+        x2p[i] = static_cast<uint8_t>(i + 0x40);
+        wrong[i] = static_cast<uint8_t>(i + 0x80);
+    }
+    uint64_t cookie = 0x1122334455667788ULL;
+    uint64_t out = 0;
+
+    // 合法往返：prober 用 tx 方向密钥签 ECHO，exit 以对应 rx 密钥验；REPLY 反向同理
+    auto echo = build_echo_payload(p2x, prober.id, exit_node.id, cookie, false);
+    assert(echo.size() == kEchoPayloadLen);
+    assert(verify_echo_payload(echo.data(), echo.size(), p2x, prober.id, exit_node.id, false, out));
+    assert(out == cookie);
+    auto reply = build_echo_payload(x2p, prober.id, exit_node.id, cookie, true);
+    assert(verify_echo_payload(reply.data(), reply.size(), x2p, prober.id, exit_node.id, true, out));
+    assert(out == cookie);
+
+    // 篡改 cookie / MAC => 拒绝
+    auto bad = reply;
+    bad[0] ^= 0x01;
+    assert(!verify_echo_payload(bad.data(), bad.size(), x2p, prober.id, exit_node.id, true, out));
+    bad = reply;
+    bad[kEchoCookieLen] ^= 0x80;
+    assert(!verify_echo_payload(bad.data(), bad.size(), x2p, prober.id, exit_node.id, true, out));
+    // 错密钥（无会话的伪造者）=> 拒绝
+    assert(!verify_echo_payload(reply.data(), reply.size(), wrong, prober.id, exit_node.id, true, out));
+    // 方向混淆：ECHO 的 MAC 不能当 REPLY 用（域前缀分离，防反射）
+    assert(!verify_echo_payload(echo.data(), echo.size(), p2x, prober.id, exit_node.id, true, out));
+    // 节点对混淆：冒充其他 prober / 发往其他 exit => 拒绝
+    assert(!verify_echo_payload(echo.data(), echo.size(), p2x, other.id, exit_node.id, false, out));
+    assert(!verify_echo_payload(echo.data(), echo.size(), p2x, prober.id, other.id, false, out));
+    // 旧版 8B 明文 cookie / 截断 => 拒绝
+    assert(!verify_echo_payload(echo.data(), 8, p2x, prober.id, exit_node.id, false, out));
+}
+
+// 改进 21：supernode 公钥指纹预置——配了指纹的地址只接受指定公钥（不走 TOFU、不落盘）；
+// 未配的地址保持 TOFU 行为
+static void test_sn_fingerprint_pin() {
+    char dir[] = "/tmp/pvpn_test_pin_XXXXXX";
+    assert(mkdtemp(dir) != nullptr);
+    Identity sn1 = generate_identity();
+    Identity sn2 = generate_identity();
+    Identity evil = generate_identity();
+    {
+        TofuStore t(dir);
+        t.pin("1.2.3.4:9000", sn1.pk);
+        assert(t.check("1.2.3.4:9000", sn1.pk));    // 匹配指纹：放行
+        assert(!t.check("1.2.3.4:9000", sn2.pk));   // 不匹配：拒绝（无首信窗口）
+        assert(!t.check("1.2.3.4:9000", evil.pk));
+        // 未预置的地址仍是 TOFU：首次信任、之后不一致拒绝
+        assert(t.check("5.6.7.8:9000", sn2.pk));
+        assert(!t.check("5.6.7.8:9000", sn1.pk));
+    }
+    {
+        // 预置不落盘：重载后该地址在文件中不存在，回到 TOFU（首次见到即信任）
+        TofuStore t2(dir);
+        assert(t2.check("1.2.3.4:9000", sn2.pk));
+        assert(t2.check("5.6.7.8:9000", sn2.pk));  // TOFU 条目已持久化
+    }
+
+    std::string cmd = std::string("rm -rf ") + dir;
+    assert(system(cmd.c_str()) == 0);
+}
+
+// 改进 22：控制消息签名查重缓存——重放拒绝、过期淘汰、容量上限；control_verify 集成
+static void test_seen_sig_cache() {
+    Ed25519Sig s1{}, s2{}, s3{};
+    s1[0] = 1;
+    s2[0] = 2;
+    s3[0] = 3;
+    uint32_t t0 = 1700000000;
+    {
+        SeenSigCache c;
+        assert(!c.seen_or_insert(s1, t0));        // 首见：记录
+        assert(c.seen_or_insert(s1, t0 + 100));   // 窗口内重放：命中
+        assert(!c.seen_or_insert(s2, t0 + 100));  // 不同签名：放行
+        // 过期淘汰：ttl 后同一签名不再命中（此时其时间戳必已超窗，由时间戳校验兜底）
+        assert(!c.seen_or_insert(s1, t0 + kSeenSigTtl + 1));
+        // 过期后重新记录，窗口内再次重放仍命中
+        assert(c.seen_or_insert(s1, t0 + kSeenSigTtl + 2));
+    }
+    {
+        SeenSigCache c(2);  // 容量上限：满则淘汰最旧（宁可放过旧重放，不可拒真）
+        assert(!c.seen_or_insert(s1, t0));
+        assert(!c.seen_or_insert(s2, t0));
+        assert(!c.seen_or_insert(s3, t0));        // 挤掉 s1
+        assert(!c.seen_or_insert(s1, t0));        // s1 已被淘汰 => 不再命中
+        assert(c.seen_or_insert(s3, t0));         // s3 仍在缓存
+    }
+
+    // control_verify 集成：窗口内的重放第二次被拒；新签名不受影响；超窗重放仍由 StaleTs 拦
+    Identity edge = generate_identity();
+    NodeId zero{};
+    uint32_t ts_out = 0;
+    SeenSigCache c;
+    auto reg = build_register(edge.id, edge.pk, std::nullopt, {});
+    control_sign(edge, "PVPN-REG", kMsgRegister, zero, t0, nullptr, reg);
+    assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg.data(),
+                          reg.size(), t0, ts_out, &c) == CtrlAuth::Ok);
+    assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg.data(),
+                          reg.size(), t0 + 10, ts_out, &c) == CtrlAuth::Replay);
+    auto reg2 = build_register(edge.id, edge.pk, std::nullopt, {});
+    control_sign(edge, "PVPN-REG", kMsgRegister, zero, t0 + 20, nullptr, reg2);
+    assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg2.data(),
+                          reg2.size(), t0 + 20, ts_out, &c) == CtrlAuth::Ok);
+    assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg.data(),
+                          reg.size(), t0 + kControlTsSkew + 1, ts_out, &c) == CtrlAuth::StaleTs);
+    // 不传缓存（nullptr）保持旧行为：窗口内重放只被时间戳放行
+    assert(control_verify("PVPN-REG", kMsgRegister, zero, edge.id, edge.pk, nullptr, reg.data(),
+                          reg.size(), t0 + 10, ts_out) == CtrlAuth::Ok);
+}
+
 int main() {
     test_control_sign_roundtrip();
     test_control_tamper_reject();
     test_control_stale_ts();
     test_control_psk();
     test_tofu_store();
+    test_sn_fingerprint_pin();
+    test_seen_sig_cache();
+    test_echo_auth();
     test_relay_source_ok();
     std::printf("all ctrlsec tests passed\n");
     return 0;

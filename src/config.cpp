@@ -11,8 +11,9 @@ namespace pvpn {
 
 static const char* kUsage = R"(usage:
   peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--pool-v6 fd00:10::/64] [--data-dir /var/lib/peervpn] [--psk <hex64>]
+  peervpn supernode --show-fingerprint [--data-dir /var/lib/peervpn]   打印 supernode 公钥指纹（64hex）后退出
   peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
-               [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>] [--psk <hex64>]
+               [--sn-fingerprint <ip:port>=<hex64> ...] [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>] [--psk <hex64>]
   peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
 
 通用选项：--config <file>（配置文件，命令行同名项覆盖之）、--status-socket <path>（"off" 关闭）
@@ -33,6 +34,15 @@ static bool parse_psk(const std::string& hex, std::array<uint8_t, 32>& out) {
         out[i] = static_cast<uint8_t>((hi << 4) | lo);
     }
     return true;
+}
+
+// 改进 21：--sn-fingerprint 的基础格式校验 "<addr>=<64hex>"（指纹部分复用 64hex 校验；
+// addr 的合法性及其与 --supernode 的对应关系在 edge 启动时校验）
+static bool parse_fingerprint_spec(const std::string& spec) {
+    auto eq = spec.rfind('=');
+    if (eq == std::string::npos || eq == 0) return false;
+    std::array<uint8_t, 32> fp{};
+    return parse_psk(spec.substr(eq + 1), fp);
 }
 
 // 改进 19：把配置文件条目应用到 Config（[edge]/[supernode] 节只对本角色生效，顶层为公共项；
@@ -63,6 +73,18 @@ static void apply_config_file(Config& cfg, const std::string& path) {
             if (!v.is_array)
                 throw std::invalid_argument("config key 'supernode' expects an array of strings");
             cfg.supernodes = v.arr;
+        } else if (key == "sn_fingerprint") {
+            if (!v.is_array)
+                throw std::invalid_argument(
+                    "config key 'sn_fingerprint' expects an array of strings");
+            for (const auto& s : v.arr) {
+                if (!parse_fingerprint_spec(s))
+                    throw std::invalid_argument(
+                        "invalid config sn_fingerprint (expect <addr>=<64hex>): " + s);
+            }
+            cfg.sn_fingerprints = v.arr;
+        } else if (key == "show_fingerprint") {
+            cfg.show_fingerprint = boolean();
         } else if (key == "tun") {
             cfg.tun_name = scalar();
         } else if (key == "name") {
@@ -109,16 +131,19 @@ Config parse_args(int argc, char** argv) {
     }
 
     // 改进 19：第一遍找 --config 先应用配置文件（命令行参数随后覆盖同名项）。
-    // --supernode 是数组：CLI 指定过时整体替换配置文件里的列表
+    // --supernode / --sn-fingerprint 是数组：CLI 指定过时整体替换配置文件里的列表
     std::string conf_path;
     bool cli_has_supernode = false;
+    bool cli_has_sn_fingerprint = false;
     for (int i = 2; i < argc; i++) {
         if (std::string(argv[i]) == "--config" && i + 1 < argc) conf_path = argv[i + 1];
         if (std::string(argv[i]) == "--supernode") cli_has_supernode = true;
+        if (std::string(argv[i]) == "--sn-fingerprint") cli_has_sn_fingerprint = true;
     }
     if (!conf_path.empty()) {
         apply_config_file(cfg, conf_path);
         if (cli_has_supernode) cfg.supernodes.clear();
+        if (cli_has_sn_fingerprint) cfg.sn_fingerprints.clear();
     }
 
     for (int i = 2; i < argc; i++) {
@@ -140,6 +165,14 @@ Config parse_args(int argc, char** argv) {
             cfg.pool_v6 = next("--pool-v6");
         } else if (a == "--supernode") {
             cfg.supernodes.push_back(next("--supernode"));
+        } else if (a == "--sn-fingerprint") {
+            std::string v = next("--sn-fingerprint");
+            if (!parse_fingerprint_spec(v))
+                throw std::invalid_argument(
+                    "invalid --sn-fingerprint (expect <addr>=<64hex>): " + v);
+            cfg.sn_fingerprints.push_back(v);
+        } else if (a == "--show-fingerprint") {
+            cfg.show_fingerprint = true;
         } else if (a == "--tun") {
             cfg.tun_name = next("--tun");
         } else if (a == "--name") {
@@ -170,6 +203,11 @@ Config parse_args(int argc, char** argv) {
 
     if (cfg.role == Role::Edge && cfg.supernodes.empty())
         throw std::invalid_argument(std::string("edge requires --supernode\n") + kUsage);
+    // 改进 21：--show-fingerprint 只用于 supernode；--sn-fingerprint 只用于 edge
+    if (cfg.role != Role::Supernode && cfg.show_fingerprint)
+        throw std::invalid_argument(std::string("--show-fingerprint is a supernode option\n") + kUsage);
+    if (cfg.role == Role::Supernode && !cfg.sn_fingerprints.empty())
+        throw std::invalid_argument(std::string("--sn-fingerprint is an edge option\n") + kUsage);
     return cfg;
 }
 

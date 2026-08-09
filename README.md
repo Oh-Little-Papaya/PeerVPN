@@ -15,7 +15,8 @@ C++20 实现，单线程 epoll 事件循环，唯一外部依赖 libsodium。
 - **多 supernode 容灾**：预划分不重叠地址段，edge 向全部 supernode 注册；任一 supernode 挂掉不影响已有连接，发现由其余 supernode 兜底。
 - **IPv6 underlay**：节点间 UDP 通道支持 IPv6——双栈 socket（`IPV6_V6ONLY=0`）同端口收发 v4/v6；supernode `--listen '[::]:9000'`，edge `--supernode '[2001:db8::1]:9000'`（v6 字面量必须带方括号）；候选地址 TLV 支持 v6（ADDR6/PEER_ENTRY6/PEER_ADDRS6），打洞/中继/漫游在 v6 下自然工作（v6 无 NAT，不做端口喷扫）。内部 v4 地址一律保持 AF_INET 表示（v4-mapped 只在 socket 收发边界转换），v4 行为零变化。
 - **IPv6 overlay（可选）**：supernode `--pool-v6 fd00:10::/64` 配置 v6 虚拟网段（不配则纯 v4 行为不变）。v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位（确定性派生，复用 v4 绑定，无额外分配状态），随 REGISTER_ACK（POOL_CIDR6 TLV）下发；TUN 用 `ip -6 addr add` 配置（v6 配置失败只告警退化为纯 v4）。数据面按 v6 目的地址低 32 位反查 peer；exit node 支持 v6 出访（ip6tables NAT66 + v6 策略路由，best effort）。
-- **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放）；supernode 公钥 TOFU 持久化防中间人；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
+- **控制面保护**：REGISTER/PEER_QUERY 由 edge 签名、REGISTER_ACK/PEER_INFO 由 supernode 签名（时间戳防重放 + **签名查重缓存**——窗口内逐字节相同的重放直接拒，缓存 600s 覆盖 ±300s 时间戳窗口，容量上限 + FIFO 淘汰）；supernode 公钥 TOFU 持久化防中间人，**可预置指纹消除首信窗口**（edge `--sn-fingerprint <addr>=<64hex>`，supernode `--show-fingerprint` 打印指纹）；可选 `--psk` 预共享密钥准入；supernode 中继转发前校验源端（src 已注册且注册地址 == 包来源地址），防伪造头部注入垃圾流量。
+- **出口探测认证**：出口 RTT 探测 ECHO/ECHO_REPLY 用探测方与出口节点间的 E2E 会话密钥做 HMAC-SHA256 认证（覆盖 cookie + 双方 node_id，与传输路径无关，可经多跳/中继转发）；无会话的候选先握手再探测（本轮跳数兜底），伪造/篡改的 REPLY 直接丢弃，不再能操纵出口选择。
 - **批量收发**：UDP 收包用 `recvmmsg`（每次 epoll 唤醒一次系统调用最多收 32 包）、发送攒批用 `sendmmsg`（一个处理周期内的发送入队，周期末一次刷出），收发两侧系统调用降为 1/32；TUN 读保持非阻塞 read 循环榨干。loopback 基准（200k 包 × 1200B）：接收吞吐 +约 30%，发送持平无回归。
 - **状态查询 IPC**：运行中的节点监听 unix socket（默认 `<data-dir>/peervpn.sock`，`--status-socket` 可改），`peervpn status [--socket <path>]` 输出纯文本 kv 快照——角色/node_id/虚拟 IP/supernode 连接状态/peer 列表（路径状态、会话年龄、出口 RTT）/当前出口/收发计数；supernode 侧为注册表、候选地址数与中继/注册计数。
 - **优雅停机**：SIGINT/SIGTERM 退出前逐项撤销本进程添加的系统配置——use-exit 的 `ip rule`（fwmark 0x70 / not to <网段>）与路由表 100、exit node 的 iptables/ip6tables MASQUERADE（v4+v6 策略路由同理），并删除 status socket 文件；规则在添加成功时登记删除命令，退出时逆序执行，不留残留。
@@ -63,6 +64,11 @@ peervpn edge --supernode 1.2.3.4:9000 --exit-via 10.0.0.4   # 手动覆盖
 #   --config <file>      配置文件（TOML 子集，见下）；命令行同名项覆盖配置文件
 #   --status-socket <p>  状态查询 unix socket 路径（默认 <data-dir>/peervpn.sock，"off" 关闭）
 
+# 预置 supernode 公钥指纹（消除 TOFU 首信窗口；可重复，addr 与 --supernode 一一对应）
+peervpn supernode --data-dir /var/lib/peervpn --show-fingerprint   # 在 SN 上打印指纹（64hex）
+peervpn edge --supernode 1.2.3.4:9000 --sn-fingerprint 1.2.3.4:9000=<64hex> --data-dir /var/lib/peervpn
+#   配了指纹的 SN 公钥不匹配即拒绝信任并告警；未配的 SN 保持 TOFU
+
 # 运行中查询节点状态（纯文本 kv 输出，脚本可直接 grep）
 peervpn status --socket /var/lib/peervpn/peervpn.sock
 ```
@@ -80,6 +86,7 @@ name = "edge1"
 # exit_via = "10.0.0.4"
 # exit_probe = "114.114.114.114"
 # psk = "<hex64>"
+# sn_fingerprint = ["1.2.3.4:9000=<64hex>"]   # 数组，对应可重复的 --sn-fingerprint
 # status_socket = "/run/peervpn.sock"
 
 [supernode]
@@ -128,7 +135,7 @@ ALL TESTS PASSED
 
 | 场景 | 覆盖内容 |
 |---|---|
-| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 / 配置文件解析器（含畸形输入）与 --config 集成 |
+| `unit` | ctest：协议编解码与 TLV 畸形输入鲁棒性 / 加密握手与 AEAD / 防重放窗口边界 / 路由表 / 控制面签名与 PSK / 签名查重缓存与 supernode 指纹预置 / ECHO 探测认证 / 候选地址与喷扫端口生成 / 注册过期与 PEER_QUERY 查找与中继认证边界 / 绑定持久化与地址分配 / 打洞 tick 状态机与出口选择 / 配置文件解析器（含畸形输入）与 --config 集成 |
 | `m1` | 最小骨架：注册/分配/TUN 直连 ping；**edge 重启后 vip 不变**（身份持久化 + WANT_IP）；**同网段直连走局域网候选地址**（日志断言） |
 | `m2` | E2E 加密握手 + AEAD；直连场景零中继断言 |
 | `m3` | 双网络隔离拓扑，supernode 中继转发 |
@@ -151,7 +158,7 @@ ALL TESTS PASSED
 - **仅 Linux**（TUN/ioctl/ip rule 均平台相关）；依赖系统 `ip`、`iptables` 命令（出口/策略路由/多 supernode 分段场景）。
 - 路由协议是距离矢量：已有毒化逆转 + 触发更新加速收敛，但故障检测本身仍靠 45s 心跳超时（检测到后传播收敛为秒级）。
 - restricted-cone 双 Linux NAT 对打洞存在死锁（先入向包抢占 conntrack 元组导致 NAT 把出向端口伪随机改判，双方目标端口永远错位）；已实现端口预测喷扫（观察端口 ±32 窗口 + 伪随机段，与普通打洞并行），可打通**顺序分配/小步长改判**型 NAT（docker m8 端到端验证），但伪随机改判 + 元组互抢的真·死锁场景 ±N 窗口无法稳定覆盖，仍靠同时打洞 + 中继兜底；真·对称 NAT 环境未做端到端验证（docker 的 Linux NAT 模拟不了）。
-- supernode 公钥信任为 TOFU（首次信任），首次接入被中间人劫持不在防护范围内。
+- supernode 公钥信任默认为 TOFU（首次信任）；可用 `--sn-fingerprint` 预置公钥指纹（`--show-fingerprint` 在 SN 上打印）消除首信窗口，未预置时首次接入被中间人劫持不在防护范围内。
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。
 - IPv6：underlay（节点间 UDP 通道）v4/v6 双栈支持；v6 打洞假设无 NAT（不做端口预测喷扫，NAT66 环境未验证）。overlay 的 v6 出访为 best effort（NAT66 依赖系统 ip6tables；v6 转发/策略路由配置失败只告警退化为纯 v4）；v6 出访仅端到端验证过"目的为出口节点自身 v6 地址"的路径（m14），经第三台主机的完整 NAT66 转发未做端到端验证。v6 虚拟地址派生要求池前缀 ≤ /96。

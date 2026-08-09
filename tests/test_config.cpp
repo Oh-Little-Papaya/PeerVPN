@@ -199,6 +199,74 @@ static void test_config_bad_values() {
     assert(threw);
 }
 
+// 改进 21：--sn-fingerprint / --show-fingerprint 解析（CLI、配置文件、非法值）
+static void test_sn_fingerprint_args() {
+    std::string fp128(128, 'a');  // 非法：不是 64hex
+    std::string fp64(64, 'a');
+    // CLI 解析
+    {
+        Config cfg = run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000",
+                               "--sn-fingerprint", "1.2.3.4:9000=" + fp64});
+        assert(cfg.sn_fingerprints.size() == 1);
+        assert(cfg.sn_fingerprints[0] == "1.2.3.4:9000=" + fp64);
+    }
+    // 配置文件数组 + CLI 整体替换
+    {
+        std::string conf = write_conf("fp.conf", "supernode = [\"1.2.3.4:9000\"]\n"
+                                                 "sn_fingerprint = [\"1.2.3.4:9000=" + fp64 + "\"]\n");
+        Config cfg = run_args({"peervpn", "edge", "--config", conf});
+        assert(cfg.sn_fingerprints.size() == 1);
+        Config cfg2 = run_args({"peervpn", "edge", "--config", conf, "--sn-fingerprint",
+                                "5.6.7.8:9000=" + fp64});
+        assert(cfg2.sn_fingerprints.size() == 1);
+        assert(cfg2.sn_fingerprints[0] == "5.6.7.8:9000=" + fp64);
+    }
+    // supernode --show-fingerprint
+    {
+        Config cfg = run_args({"peervpn", "supernode", "--show-fingerprint"});
+        assert(cfg.show_fingerprint);
+    }
+    // 非法值全部抛 invalid_argument
+    bool threw = false;
+    try {
+        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--sn-fingerprint", fp128});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);  // 指纹非 64hex
+    threw = false;
+    try {
+        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--sn-fingerprint",
+                  "1.2.3.4:9000"});  // 缺 =指纹
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+    threw = false;
+    try {
+        run_args({"peervpn", "supernode", "--sn-fingerprint", "1.2.3.4:9000=" + fp64});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);  // --sn-fingerprint 是 edge 参数
+    threw = false;
+    try {
+        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--show-fingerprint"});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);  // --show-fingerprint 是 supernode 参数
+    threw = false;
+    try {
+        run_args({"peervpn", "edge", "--config",
+                  write_conf("badfp.conf", "supernode = [\"1.2.3.4:9000\"]\n"
+                                           "sn_fingerprint = [\"bad\"]\n")});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);  // 配置文件里的坏指纹同样报错
+}
+
 int main() {
     char tmpl[] = "/tmp/pvpn-test-config-XXXXXX";
     const char* dir = mkdtemp(tmpl);
@@ -211,6 +279,7 @@ int main() {
     test_parser_malformed();
     test_config_file_integration();
     test_config_bad_values();
+    test_sn_fingerprint_args();
     std::printf("test_config PASSED\n");
     return 0;
 }

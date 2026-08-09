@@ -67,6 +67,7 @@ private:
     bool ensure_masquerade6();
     void setup_exit_client();  // --use-exit：策略路由
     void select_exit();        // 自动出口选择
+    // ECHO 出口探测（改进 20 起 E2E 会话密钥 HMAC 认证；无会话的候选先握手、跳数兜底）
     void send_echo_probes();   // 向候选出口发 ECHO 测 RTT
     void handle_echo(const Header& h, const uint8_t* payload, size_t len);
     void handle_echo_reply(const Header& h, const uint8_t* payload, size_t len);
@@ -162,7 +163,9 @@ private:
     // 目的 IP 是否在本 VPN 网段内（主机序；主网段 + 全部附加段）
     bool in_vpn_net(uint32_t ip) const;
     std::map<uint32_t, std::chrono::steady_clock::time_point> last_query_;  // vip 查询限速
-    std::optional<TofuStore> tofu_;                    // supernode 公钥 TOFU（改进 3）
+    std::optional<TofuStore> tofu_;                    // supernode 公钥 TOFU（改进 3）+ 指纹预置（改进 21）
+    SeenSigCache seen_sigs_;  // 改进 22：supernode 控制消息签名查重（窗口内重放直接拒）
+    LogThrottle echo_auth_throttle_;  // 改进 20：ECHO 认证失败日志限速
     std::chrono::steady_clock::time_point started_{};  // 启动时间（注册无应答告警用）
     std::chrono::steady_clock::time_point last_noack_log_{};  // 注册无应答告警限速
 

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "config.h"
+#include "crypto.h"
 #include "edge.h"
 #include "status.h"
 #include "supernode.h"
@@ -39,6 +40,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "status") return run_status(argc, argv);
     try {
         pvpn::Config cfg = pvpn::parse_args(argc, argv);
+        // 改进 21：打印 supernode 长期公钥指纹（64hex）后退出，供 edge --sn-fingerprint 预置
+        if (cfg.role == pvpn::Role::Supernode && cfg.show_fingerprint) {
+            pvpn::Identity id = pvpn::load_or_create_identity(cfg.data_dir);
+            std::printf("%s\n", pvpn::pubkey_hex(id.pk).c_str());
+            return 0;
+        }
         pvpn::install_signal_handlers();
         if (cfg.role == pvpn::Role::Supernode)
             return pvpn::Supernode(cfg).run();

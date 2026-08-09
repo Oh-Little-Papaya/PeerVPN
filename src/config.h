@@ -17,9 +17,15 @@ struct Config {
     std::string listen = "0.0.0.0:9000";   // UDP 监听地址（支持 IPv6，如 [::]:9000）
     std::string pool = "10.0.0.0/24";      // 虚拟 IP 地址池
     std::string pool_v6;                   // v6 虚拟地址池（如 fd00:10::/64；空 = 纯 v4，改进 16）
+    // --show-fingerprint：打印本节点长期公钥指纹（64hex）后退出（改进 21，配合 edge --sn-fingerprint）
+    bool show_fingerprint = false;
 
     // edge
     std::vector<std::string> supernodes;   // supernode 地址列表（可多个，M7 容灾）
+    // --sn-fingerprint <addr>=<64hex>（可重复，改进 21）：预置 supernode 公钥指纹。
+    // addr 与某个 --supernode 相同（v6 带方括号）；配了指纹的 SN 不走 TOFU 首信，
+    // 其公钥必须匹配指纹否则拒绝信任；未配的保持 TOFU
+    std::vector<std::string> sn_fingerprints;
     std::string tun_name = "pvpn0";
     std::string name;                      // 节点名（仅日志用）
     bool relay_only = false;               // 强制所有 peer 流量经 supernode 中继（M4 打洞的回退路径）

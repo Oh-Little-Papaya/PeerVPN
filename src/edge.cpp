@@ -162,16 +162,19 @@ bool Edge::check_sn_auth(const Header& h, const char* domain, uint8_t msg_type,
             addr_to_string(from).c_str());
         return false;
     }
-    // TOFU：首次信任并持久化；之后公钥不一致 = 可能的中间人，拒绝并告警
+    // TOFU / 指纹预置（改进 21）：预置指纹的地址只接受指定公钥；未预置的首次信任并持久化，
+    // 之后公钥不一致 = 可能的中间人，拒绝并告警
     if (!tofu_->check(addr_to_string(from), sn_pk)) {
         log(LogLevel::Error,
-            "supernode %s pubkey CHANGED (possible MITM), rejecting its messages",
+            "supernode %s pubkey mismatch (pinned fingerprint or changed TOFU key, possible "
+            "MITM), rejecting its messages",
             addr_to_string(from).c_str());
         return false;
     }
+    // 改进 22：验签通过后签名查重——窗口内重放的 ACK/PEER_INFO 直接拒
     uint32_t ts = 0;
     auto auth = control_verify(domain, msg_type, identity_.id, h.src, sn_pk, nullptr, payload,
-                               len, ctrl_ts_now(), ts);
+                               len, ctrl_ts_now(), ts, &seen_sigs_);
     if (auth != CtrlAuth::Ok) {
         log(LogLevel::Warn, "%s from %s rejected: %s", domain, addr_to_string(from).c_str(),
             ctrl_auth_str(auth));
@@ -1364,11 +1367,23 @@ void Edge::send_echo_probes() {
             it = exit_cands_.erase(it);
             continue;
         }
+        // 改进 20：ECHO 需双方 E2E 会话密钥做 HMAC 认证。无会话的候选先握手再探测——
+        // 本轮不参与 RTT 比较（跳数兜底），会话建好后的下一轮开始探测
+        Peer* p = peers_.find_by_id(it->first);
+        if (p == nullptr) {  // 不在 peer 表：无法认证也无法握手，跳过（不计失败）
+            ++it;
+            continue;
+        }
+        if (p->session.state != SessionState::Established) {
+            maybe_initiate_handshake(*p);
+            ++it;
+            continue;
+        }
         uint64_t cookie = ++echo_cookie_;
         echo_pending_[cookie] = now;
         c.outstanding = cookie;
-        std::vector<uint8_t> pl(8);
-        for (int i = 0; i < 8; i++) pl[i] = static_cast<uint8_t>(cookie >> (8 * (7 - i)));
+        auto pl = build_echo_payload(p->session.tx_key, identity_.id, it->first, cookie,
+                                     /*reply=*/false);
         Header h;
         h.type = kMsgEcho;
         h.dst = it->first;
@@ -1387,19 +1402,49 @@ void Edge::send_echo_probes() {
 }
 
 void Edge::handle_echo(const Header& h, const uint8_t* payload, size_t len) {
-    // 原样回显 cookie
+    // 改进 20：ECHO 用与探测方的 E2E 会话密钥（rx 方向）校验 HMAC 后才应答——
+    // 密钥是端到端的，ECHO 经多跳/中继转发不影响认证；验不过（伪造/篡改）直接丢
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr) return;
+    if (peer->session.state != SessionState::Established) {
+        // 探测方多半正在建会话；本端也发起握手（冲突由 node_id 大小消解），加速下一轮探测
+        maybe_initiate_handshake(*peer);
+        return;
+    }
+    uint64_t cookie = 0;
+    if (!verify_echo_payload(payload, len, peer->session.rx_key, /*prober=*/h.src,
+                             /*exit_node=*/identity_.id, /*reply=*/false, cookie)) {
+        uint64_t suppressed = 0;
+        if (echo_auth_throttle_.allow(suppressed))
+            log(LogLevel::Warn, "unauthenticated ECHO from %s, dropped (+%llu suppressed)",
+                node_id_hex(h.src).c_str(), (unsigned long long)suppressed);
+        return;
+    }
+    // 用本端 tx 方向密钥签 ECHO_REPLY（探测方以其 rx 密钥校验）
+    auto pl = build_echo_payload(peer->session.tx_key, h.src, identity_.id, cookie,
+                                 /*reply=*/true);
     Header rh;
     rh.type = kMsgEchoReply;
     rh.dst = h.src;
     rh.src = identity_.id;
-    auto pkt = encode_packet(rh, {payload, payload + len});
+    auto pkt = encode_packet(rh, pl);
     route_send(h.src, pkt.data(), pkt.size(), false);
 }
 
 void Edge::handle_echo_reply(const Header& h, const uint8_t* payload, size_t len) {
-    if (len != 8) return;
+    // 改进 20：先按出口节点的 E2E 会话密钥（rx 方向）验 HMAC，伪造/篡改的 REPLY 不再能
+    // 操纵出口选择（RTT 与存活判定都以验通过的应答为准）
+    Peer* peer = peers_.find_by_id(h.src);
+    if (peer == nullptr || peer->session.state != SessionState::Established) return;
     uint64_t cookie = 0;
-    for (size_t i = 0; i < 8; i++) cookie = (cookie << 8) | payload[i];
+    if (!verify_echo_payload(payload, len, peer->session.rx_key, /*prober=*/identity_.id,
+                             /*exit_node=*/h.src, /*reply=*/true, cookie)) {
+        uint64_t suppressed = 0;
+        if (echo_auth_throttle_.allow(suppressed))
+            log(LogLevel::Warn, "unauthenticated ECHO_REPLY from %s, dropped (+%llu suppressed)",
+                node_id_hex(h.src).c_str(), (unsigned long long)suppressed);
+        return;
+    }
     auto it = echo_pending_.find(cookie);
     if (it == echo_pending_.end()) return;
     auto now = std::chrono::steady_clock::now();
@@ -1691,6 +1736,26 @@ int Edge::run_inner() {
     if (sn_addrs_.empty()) throw std::invalid_argument("edge requires --supernode");
     sn_ack_.assign(sn_addrs_.size(), std::chrono::steady_clock::time_point{});
     tofu_.emplace(cfg_.data_dir);  // supernode 公钥 TOFU 存储（改进 3）
+    // 改进 21：预置 supernode 公钥指纹（--sn-fingerprint <addr>=<64hex>）。addr 必须与某个
+    // --supernode 相同（按解析后的地址比较，等价写法不影响匹配）；配了指纹的 SN 不走
+    // TOFU 首信——其 ACK 携带的公钥必须匹配指纹，否则拒绝信任并告警（见 check_sn_auth）
+    for (const auto& f : cfg_.sn_fingerprints) {
+        auto eq = f.rfind('=');
+        sockaddr_storage fa{};
+        Ed25519Pk fpk{};
+        if (eq == std::string::npos || !parse_addr(f.substr(0, eq), fa) ||
+            !pubkey_from_hex(f.substr(eq + 1), fpk))
+            throw std::invalid_argument("invalid --sn-fingerprint (expect <addr>=<64hex>): " + f);
+        bool matched = false;
+        for (const auto& sn : sn_addrs_) {
+            if (addr_equal(sn, fa)) {
+                tofu_->pin(addr_to_string(sn), fpk);
+                matched = true;
+            }
+        }
+        if (!matched)
+            throw std::invalid_argument("--sn-fingerprint matches no --supernode addr: " + f);
+    }
     started_ = std::chrono::steady_clock::now();
     if (!cfg_.exit_via.empty() && !ip_from_string(cfg_.exit_via, exit_via_vip_))
         throw std::invalid_argument("invalid --exit-via vip: " + cfg_.exit_via);

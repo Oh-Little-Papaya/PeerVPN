@@ -126,6 +126,17 @@ void secure_zero(void* p, size_t n) {
     sodium_memzero(p, n);
 }
 
+// 改进 21：公钥指纹（64 字符 hex）与 Ed25519Pk 互转（--show-fingerprint / --sn-fingerprint）
+std::string pubkey_hex(const Ed25519Pk& pk) {
+    std::string s;
+    hex_encode(pk.data(), pk.size(), s);
+    return s;
+}
+
+bool pubkey_from_hex(const std::string& hex, Ed25519Pk& out) {
+    return hex_decode(hex, out.data(), out.size());
+}
+
 Identity generate_identity() {
     ensure_sodium();
     Identity id;
@@ -494,8 +505,35 @@ const char* ctrl_auth_str(CtrlAuth r) {
         case CtrlAuth::BadSig: return "bad signature";
         case CtrlAuth::PskMissing: return "PSK required but AUTH_MAC missing";
         case CtrlAuth::PskMismatch: return "PSK mismatch";
+        case CtrlAuth::Replay: return "duplicate signature (replay)";
     }
     return "?";
+}
+
+// ---------- 控制消息签名查重缓存（改进 22）----------
+
+bool SeenSigCache::seen_or_insert(const Ed25519Sig& sig, uint32_t now) {
+    // 从队首清过期条目（插入时间单调不减，队首最旧）；map 中时间被覆盖过的陈旧
+    // 队列项（同签名过期后重新记录）只弹队列、不动 map
+    while (!order_.empty()) {
+        auto& [ts, s] = order_.front();
+        if (now < ts + kSeenSigTtl) break;
+        auto it = seen_.find(s);
+        if (it != seen_.end() && it->second == ts) seen_.erase(it);
+        order_.pop_front();
+    }
+    auto it = seen_.find(sig);
+    if (it != seen_.end()) return true;  // 窗口内重放
+    // 容量淘汰：过期条目已在上面清过，仍满则淘汰最旧
+    while (seen_.size() >= cap_ && !order_.empty()) {
+        auto& [ts, s] = order_.front();
+        auto e = seen_.find(s);
+        if (e != seen_.end() && e->second == ts) seen_.erase(e);
+        order_.pop_front();
+    }
+    seen_[sig] = now;
+    order_.emplace_back(now, sig);
+    return false;
 }
 
 void control_sign(const Identity& self, const char* domain, uint8_t msg_type, const NodeId& dst,
@@ -518,7 +556,8 @@ void control_sign(const Identity& self, const char* domain, uint8_t msg_type, co
 
 CtrlAuth control_verify(const char* domain, uint8_t msg_type, const NodeId& dst,
                         const NodeId& src, const Ed25519Pk& signer_pk, const uint8_t* psk,
-                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out) {
+                        const uint8_t* payload, size_t len, uint32_t now, uint32_t& ts_out,
+                        SeenSigCache* seen) {
     ensure_sodium();
     uint32_t ts = 0;
     Ed25519Sig sig{};
@@ -540,6 +579,8 @@ CtrlAuth control_verify(const char* domain, uint8_t msg_type, const NodeId& dst,
     uint32_t skew = now >= ts ? now - ts : ts - now;
     if (skew > kControlTsSkew) return CtrlAuth::StaleTs;
     if (!verify_sig(signer_pk, domain, signed_body, sig.data())) return CtrlAuth::BadSig;
+    // 改进 22：验签通过后查重——窗口内重放签名逐字节相同，重复直接拒
+    if (seen != nullptr && seen->seen_or_insert(sig, now)) return CtrlAuth::Replay;
     ts_out = ts;
     return CtrlAuth::Ok;
 }
@@ -569,7 +610,16 @@ void TofuStore::save() const {
     chmod(path_.c_str(), 0600);
 }
 
+void TofuStore::pin(const std::string& addr, const Ed25519Pk& pk) {
+    pinned_[addr] = pk;  // 预置指纹：check 时优先于 TOFU，不走首信、不落盘
+    log(LogLevel::Info, "pinned supernode %s pubkey fingerprint (node_id=%s)", addr.c_str(),
+        node_id_hex(node_id_from_pubkey(pk)).c_str());
+}
+
 bool TofuStore::check(const std::string& addr, const Ed25519Pk& pk) {
+    // 改进 21：预置指纹的地址只接受指定公钥，不一致一律拒绝（消除 TOFU 首信窗口）
+    auto p = pinned_.find(addr);
+    if (p != pinned_.end()) return p->second == pk;
     auto it = known_.find(addr);
     if (it != known_.end()) return it->second == pk;
     // 首次见到：信任并持久化（TOFU）
@@ -577,6 +627,56 @@ bool TofuStore::check(const std::string& addr, const Ed25519Pk& pk) {
     save();
     log(LogLevel::Info, "TOFU: trusting supernode %s, pubkey %s... (persisted to %s)",
         addr.c_str(), node_id_hex(node_id_from_pubkey(pk)).c_str(), path_.c_str());
+    return true;
+}
+
+// ---------- ECHO 出口探测认证（改进 20）----------
+
+namespace {
+
+// ECHO/ECHO_REPLY 的 MAC 覆盖内容：域前缀 || cookie(8B BE) || prober || exit_node。
+// 域前缀区分探测与应答（防反射重放），双方 node_id 绑定会话对（防跨节点重放）。
+std::vector<uint8_t> echo_mac_body(const NodeId& prober, const NodeId& exit_node,
+                                   uint64_t cookie, bool reply) {
+    const char* domain = reply ? "PVPN-ECHOREPLY" : "PVPN-ECHO";
+    std::vector<uint8_t> m;
+    m.insert(m.end(), domain, domain + std::strlen(domain));
+    put_be64(m, cookie);
+    m.insert(m.end(), prober.begin(), prober.end());
+    m.insert(m.end(), exit_node.begin(), exit_node.end());
+    return m;
+}
+
+} // namespace
+
+std::vector<uint8_t> build_echo_payload(const SessionKey& key, const NodeId& prober,
+                                        const NodeId& exit_node, uint64_t cookie, bool reply) {
+    ensure_sodium();
+    auto body = echo_mac_body(prober, exit_node, cookie, reply);
+    uint8_t mac[kEchoMacLen];
+    hmac_sha256(key.data(), key.size(), body.data(), body.size(), mac);
+    std::vector<uint8_t> out;
+    out.reserve(kEchoPayloadLen);
+    put_be64(out, cookie);
+    out.insert(out.end(), mac, mac + kEchoMacLen);
+    sodium_memzero(mac, sizeof(mac));
+    return out;
+}
+
+bool verify_echo_payload(const uint8_t* payload, size_t len, const SessionKey& key,
+                         const NodeId& prober, const NodeId& exit_node, bool reply,
+                         uint64_t& cookie_out) {
+    ensure_sodium();
+    if (len != kEchoPayloadLen) return false;
+    uint64_t cookie = 0;
+    for (size_t i = 0; i < kEchoCookieLen; i++) cookie = (cookie << 8) | payload[i];
+    auto body = echo_mac_body(prober, exit_node, cookie, reply);
+    uint8_t expect[kEchoMacLen];
+    hmac_sha256(key.data(), key.size(), body.data(), body.size(), expect);
+    bool ok = sodium_memcmp(expect, payload + kEchoCookieLen, kEchoMacLen) == 0;
+    sodium_memzero(expect, sizeof(expect));
+    if (!ok) return false;
+    cookie_out = cookie;
     return true;
 }
 

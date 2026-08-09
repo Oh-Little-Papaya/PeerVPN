@@ -56,6 +56,8 @@ private:
     std::string bindings_path_;            // <data-dir>/bindings（改进 13）
     LogThrottle relay_log_throttle_;       // 中继日志限速（M7）
     LogThrottle relay_drop_throttle_;      // 中继源端认证丢弃日志限速（改进 4）
+    // 改进 22：控制消息签名查重缓存——时间戳窗口（±300s）内逐字节相同的重放直接拒
+    SeenSigCache seen_sigs_;
 
     // 改进 17：状态查询快照（StatusServer 每次客户端连接时调用；纯文本 kv 行）
     std::string build_status() const;
