@@ -126,7 +126,7 @@
 2. **出口选择（已确定：自动选择）**：节点收集所有 exit node 的宣告，按以下优先级自动选出当前出口：
    - **跳数最少**优先（overlay 路由的跳数）；**按 origin 分通告者记录（已实现，改进 11）**：同一出口的宣告从不同 peer 到达时分别记录跳数，该 origin 的有效跳数取最小值参与比较（多路径通告不再 last-writer-wins）；某通告者撤回/过期只影响其自身记录，全部消失才移除该候选并继续传播撤回；
    - 跳数相同则**延迟最低**优先（对各 exit node 周期性发轻量探测包测 RTT，如每 30s 一轮）；
-   - 当前出口失联/超时自动切换到次优节点，出口恢复后不主动切回（避免抖动，除非当前出口失败）。
+   - 当前出口失联/超时自动切换到次优节点，出口恢复后不主动切回（避免抖动，除非当前出口失败）。**ECHO 判死防复活墓碑（批次 6）**：ECHO 连续 3 次未应答判死移除候选时，对该 origin 立 60s 墓碑——持有期内忽略邻居距离矢量通告里该 origin 的出口宣告。不挡的后果：邻居的路由过期（对端 keepalive 45s 超时）前其周期通告会立刻把死出口学回来，而"当前出口仍在候选且有路径则不切"的滞后检查会把节点粘回死出口整一轮探测周期，恢复时间在 21s~41s 间抖动（m7_failover 曾因此阈值失败）。
    - 保留配置项 `exit-node: <节点ID或虚拟IP>` 作为手动覆盖，调试用。
    - 实现方式：用 Linux 策略路由 —— 建一张独立路由表，默认路由指向 TUN，避免与节点自身上网的默认路由冲突（否则自己访问 supernode 的流量会被回环进隧道）。
 3. **出口节点转发**：exit node 从 TUN 读到目的地址不在 overlay 网段的 IP 包后：
@@ -286,7 +286,7 @@ PeerVPN/
   - 批量收发（改进 15）：UDP 收包 `recvmmsg`（每 epoll 唤醒最多 32 包）、发送攒批 `sendmmsg`（`UdpSendQueue` 周期末一次刷出）、TUN 读保持 read 循环榨干（见 §8 并发模型）。loopback 基准（tests/bench_mmsg.cpp，200k 包 × 1200B）：收发系统调用均降为 1/32，接收吞吐 +约 30%，发送吞吐持平无回归。docker 全量回归通过。
 - **M13 IPv6**：v6 underlay（节点间 UDP 通道）+ v6 overlay（虚拟网段）。✅ 已完成
   - v6 underlay（改进 16 维度 A）：地址结构从 sockaddr_in 泛化为 sockaddr_storage；**单个 AF_INET6 双栈 socket**（IPV6_V6ONLY=0）同端口收发 v4/v6——v4-mapped 地址只在 socket 收发边界转换（收包规范化回 AF_INET、发包按需转 mapped），内部表示不出现 mapped 形式，v4 路径零变化；内核无 IPv6 时回退 AF_INET socket。supernode `--listen '[::]:9000'`、edge `--supernode '[2001:db8::1]:9000'`（v6 字面量必须带方括号消歧）。候选地址 TLV 支持 v6（ADDR6/PEER_ENTRY6/PEER_ADDRS6，见 §7），打洞/中继/漫游/TOFU 逻辑 family 无关自然成立；v6 无 NAT 故不对 v6 peer 做端口预测喷扫。docker m13：全 v6 underlay 注册 + ping 通 v4 虚拟 IP + SN 0 DATA 中继。
-  - v6 overlay（改进 16 维度 B）：supernode 可选 `--pool-v6 fd00:10::/64`（ULA，前缀 8..96；不配则纯 v4 行为不变）。**v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位**（确定性派生：复用 v4 绑定即 v6 绑定，无额外分配/持久化状态，前缀 ≤ /96 保证 32 位嵌得下），随 REGISTER_ACK 经 POOL_CIDR6 下发；TUN 用 `ip -6 addr add` 配置（ioctl 仅 v4；v6 配置失败只告警退化为纯 v4）。数据面：TUN 读出 v6 包按目的地址低 32 位反推 v4 vip 走既有 vip→node 查找与 PEER_QUERY；池外目的走出口节点（exit 侧配 ip6tables NAT66 + v6 策略路由，均 best effort 不影响 v4）。docker m14：underlay 故意走 v4，edge 间 ping6 虚拟 v6 地址 + ping6 出口节点 eth0 v6 地址验证 v6 出访/回程（第三主机 NAT66 未端到端验证，见 README 已知限制）。
+  - v6 overlay（改进 16 维度 B）：supernode 可选 `--pool-v6 fd00:10::/64`（ULA，前缀 8..96；不配则纯 v4 行为不变）。**v6 虚拟地址 = 池前缀 | v4 虚拟 IP 低 32 位**（确定性派生：复用 v4 绑定即 v6 绑定，无额外分配/持久化状态，前缀 ≤ /96 保证 32 位嵌得下），随 REGISTER_ACK 经 POOL_CIDR6 下发；TUN 用 `ip -6 addr add` 配置（ioctl 仅 v4；v6 配置失败只告警退化为纯 v4）。数据面：TUN 读出 v6 包按目的地址低 32 位反推 v4 vip 走既有 vip→node 查找与 PEER_QUERY；池外目的走出口节点（exit 侧配 ip6tables NAT66 + v6 策略路由，均 best effort 不影响 v4）。docker m14：underlay 故意走 v4，edge 间 ping6 虚拟 v6 地址 + ping6 出口节点 eth0 v6 地址验证 v6 出访/回程；docker s5（批次 6）：第三台"互联网"主机挂出口节点的纯 v6 外网段，ping6 全链路（overlay → NAT66 → 外网 → 回程）+ MASQUERADE 命中计数 + 外网侧邻居表旁证，v6 出访完整路径端到端验证；docker s6（批次 6）：NAT66（端口保持型/full-cone）环境下 v6 注册/打洞/直连端到端验证（三段 --internal 纯 v6 网隔离宿主 v6 网桥污染；端点相关过滤型 NAT66 与 v4 同理靠中继兜底）。
 
 - **M14 运维三件套**：状态查询 IPC + 优雅停机 + 配置文件。✅ 已完成
   - 状态查询（改进 17）：运行中的节点（两种角色）监听 unix domain socket（默认 `<data-dir>/peervpn.sock`，`--status-socket` 覆盖，"off" 关闭；启动失败只告警不影响主流程），`peervpn status [--socket <path>]` 连接取回纯文本 kv 快照（不引 JSON 库，脚本可直接 grep）。协议极简：客户端一连接服务端即写出全部状态行后关闭。edge 快照：角色/node_id/vip(vip6)/VPN 网段/uptime/各 supernode 的 ACK 年龄与 active 标记/peer 列表（vip、路径状态 idle/punching/direct/relayed、锁定地址、会话状态与年龄、出口 RTT、最近见到时间）/当前出口节点/出口自测状态/UDP 与 TUN 收发计数；supernode 快照：注册表（vip/注册来源地址/候选数/最近注册时间）、绑定数、中继与注册计数。docker s1：断言 SN/edge 快照关键字段。

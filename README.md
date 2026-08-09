@@ -177,6 +177,8 @@ ALL TESTS PASSED
 | `s2` | 子网路由（改进 23）：R 配 `--route 192.168.50.0/24` 宣告内网，A 经 B **多跳** ping 通只在内网的主机 H（零配置学到路由 + 表 101 断言 + R 的 SNAT/转发日志 + B 转发 + SN 零中继）；ping 网段内不存在的主机失败（负面对照）；**杀 R 后 A 撤销网段路由**（ECHO 判死 + 毒化传播，实测 19s） |
 | `s3` | ACL 访问控制（改进 24）：A 配 `[acl]` 白名单只允许 B 的虚拟 IP（缺省 default deny）——B→A、A→B、B↔C ping 通，C→A ping 不通且 A 有 `acl: deny <C vip> -> <A vip>` 日志（证明是 ACL 拦截而非连通性问题） |
 | `s4` | 真·对称 NAT 多 socket 生日悖论喷扫（改进 25）：双网关确定性构造对称 NAT 行为（观察端口入向 DROP = 端点相关过滤，普通打洞/单 socket 喷扫确定性失败；其余端口静态 DNAT = 端点无关过滤，生日碰撞点）——5s 未通自动升级 128 临时 socket 喷扫，命中认领专用通道，双方锁定 direct，ping 通，SN 无新增中继 DATA |
+| `s5` | v6 出访完整路径（批次 6）：出口节点 C 第二块网卡挂纯 v6"互联网"段（fd00:66::/64），A ping6 第三台主机 I——A 的 v6 策略路由断言（not to <v6池> → 表 100）+ ping6 通（I 无 overlay 回程路由，通即证明 NAT66）+ C 的 `exit: forward6` 日志 + ip6tables MASQUERADE 命中计数 > 0 + I 邻居表只见 C 的地址 |
+| `s6` | NAT66 环境 v6 打洞（批次 6）：三段纯 v6 --internal 网（隔离宿主 v6 污染），双网关 NAT66（MASQUERADE + 端口保持 DNAT 模拟 full-cone），e1/e2 互不可达（sanity 断言）——注册来源为网关公网 v6 地址、打洞锁定 NAT66 映射地址、ping 通、SN 0 DATA 中继 |
 
 ## 已知限制
 
@@ -187,4 +189,4 @@ ALL TESTS PASSED
 - 出口连通性自测依赖单一探测目标（`--exit-probe`）：目标本身宕机/被运营商劫持时可能误撤或误判出口可用，生产环境建议选稳定就近的探测点。
 - 多 supernode 间无状态同步（设计上各自独立，靠 edge 双注册合并视图）。
 - 子网路由（改进 23）：默认宣告即全员可用，访问控制用 `[acl]` 配置（改进 24，仅入向白名单、启动时加载改动需重启）；宣告网段与本机接口网段重叠的节点不安装该网段的内核路由（告警冲突），这类节点无法用 overlay 访问该网段；子网转发流量不走 supernode 中继（Relayed 不算可达路径，origin 须经直连/多跳路由可达）；宣告网段内不应包含其他 overlay 节点的 underlay 地址（该网段会被导入各节点 TUN）。
-- IPv6：underlay（节点间 UDP 通道）v4/v6 双栈支持；v6 打洞假设无 NAT（不做端口预测喷扫，NAT66 环境未验证）。overlay 的 v6 出访为 best effort（NAT66 依赖系统 ip6tables；v6 转发/策略路由配置失败只告警退化为纯 v4）；v6 出访仅端到端验证过"目的为出口节点自身 v6 地址"的路径（m14），经第三台主机的完整 NAT66 转发未做端到端验证。v6 虚拟地址派生要求池前缀 ≤ /96。
+- IPv6：underlay（节点间 UDP 通道）v4/v6 双栈支持；v6 打洞不做端口预测喷扫（v6 通常无 NAT，映射端口不会被改判，喷扫无意义）；NAT66 环境下注册/打洞/直连已端到端验证（docker s6，端口保持型/full-cone NAT66；端点相关过滤的双 Linux MASQUERADE NAT66 与 v4 同理存在 conntrack 死锁，仍靠中继兜底）。overlay 的 v6 出访为 best effort（NAT66 依赖系统 ip6tables；v6 转发/策略路由配置失败只告警退化为纯 v4）；v6 出访经第三台主机的完整 NAT66 转发已端到端验证（docker s5：A → overlay → 出口节点 NAT66 → 外网主机 → 回程，含 MASQUERADE 命中计数与外网主机侧旁证）。v6 虚拟地址派生要求池前缀 ≤ /96。

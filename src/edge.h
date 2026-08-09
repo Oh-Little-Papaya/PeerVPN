@@ -237,6 +237,12 @@ private:
     std::map<NodeId, ExitCand> exit_cands_;  // 候选出口（key = 出口节点 id / origin）
     // 改进 10/11：出口撤回（origin -> 不可达宣告持有截止时间），触发更新传播窗口
     std::map<NodeId, std::chrono::steady_clock::time_point> poisoned_exits_;
+    // ECHO 判死出口的防复活墓碑（批次 6）：origin -> 持有截止时间。
+    // 判死后邻居的距离矢量通告在其路由过期（对端 keepalive 45s 超时）前仍携带该死出口，
+    // 不挡会让死候选立刻被重新学到——"当前出口仍在候选且有路径则不切"的滞后检查会把
+    // 节点粘回死出口整一轮探测周期（m7_failover 恢复时间 21s~41s 抖动的根因）。
+    // 持有期取 kRouteExpire（60s），覆盖邻居路由过期
+    std::map<NodeId, std::chrono::steady_clock::time_point> echo_dead_exits_;
     NodeId exit_selected_{};                 // 全零 = 未选
     uint32_t exit_via_vip_ = 0;              // --exit-via 解析结果（主机序），0 = 无
     // 改进 10：出口连通性自测（TCP connect 到 --exit-probe:53，非阻塞，1s tick 驱动）

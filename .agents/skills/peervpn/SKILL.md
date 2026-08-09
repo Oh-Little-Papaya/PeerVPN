@@ -19,7 +19,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - 路由：签名距离矢量（ROUTE_UPDATE，毒化逆转，跳数上限 16，60s 过期，下一跳失联级联删除；**多路径记录**——同一目的各下一跳记录全保留，最优消失次优回填）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口；出口候选按 origin 分通告者记录跳数取最优。
 - 子网路由（改进 23）：edge `--route <cidr>`（可重复，v4/v6）把内网网段宣告进 overlay（ROUTE_UPDATE 的 SUBNET_ENTRY，"经 origin 可访问 net/prefix"，随路由签名传播）；学习侧按（网段,origin,通告者）三级记录，最长前缀匹配取最优 origin（跳数小者优先，**Relayed 不算可达**——幻影路径防环），网段装表 101（fwmark 0x70 走主表防自身流量回环）；宣告节点 ip_forward 转发 + `--route-snat`（默认开）MASQUERADE 免回程配置；origin 用 ECHO 探测判死（3 次未应答删宣告+毒化）。
 - ACL 访问控制（改进 24）：配置文件 `[acl]` 节入向白名单（仅 edge），`allow = ["src -> dst[:port]", ...]` + `default`（不配 [acl] 全放行；配了缺省 deny）。执行点在 handle_data 解密后——源取 AEAD 认证的对端绑定 vip（内层源 IP 可伪造不用），首个命中放行，端口只匹配 TCP/UDP；同一执行点覆盖本机/宣告网段/出口三种访问。启动时加载，改动需重启。
-- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
+- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换；**判死立 60s 防复活墓碑**，忽略邻居通告里该 origin 的出口宣告，否则邻居路由 45s 过期前死候选被立刻学回、选择滞后粘回死出口——批次 6 修 m7_failover 21s~41s 抖动）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
 
 ## 代码地图（src/）
 
@@ -41,7 +41,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
 cmake -B build && cmake --build build # -Wall -Wextra 必须零警告
-docker/run_tests.sh                   # 完整回归：干净构建+ctest+19 场景（约 11 分钟）
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+21 场景（约 12 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ```
@@ -60,6 +60,7 @@ docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 6. **restricted-cone 双 Linux MASQUERADE 打洞有 conntrack 死锁**（先入向包占元组导致端口伪随机改判，双方互打互相毒化喷扫通道），test_m4 场景 A 用入向 DNAT 模拟 full-cone 保证确定性——这不是代码 bug。M8 的喷扫只能打通顺序分配/小步长改判型 NAT（test_m8 用确定性改判 + DNAT 模拟宽松过滤验证）。**Linux conntrack NAT 的入向过滤是严格端点相关的**（入向包必须精确匹配某条出向流 reply 元组的源 IP+端口才被 DNAT 回去），`MASQUERADE --random-fully` 只随机化映射端口、不改变过滤严格性，且映射端口 != 真实端口后静态 DNAT 无法对应 socket——所以 test_s4 用"其余端口静态 DNAT 到 edge（端口保持）+ 观察端口在 filter/FORWARD 按 **conntrack 转换前外部目的端口**（`-m conntrack --ctorigdstport <obs>`）DROP"构造"端点相关映射 + 端点无关过滤"的真·对称 NAT。两个坑：**nf_tables 后端禁止 nat 表 DROP**；过滤必须按外部映射端口而非 DNAT 后的本地端口——端口保持 NAT 下两者相等，按本地端口 DROP 会把经喷扫流合法回程到主 socket 的包一并杀掉（s4 踩过）。另外该拓扑能真实复现"互打观察端口抢占 conntrack 元组 → 出向流被改判随机端口"（e1 主 socket 到 e2 的流被改判 12541 之类），与真·对称 NAT 的改判机理一致。
 7. 容器需要 `--cap-add NET_ADMIN --device /dev/net/tun`；exit node 容器还需 `--sysctl net.ipv4.ip_forward=1`（v6 出口加 `net.ipv6.conf.all.forwarding=1`）。**别用 `ip_local_port_range` 窄化端口范围**——ping 的 ICMP echo socket 也从该范围分配，唯一端口被 peervpn 占用会让 ping 直接 EAGAIN（m8 踩过）。
 8. **docker IPv6 网络**（m13/m14）：`docker network create --ipv6 --subnet <v4> --subnet fd00:xx::/64`，容器用 `--ip6` 指定 v6 地址；镜像里 v6 配置依赖 `ip -6` 与 `ip6tables`（prepare_rootfs 已收集）。**v6 地址字面量只能是十六进制**——`fd00:pvpn::` 这类带非 hex 字符的写法 inet_pton 直接失败（踩过）。
+9. **多段 docker v6 网络做隔离拓扑必须 `--internal`**（s6 踩过）：普通 docker v6 网桥会在宿主机装 per-网段 ip6tables MASQUERADE（dockerd ip6tables），宿主网桥还发 RA/应答 NDP——"私网"段经宿主转发 + 宿主 NAT66 互通且端口被改判，打洞会锁定到宿主网桥地址（fd00:xx::fe）的假直连、NAT 场景前提全毁。`--internal` 网不装宿主 MASQUERADE、不下发默认路由（edge 需手工 `ip -6 route replace default via <gw>`）。另：容器 `--sysctl net.ipv6.conf.all/default.accept_ra=0` 对已创建的 eth0 不生效（per-接口值优先）。宿主机无 root 时可用 `docker run --network host --cap-add NET_ADMIN` 的容器看宿主 ip6tables/conntrack 排查；tcpdump 可 bind-mount 宿主二进制 + 非 glibc 依赖库（LD_LIBRARY_PATH 指独立目录，**绝不能挂宿主 libc**，坑 #2）。
 
 ## 调试技巧
 
@@ -92,6 +93,6 @@ peervpn edge --supernode 1.2.3.4:9000 --route 192.168.1.0/24  # 子网路由：�
 
 - 中文注释；风格与现有代码一致；**不主动执行任何 git 操作，用户明确要求才 commit**。
 - 改了设计行为要同步更新 `docs/design.md` 和 README；新协议字段同步 proto 单测。
-- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥默认 TOFU 首信风险（可用 --sn-fingerprint 预置指纹消除）；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的死锁由多 socket 生日悖论喷扫覆盖（改进 25，s4 验证），双端严格端点相关过滤（双 Linux conntrack NAT 默认行为）理论上不可打洞仍靠中继兜底；v6 出访 NAT66 为 best effort 且仅验证过到出口节点自身的路径（m14），v6 打洞假设无 NAT（NAT66 环境未验证）；子网流量不走中继；ACL 仅入向白名单、启动时加载（改动需重启）。
+- 已知限制（README §已知限制 完整清单）：仅 Linux；距离矢量无毒化逆转以外的完整防环（多路径备份可能短暂计数到无穷大，跳数上限兜底）；supernode 公钥默认 TOFU 首信风险（可用 --sn-fingerprint 预置指纹消除）；出口自测依赖单一 --exit-probe 目标；节点漫游靠 45s 心跳收敛（漫游主动检测已秒级）；伪随机改判 + 元组互抢的死锁由多 socket 生日悖论喷扫覆盖（改进 25，s4 验证），双端严格端点相关过滤（双 Linux conntrack NAT 默认行为）理论上不可打洞仍靠中继兜底；v6 出访 NAT66 为 best effort，经第三台主机的完整 NAT66 转发已端到端验证（s5：A→overlay→出口 NAT66→外网主机→回程，含 MASQUERADE 命中计数与外网侧旁证）；NAT66 环境 v6 打洞/注册/直连已验证（s6，端口保持型/full-cone NAT66，三段 --internal 纯 v6 网；端点相关过滤型与 v4 同理中继兜底）；子网流量不走中继；ACL 仅入向白名单、启动时加载（改动需重启）。
 - docker 出口场景（m6/m7_failover/m10）必须给 exit 容器传 `--exit-probe 203.0.113.1`（默认探测目标在测试拓扑不可达，不传则 exit 永不宣告）。
 - 后续增强候选：exit 多探测点表决、ACL 热加载（SIGHUP 重读配置）。

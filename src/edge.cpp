@@ -1088,6 +1088,13 @@ void Edge::on_route_tick() {
         else
             ++it;
     }
+    // 批次 6：ECHO 判死墓碑过期清理（学习侧按时间判断，这里只是防止 map 无限增长）
+    for (auto it = echo_dead_exits_.begin(); it != echo_dead_exits_.end();) {
+        if (now >= it->second)
+            it = echo_dead_exits_.erase(it);
+        else
+            ++it;
+    }
     // 改进 23：网段簿过期清理（origin 记录全空 => 传播撤回 + 重选最优）+ 撤回窗口清理
     {
         std::vector<std::pair<SubnetKey, NodeId>> sgone;
@@ -1285,6 +1292,12 @@ void Edge::handle_route_update(const Header& h, const uint8_t* payload, size_t l
             continue;
         }
         if (e.hops + 1 >= kMaxHops) continue;  // 跳数随传播 +1 后超限，不学
+        // 批次 6：ECHO 判死持有期内的 origin 不复活（墓碑过期则放行正常学习）
+        auto tomb = echo_dead_exits_.find(e.dest);
+        if (tomb != echo_dead_exits_.end()) {
+            if (now < tomb->second) continue;
+            echo_dead_exits_.erase(tomb);
+        }
         exit_cands_[e.dest].paths.update(h.src, e.hops + 1);
         poisoned_exits_.erase(e.dest);  // 重新学到有效宣告，停止撤回传播
     }
@@ -2020,6 +2033,9 @@ void Edge::send_echo_probes() {
         if (c.outstanding != 0 && ++c.fail_count >= kExitMaxFail) {
             log(LogLevel::Info, "exit candidate %s lost (probe timeout x%d)",
                 node_id_hex(it->first).c_str(), kExitMaxFail);
+            // 批次 6：判死即立防复活墓碑——否则邻居的周期通告在路由过期前会立刻把
+            // 死出口学回来，选择滞后检查又把本端粘回死出口整一轮探测周期
+            echo_dead_exits_[it->first] = now + kRouteExpire;
             it = exit_cands_.erase(it);
             continue;
         }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # M13 端到端测试：IPv6 underlay（改进 16 维度 A）——节点间 UDP 通道走 IPv6。
-# 拓扑：1 supernode + 2 edge，docker 双栈网络（--ipv6，v4 172.33.0.0/24 + v6 fd00:33::/64）。
+# 拓扑：1 supernode + 2 edge，纯 v6 --internal 网络（fd00:33::/64；批次 6 起改为
+#   v6-only——双栈网下 v4 候选同样可达，打洞锁定 v4/v6 是竞态，断言会偶发失败）。
 #   supernode 监听 [::]:9000（双栈），edge 用 v6 地址 --supernode [fd00:33::2]:9000 注册。
 # 验证：注册/打洞/数据面全走 v6 地址（SN 日志注册来源为 v6、edge 直连锁定 v6 候选地址），
 #       ping 通 v4 虚拟 IP 证明 v6 传输通道端到端工作；supernode 0 DATA 中继。
@@ -32,17 +33,20 @@ bash docker/prepare_rootfs.sh
 echo "== build image =="
 docker build -q -f docker/Dockerfile -t "$IMAGE" . >/dev/null || { echo "FAIL: image build"; exit 1; }
 
-echo "== create dual-stack network & containers =="
-docker network create --ipv6 --subnet 172.33.0.0/24 --subnet fd00:33::/64 "$NET" >/dev/null || { echo "FAIL: network create (docker 需支持 --ipv6)"; exit 1; }
+echo "== create v6-only internal network & containers =="
+# 纯 v6 + --internal（批次 6 改动）：原双栈网下 edge 的 v4 候选地址同样可达，
+# 打洞锁定 v4/v6 是竞态（曾锁定 172.33.0.12 使"直连锁定 v6 地址"断言偶发失败）；
+# v6-only 让候选地址只有 v6，锁定确定性；--internal 免宿主 v6 网桥污染（见 s6 注释）
+docker network create --internal --ipv6 --subnet fd00:33::/64 --gateway fd00:33::fe "$NET" >/dev/null || { echo "FAIL: network create (docker 需支持 --ipv6)"; exit 1; }
 # supernode 监听 [::]：双栈 socket，v4/v6 同端口可达
-docker run -d --name "$SN" --network "$NET" --ip 172.33.0.2 --ip6 fd00:33::2 \
+docker run -d --name "$SN" --network "$NET" --ip6 fd00:33::2 \
     "$IMAGE" supernode --listen '[::]:9000' --pool 10.0.0.0/24 --data-dir /data >/dev/null || { echo "FAIL: run sn"; exit 1; }
 sleep 1
 # edge 用 v6 地址注册（underlay 全程 IPv6）
-docker run -d --name "$E1" --network "$NET" --ip 172.33.0.11 --ip6 fd00:33::11 \
+docker run -d --name "$E1" --network "$NET" --ip6 fd00:33::11 \
     --cap-add NET_ADMIN --device /dev/net/tun \
     "$IMAGE" edge --supernode '[fd00:33::2]:9000' --tun pvpn0 --name edge1 --data-dir /data >/dev/null || { echo "FAIL: run edge1"; exit 1; }
-docker run -d --name "$E2" --network "$NET" --ip 172.33.0.12 --ip6 fd00:33::12 \
+docker run -d --name "$E2" --network "$NET" --ip6 fd00:33::12 \
     --cap-add NET_ADMIN --device /dev/net/tun \
     "$IMAGE" edge --supernode '[fd00:33::2]:9000' --tun pvpn0 --name edge2 --data-dir /data >/dev/null || { echo "FAIL: run edge2"; exit 1; }
 
