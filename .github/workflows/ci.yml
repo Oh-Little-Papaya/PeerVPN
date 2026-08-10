@@ -48,11 +48,18 @@ jobs:
       # 因此整个 run_tests.sh 都在 debian:bookworm 容器内跑（glibc 与测试镜像一致），
       # 通过挂载 docker.sock 操控宿主机 daemon 建兄弟容器（场景脚本不 bind-mount，
       # 仓库挂载到与宿主相同的路径，docker build 上下文路径因而对 daemon 有效）。
+      #
+      # 另一个坑（run #1 实锤）：runner 上 BuildKit 拉 debian:bookworm-slim 的 metadata
+      # 时报 x509: certificate signed by unknown authority（访问 auth.docker.io），
+      # 但经典 puller 拉镜像正常。故禁用 BuildKit（DOCKER_BUILDKIT=0）+ 预先用经典
+      # puller 拉好基础镜像——本地有镜像后经典构建器完全不访问 registry。
       - name: docker 场景全量（bookworm 容器内）
         run: |
+          docker pull debian:bookworm-slim
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -e DOCKER_BUILDKIT=0 \
             debian:bookworm bash -c '
               set -e
               apt-get update
