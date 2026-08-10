@@ -1,0 +1,22 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create network & containers ==
+== wait for e1 vip ==
+e1 vip=10.0.0.2
+== 断言：SN 绑定表已持久化 e1 的绑定 ==
+7d244d361f1d720db8eb30890c97ae44 10.0.0.2
+ok: bindings file contains 10.0.0.2
+== 停掉 e1（保留容器与身份），重启 supernode（内存清空、文件保留） ==
+[INFO] loaded 1 binding(s) from /data/bindings
+== 新节点 E2 注册：不得拿到 e1 已绑定的 10.0.0.2 ==
+e2 vip=10.0.0.3
+ok: e2 got 10.0.0.3 (e1's 10.0.0.2 still bound)
+== 重启 e1：WANT_IP + 持久化绑定，拿回同一 IP ==
+e1 vip after restart=10.0.0.2
+ok: e1 kept 10.0.0.2
+== 数据面恢复：e1 ping e2 ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+  ping attempt 3 failed, retrying...
+M12 TEST PASSED

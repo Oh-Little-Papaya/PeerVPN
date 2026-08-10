@@ -1,0 +1,37 @@
+== prepare rootfs (offline ping + libsodium) ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== sanity: edge1 与 edge2 的真实 IP 必须不可达（否则中继测试无意义）==
+ok: direct path unreachable
+== wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== ping 10.0.0.3 from edge1 (经 supernode 中继) ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+== ping 10.0.0.2 from edge2 (反方向) ==
+PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.
+64 bytes from 10.0.0.2: icmp_seq=1 ttl=64 time=0.262 ms
+64 bytes from 10.0.0.2: icmp_seq=2 ttl=64 time=0.466 ms
+64 bytes from 10.0.0.2: icmp_seq=3 ttl=64 time=0.407 ms
+
+--- 10.0.0.2 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2077ms
+rtt min/avg/max/mdev = 0.262/0.378/0.466/0.085 ms
+== check logs: 握手成功 + supernode 有转发记录 ==
+[INFO] session established with cb289629e5f5850a91b6386b4145187c (initiator, index=d397efbe)
+[INFO] session established with ab6e35c2908a3cb62f4f54f00e80358f (responder, index=d397efbe)
+supernode relayed DATA packets: 3
+[INFO] relay: type=0x10 ab6e35c2908a3cb62f4f54f00e80358f -> cb289629e5f5850a91b6386b4145187c (146 bytes, ttl=15) (+1 suppressed)
+[INFO] relay: type=0x10 cb289629e5f5850a91b6386b4145187c -> ab6e35c2908a3cb62f4f54f00e80358f (146 bytes, ttl=15) (+3 suppressed)
+[INFO] relay: type=0x10 cb289629e5f5850a91b6386b4145187c -> ab6e35c2908a3cb62f4f54f00e80358f (146 bytes, ttl=15) (+1 suppressed)
+== ping 10.0.0.3 from edge1 (确认中继链路稳定) ==
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.256 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.392 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.418 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2026ms
+rtt min/avg/max/mdev = 0.256/0.355/0.418/0.071 ms
+M3 TEST PASSED

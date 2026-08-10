@@ -1,0 +1,29 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== wait for exit selection on A ==
+selected exit: 5fca11fc56955de7d5d29816d84fe780 (pvpn-m7f-d)
+== ping inet via selected exit ==
+ok: ping works via pvpn-m7f-d
+== kill current exit (pvpn-m7f-d), expect failover < 30s ==
+recovered after 20s
+[INFO] exit node: 5fca11fc56955de7d5d29816d84fe780 (hops=2, rtt unknown)
+[INFO] exit candidate 5fca11fc56955de7d5d29816d84fe780 lost (probe timeout x3)
+[INFO] exit node: 6a93b30db2c071aee9465ed2cb2a8ef5 (hops=2)
+PING 203.0.113.1 (203.0.113.1) 56(84) bytes of data.
+64 bytes from 203.0.113.1: icmp_seq=1 ttl=63 time=0.297 ms
+64 bytes from 203.0.113.1: icmp_seq=2 ttl=63 time=0.419 ms
+64 bytes from 203.0.113.1: icmp_seq=3 ttl=63 time=0.416 ms
+
+--- 203.0.113.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2024ms
+rtt min/avg/max/mdev = 0.297/0.377/0.419/0.056 ms
+== overlay 内部通信不受影响（A ping B 虚拟 IP）==
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.268 ms
+
+--- 10.0.0.3 ping statistics ---
+2 packets transmitted, 1 received, 50% packet loss, time 1045ms
+rtt min/avg/max/mdev = 0.268/0.268/0.268/0.000 ms
+M7 FAILOVER TEST PASSED

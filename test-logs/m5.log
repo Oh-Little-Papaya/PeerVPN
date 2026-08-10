@@ -1,0 +1,33 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== sanity: A 与 C 的真实 IP 必须不可达（否则多跳测试无意义）==
+ok: A cannot reach C directly
+== wait for virtual IPs ==
+A vip=10.0.0.2  B vip=10.0.0.3  C vip=10.0.0.4
+== wait for route convergence (A 学到经 B 到 C 的路由，且 C 学到经 B 到 A 的路由) ==
+[INFO] route: f448d143671fc131ba222210306744b8 via 16e1dcbcd455baca14a2a8d9afc23d61 hops=2
+== ping 10.0.0.4 from A (经 B 多跳) ==
+  ping attempt 1 failed, retrying...
+PING 10.0.0.4 (10.0.0.4) 56(84) bytes of data.
+64 bytes from 10.0.0.4: icmp_seq=1 ttl=64 time=0.363 ms
+64 bytes from 10.0.0.4: icmp_seq=2 ttl=64 time=0.417 ms
+64 bytes from 10.0.0.4: icmp_seq=3 ttl=64 time=0.395 ms
+
+--- 10.0.0.4 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2062ms
+rtt min/avg/max/mdev = 0.363/0.391/0.417/0.022 ms
+== check logs: E2E 会话 + B 转发 + supernode 无 DATA 中继 ==
+[INFO] session established with f448d143671fc131ba222210306744b8 (initiator, index=cfaeb7d0)
+[INFO] session established with f813fbfc0f3cfc424dcad214fc9be847 (responder, index=cfaeb7d0)
+B forwarded DATA packets: 3
+[INFO] fwd: type=0x10 f813fbfc0f3cfc424dcad214fc9be847 -> f448d143671fc131ba222210306744b8 (146 bytes, via direct) (+1 suppressed)
+[INFO] fwd: type=0x10 f813fbfc0f3cfc424dcad214fc9be847 -> f448d143671fc131ba222210306744b8 (146 bytes, via direct) (+3 suppressed)
+[INFO] fwd: type=0x10 f813fbfc0f3cfc424dcad214fc9be847 -> f448d143671fc131ba222210306744b8 (146 bytes, via direct) (+1 suppressed)
+ok: supernode relayed 0 DATA packets (multihop confirmed)
+== 改进 8：杀掉 B，A/C 上到对端的路由应快速清除（触发更新 + 毒化传播，远小于 60s 过期）==
+ok: routes removed on A and C 15s after killing B (<60s expiry)
+[INFO] route to f448d143671fc131ba222210306744b8 removed (next hop 16e1dcbcd455baca14a2a8d9afc23d61 unreachable)
+[INFO] route to f813fbfc0f3cfc424dcad214fc9be847 removed (next hop 16e1dcbcd455baca14a2a8d9afc23d61 unreachable)
+M5 TEST PASSED

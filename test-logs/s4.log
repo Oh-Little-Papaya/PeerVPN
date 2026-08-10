@@ -1,0 +1,30 @@
+== prepare rootfs (offline ping + iptables + libsodium) ==
+rootfs prepared: 140 files
+== build image ==
+== create networks ==
+== create gateways ==
+== wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== discover observed ports ==
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+cat: /proc/net/nf_conntrack: No such file or directory
+edge1 observed at 172.41.0.1:  edge2 observed at 172.41.0.3:
+FAIL: cannot discover observed ports on gateways

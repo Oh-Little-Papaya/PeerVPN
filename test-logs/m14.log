@@ -1,0 +1,44 @@
+== prepare rootfs (offline ping/ip6tables) ==
+rootfs prepared: 140 files
+== build image ==
+== create dual-stack network & containers ==
+== wait for virtual IPs (v4 + v6) ==
+edge1 vip=10.0.0.2 vip6=fd00:14::a00:2
+edge2 vip=10.0.0.3 vip6=fd00:14::a00:3
+== 断言 v6 虚拟地址是派生结果（fd00:14:: | v4 vip 低 32 位）==
+expected: edge1 fd00:14::a00:2  edge2 fd00:14::a00:3
+ok: vip6 derived from v4 vip
+== ping6 fd00:14::a00:3 from edge1（v6 overlay 数据面）==
+  ping6 attempt 1 failed, retrying...
+PING fd00:14::a00:3(fd00:14::a00:3) 56 data bytes
+64 bytes from fd00:14::a00:3: icmp_seq=1 ttl=64 time=0.216 ms
+64 bytes from fd00:14::a00:3: icmp_seq=2 ttl=64 time=0.271 ms
+64 bytes from fd00:14::a00:3: icmp_seq=3 ttl=64 time=0.271 ms
+
+--- fd00:14::a00:3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2062ms
+rtt min/avg/max/mdev = 0.216/0.252/0.271/0.025 ms
+ok: v6 overlay ping6 works (over v4 underlay)
+== v4 overlay 回归（同场景 v4 ping 不受影响）==
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.204 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.280 ms
+
+--- 10.0.0.3 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1035ms
+rtt min/avg/max/mdev = 0.204/0.242/0.280/0.038 ms
+== v6 出口：edge1 ping6 edge2 的 eth0 v6 地址（池外目的经出口出访）==
+[INFO] exit node enabled: ip_forward=1, MASQUERADE src 10.0.0.0/24
+[INFO] exit node v6 enabled: forwarding=1, NAT66 src fd00:14::/64
+PING fd00:34::13(fd00:34::13) 56 data bytes
+64 bytes from fd00:34::13: icmp_seq=1 ttl=64 time=0.283 ms
+64 bytes from fd00:34::13: icmp_seq=2 ttl=64 time=0.272 ms
+64 bytes from fd00:34::13: icmp_seq=3 ttl=64 time=0.264 ms
+
+--- fd00:34::13 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2036ms
+rtt min/avg/max/mdev = 0.264/0.273/0.283/0.007 ms
+== 断言出口节点有 v6 出访转发记录 ==
+[INFO] exit: forward6 [fd00:14::a00:2] -> [fd00:34::13] via kernel NAT66
+ok: v6 traffic exited via exit node
+M14 TEST PASSED

@@ -1,0 +1,41 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers (pool 10.99.0.0/16) ==
+== wait for virtual IPs ==
+e1 tun=10.99.0.2/16  e2 tun=10.99.0.3/16
+== 断言：TUN 地址在下发网段内且前缀为 /16（非写死 /24） ==
+ok: TUN addrs use pool 10.99.0.0/16
+== m1 式 overlay 直连：e1 ping e2 虚拟 IP ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+PING 10.99.0.3 (10.99.0.3) 56(84) bytes of data.
+64 bytes from 10.99.0.3: icmp_seq=1 ttl=64 time=0.191 ms
+64 bytes from 10.99.0.3: icmp_seq=2 ttl=64 time=0.249 ms
+
+--- 10.99.0.3 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1035ms
+rtt min/avg/max/mdev = 0.191/0.220/0.249/0.029 ms
+== 断言：e1 策略路由 ip rule 网段为 10.99.0.0/16 ==
+0:	from all lookup local
+100:	from all fwmark 0x70 lookup main
+200:	not from all to 10.99.0.0/16 lookup 100
+32766:	from all lookup main
+32767:	from all lookup default
+ok: ip rule not to 10.99.0.0/16
+== 断言：e2 MASQUERADE 源网段为 10.99.0.0/16 ==
+-P POSTROUTING ACCEPT
+-A POSTROUTING -d 127.0.0.11/32 -j DOCKER_POSTROUTING
+-A POSTROUTING -s 10.99.0.0/16 -j MASQUERADE
+ok: MASQUERADE src 10.99.0.0/16
+== wait for exit selection on e1 ==
+== ping 203.0.113.1 from e1（经 e2 出口出访） ==
+PING 203.0.113.1 (203.0.113.1) 56(84) bytes of data.
+64 bytes from 203.0.113.1: icmp_seq=1 ttl=63 time=0.208 ms
+64 bytes from 203.0.113.1: icmp_seq=2 ttl=63 time=0.234 ms
+64 bytes from 203.0.113.1: icmp_seq=3 ttl=63 time=0.270 ms
+
+--- 203.0.113.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2042ms
+rtt min/avg/max/mdev = 0.208/0.237/0.270/0.025 ms
+M11 TEST PASSED

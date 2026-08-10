@@ -1,0 +1,53 @@
+== prepare rootfs (offline ping + iptables + libsodium) ==
+rootfs prepared: 140 files
+== build image ==
+##### scenario A: NAT hole punching should succeed #####
+== scenario a: create networks ==
+== scenario a: wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== scenario a: ping 10.0.0.3 from edge1 ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.284 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.265 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.297 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2071ms
+rtt min/avg/max/mdev = 0.265/0.282/0.297/0.013 ms
+== scenario A: check path is direct ==
+[INFO] path to 7765677508429161aabdbede894e9c11: direct (172.31.0.3:42142)
+[INFO] path to 45fc61c2510b4ea666fbc032a51ff0ed: direct (172.31.0.1:42109)
+ok: supernode relayed 0 DATA packets (direct confirmed)
+##### scenario B: punch blocked, should fall back to relay #####
+== scenario b: create networks ==
+== scenario b: wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== scenario b: ping 10.0.0.3 from edge1 ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+  ping attempt 3 failed, retrying...
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.341 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.446 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.436 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2035ms
+rtt min/avg/max/mdev = 0.341/0.407/0.446/0.047 ms
+== scenario B: check path is relayed ==
+[INFO] path to 38cc587cf8e53734881476f6f066c327: relayed (punch timeout)
+supernode relayed DATA packets: 3
+== scenario B: 解除阻断，验证 Relayed -> Direct 自动切回 ==
+[INFO] path to 38cc587cf8e53734881476f6f066c327: direct (172.33.0.3:45459)
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.235 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.267 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.262 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2086ms
+rtt min/avg/max/mdev = 0.235/0.254/0.267/0.014 ms
+ok: switched back to direct, no new relayed DATA
+M4 TEST PASSED

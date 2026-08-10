@@ -1,0 +1,27 @@
+== prepare rootfs (offline ping) ==
+rootfs prepared: 140 files
+== build image ==
+== create v6-only internal network & containers ==
+== wait for virtual IPs（经 v6 通道注册分配）==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== 断言注册走的是 v6 通道（SN 观察到的来源地址为 v6）==
+[INFO] register: node=d112fce1340bf50f1c366bd6fb5ed801 vip=10.0.0.2 addr=[fd00:33::11]:39430 candidates=2 (peers=1)
+[INFO] register: node=6e5c93269e69fbf8ab02a6f0add80ad6 vip=10.0.0.3 addr=[fd00:33::12]:46925 candidates=2 (peers=2)
+ok: both edges registered over IPv6
+== ping 10.0.0.3 from edge1（v4 虚拟 IP 经 v6 underlay 传输）==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.228 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.245 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.302 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2087ms
+rtt min/avg/max/mdev = 0.228/0.258/0.302/0.031 ms
+== 断言直连锁定的是 v6 候选地址（v6 打洞/直连）==
+[INFO] path to 6e5c93269e69fbf8ab02a6f0add80ad6: direct ([fd00:33::12]:46925)
+ok: direct path to edge2 via IPv6 address
+== 断言 supernode 0 DATA 中继（v6 直连，无中继兜底）==
+ok: supernode relayed 0 DATA packets
+M13 TEST PASSED

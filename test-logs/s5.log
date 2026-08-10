@@ -1,0 +1,44 @@
+== prepare rootfs (offline ping/ip6tables) ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== wait for virtual IPs (v4 + v6) ==
+A vip=10.0.0.2 vip6=fd00:14::a00:2
+C vip=10.0.0.3 vip6=fd00:14::a00:3
+== sanity: A 在 underlay/internet 上都够不到 I（无 v6 外网路由，唯一通道是隧道）==
+ok: A has no v6 route to I except via tunnel
+== 断言 A 的 v6 策略路由就位（not to fd00:14::/64 -> 表 100，表 100 默认 dev pvpn0）==
+0:	from all lookup local
+100:	from all fwmark 0x70 lookup main
+200:	not from all to fd00:14::/64 lookup 100
+32766:	from all lookup main
+default dev pvpn0 metric 1024 pref medium
+ok: v6 policy routing ready on A
+== 断言 C 的 NAT66 已配置（日志 + ip6tables 规则存在）==
+-P POSTROUTING ACCEPT
+-A POSTROUTING -s fd00:14::/64 -j MASQUERADE
+ok: NAT66 configured on C
+== 等 A 选定出口节点 ==
+[INFO] exit node: 74a28d780c2d378b49c8ba14af29c0de (hops=1, rtt unknown)
+== A ping6 I（fd00:66::99，经 overlay + NAT66 出访的完整路径）==
+PING fd00:66::99(fd00:66::99) 56 data bytes
+64 bytes from fd00:66::99: icmp_seq=1 ttl=63 time=0.235 ms
+64 bytes from fd00:66::99: icmp_seq=2 ttl=63 time=0.268 ms
+64 bytes from fd00:66::99: icmp_seq=3 ttl=63 time=0.279 ms
+
+--- fd00:66::99 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2059ms
+rtt min/avg/max/mdev = 0.235/0.260/0.279/0.018 ms
+ok: ping6 to third-party host via exit works
+== 断言 C 有 v6 出访转发记录 ==
+[INFO] exit: forward6 [fd00:14::a00:2] -> [fd00:66::99] via kernel NAT66
+== 断言 C 的 NAT66 MASQUERADE 规则真实命中（包计数 > 0）==
+Chain POSTROUTING (policy ACCEPT 0 packets, 0 bytes)
+    pkts      bytes target     prot opt in     out     source               destination         
+       2      208 MASQUERADE  0    --  *      *       fd00:14::/64         ::/0                
+MASQUERADE rule hit count: 2
+ok: NAT66 rule matched 2 packet(s)
+== I 侧旁证：邻居表出现 C 的 eth1 地址（I 看到的来源是 NAT66 后的 C，而非 A 的虚拟 v6）==
+fd00:66::2 dev eth0 lladdr 1a:37:12:2b:ee:84 DELAY 
+ok: I only saw NAT66-masqueraded source (C's eth1)
+S5 TEST PASSED

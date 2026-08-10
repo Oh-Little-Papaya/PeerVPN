@@ -1,0 +1,31 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== sanity: A 与 D 的真实 IP 必须不可达（否则多跳测试无意义）==
+ok: A cannot reach D directly
+== wait for virtual IPs ==
+A vip=10.0.0.2  D vip=10.0.0.5
+== wait for route convergence (A 学到经 B/C 到 D 的三跳路由，D 学到回程路由) ==
+[INFO] route: 72c2e37a5d8609c4eece8624b3c035eb via 215665d947587d074394e0a3f7ccc23d hops=2
+[INFO] route: d799f4947ceafacd254250d23fcb9523 via 215665d947587d074394e0a3f7ccc23d hops=3
+== ping 10.0.0.5 from A (经 B、C 三跳) ==
+  ping attempt 1 failed, retrying...
+PING 10.0.0.5 (10.0.0.5) 56(84) bytes of data.
+64 bytes from 10.0.0.5: icmp_seq=1 ttl=64 time=0.323 ms
+64 bytes from 10.0.0.5: icmp_seq=2 ttl=64 time=0.530 ms
+64 bytes from 10.0.0.5: icmp_seq=3 ttl=64 time=0.523 ms
+
+--- 10.0.0.5 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2033ms
+rtt min/avg/max/mdev = 0.323/0.458/0.530/0.095 ms
+== check logs: B/C 转发 + supernode 无 DATA 中继 ==
+B forwarded DATA packets: 3 ; C forwarded DATA packets: 3
+ok: supernode relayed 0 DATA packets (3-hop multihop confirmed)
+== 批次 9：杀掉 C，A/B 上到 D 的路由与 D 上到 A/B 的路由应在 25s 内全部清除 ==
+convergence: routes removed on A, B and D 15s after killing C
+[INFO] route: d799f4947ceafacd254250d23fcb9523 via 215665d947587d074394e0a3f7ccc23d unreachable (poisoned), removed
+[INFO] route to d799f4947ceafacd254250d23fcb9523 removed (next hop 72c2e37a5d8609c4eece8624b3c035eb unreachable)
+[INFO] route to cb93ad9d5108a76c01cc647156bb237f removed (next hop 72c2e37a5d8609c4eece8624b3c035eb unreachable)
+ok: convergence 15s <= 25s threshold
+S7 TEST PASSED

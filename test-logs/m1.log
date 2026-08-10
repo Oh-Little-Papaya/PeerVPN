@@ -1,0 +1,23 @@
+== prepare rootfs (offline ping) ==
+rootfs prepared: 140 files
+== build image ==
+== create network & containers ==
+== wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== ping 10.0.0.3 from edge1 ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.198 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.257 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.284 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2035ms
+rtt min/avg/max/mdev = 0.198/0.246/0.284/0.035 ms
+== 改进 6：同网段直连应走局域网候选地址（日志可见） ==
+ok: direct path to edge2 via LAN address 172.30.0.4
+== restart edge1：身份密钥持久化 + WANT_IP，vip 应保持不变 ==
+ok: vip kept after restart (10.0.0.2)
+  ping after restart attempt 1 failed, retrying...
+M1 TEST PASSED

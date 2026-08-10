@@ -1,0 +1,44 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== wait for virtual IPs ==
+A vip=10.0.0.2  B vip=10.0.0.3  R vip=10.0.0.4
+== sanity: A 与 R 的真实 IP 必须不可达（否则多跳子网路由测试无意义）==
+ok: A cannot reach R directly
+== R 侧：子网路由启用 + SNAT 规则 ==
+[INFO] subnet router enabled: ip_forward=1, advertising 192.168.50.0/24 (snat)
+-A POSTROUTING -s 10.0.0.0/24 -d 192.168.50.0/24 -j MASQUERADE
+== wait for subnet route on A（经 B 多跳学到 R 的宣告）==
+[INFO] subnet route 192.168.50.0/24 via 03ac8f6319321fcc057b166299cd3987 hops=2 (from 8acbe6bc63260cbdc0489d0c41cb9943)
+[INFO] subnet route 192.168.50.0/24 via 03ac8f6319321fcc057b166299cd3987 (hops=2), installed on pvpn0
+192.168.50.0/24 dev pvpn0 scope link 
+== negative control: ping 网段内不存在的主机 192.168.50.99 必须失败 ==
+ok: 192.168.50.99 unreachable (route exists but no host)
+== ping 192.168.50.10 from A（经 B 多跳到 R，由 R 转发进内网）==
+PING 192.168.50.10 (192.168.50.10) 56(84) bytes of data.
+64 bytes from 192.168.50.10: icmp_seq=1 ttl=63 time=0.298 ms
+64 bytes from 192.168.50.10: icmp_seq=2 ttl=63 time=0.389 ms
+64 bytes from 192.168.50.10: icmp_seq=3 ttl=63 time=0.459 ms
+
+--- 192.168.50.10 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2051ms
+rtt min/avg/max/mdev = 0.298/0.382/0.459/0.065 ms
+== check logs: B 多跳转发 + R 子网转发 + supernode 无 DATA 中继 ==
+B forwarded DATA packets: 4
+[INFO] route: forward 10.0.0.2 -> 192.168.50.99 via kernel (subnet)
+[INFO] route: forward 10.0.0.2 -> 192.168.50.10 via kernel (subnet)
+ok: supernode relayed 0 DATA packets (multihop subnet route confirmed)
+== VPN 内部通信不受影响（A ping R 虚拟 IP）==
+PING 10.0.0.4 (10.0.0.4) 56(84) bytes of data.
+64 bytes from 10.0.0.4: icmp_seq=1 ttl=64 time=0.413 ms
+64 bytes from 10.0.0.4: icmp_seq=2 ttl=64 time=0.413 ms
+
+--- 10.0.0.4 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1030ms
+rtt min/avg/max/mdev = 0.413/0.413/0.413/0.000 ms
+== 杀掉 R：A 的网段路由应撤销（R 失联 -> 路由毒化传播 -> origin 不可达，远小于 60s 簿过期）==
+[INFO] subnet route 192.168.50.0/24 via 03ac8f6319321fcc057b166299cd3987 withdrawn (by 8acbe6bc63260cbdc0489d0c41cb9943), removed
+[INFO] subnet route 192.168.50.0/24 lost (all origins withdrawn)
+ok: subnet route withdrawn on A 16s after killing R
+S2 TEST PASSED

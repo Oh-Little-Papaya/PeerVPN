@@ -1,0 +1,31 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create network & supernode ==
+== wait for B virtual IP ==
+B vip=10.0.0.2
+== 准备 A 的配置文件（[acl] 白名单：只允许 B；缺省 default deny）==
+== run A（带 ACL）与 C（无 ACL）==
+== wait for A/C virtual IPs ==
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+Error response from daemon: container 66ae7dcdb46aec3320b726c7a19233768b4d67f910c1ca128cd3bbcdd6740fe4 is not running
+A vip=  C vip=10.0.0.3
+FAIL: virtual IP not assigned

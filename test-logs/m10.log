@@ -1,0 +1,26 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== phase 1: wait for probe ok on C and exit selection on A ==
+[INFO] exit probe 203.0.113.1 ok, advertising exit capability
+[INFO] exit node: f1f08ebde522ccc0df0c231220b94a42 (hops=2, rtt unknown)
+== phase 1: ping inet via C ==
+ok: ping works via C
+== phase 2: cut C's internet (network disconnect), expect withdrawal ==
+[WARN] exit probe 203.0.113.1 failed (1/2)
+[WARN] exit probe 203.0.113.1 failed (2/2)
+[WARN] exit probe failed x2, withdrawing exit advertisement
+ok: A sees exit withdrawn (elapsed since disconnect <= 120s)
+ok: ping fails without exit
+== phase 3: restore C's internet, expect re-advertisement ==
+ok: A re-selected exit
+PING 203.0.113.1 (203.0.113.1) 56(84) bytes of data.
+64 bytes from 203.0.113.1: icmp_seq=1 ttl=63 time=0.349 ms
+64 bytes from 203.0.113.1: icmp_seq=2 ttl=63 time=0.390 ms
+64 bytes from 203.0.113.1: icmp_seq=3 ttl=63 time=0.449 ms
+
+--- 203.0.113.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2049ms
+rtt min/avg/max/mdev = 0.349/0.396/0.449/0.041 ms
+M10 TEST PASSED

@@ -1,0 +1,61 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== 改进 19：准备 edge1 的配置文件（含错误 name，验证 CLI 覆盖） ==
+== create network & containers ==
+== wait for virtual IPs ==
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+Error response from daemon: container cca38e95a4ec26248b57ea5880c9f3d4ddc1f47de9c83266bbb4bd7d4d1c1b64 is not running
+edge1 vip=  edge2 vip=10.0.0.2  edge3 vip=10.0.0.3
+FAIL: virtual IP not assigned
+--- sn logs ---
+[INFO] generated new identity key, saved to /data/identity.key
+[INFO] supernode listening on 0.0.0.0:9000, node_id=3961e78d97a6b50481b1cb6643229e30, pool 10.0.0.0/24 (self vip 10.0.0.1)
+[INFO] status socket: /data/peervpn.sock
+[INFO] register: node=9dfac2d51064440810a9455e1ae6aabc vip=10.0.0.2 addr=172.32.0.12:41475 candidates=1 (peers=1)
+[INFO] register: node=9a30d04722eba9ce2ed40f64f464705c vip=10.0.0.3 addr=172.32.0.13:53147 candidates=1 (peers=2)
+--- edge1 logs ---
+  peervpn supernode --show-fingerprint [--data-dir /var/lib/peervpn]   打印 supernode 公钥指纹（64hex）后退出
+  peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
+               [--sn-fingerprint <ip:port>=<hex64> ...] [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>]
+               [--route <cidr> ... [--no-route-snat]] [--no-symmetric-spray] [--psk <hex64>]
+  peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
+
+通用选项：--config <file>（配置文件，命令行同名项覆盖之；访问控制见配置文件 [acl] 节，README 有示例）、--status-socket <path>（"off" 关闭）
+
+--- edge2 logs ---
+[WARN] no exit node for 172.32.0.13, dropped
+[INFO] learned peer 9a30d04722eba9ce2ed40f64f464705c vip=10.0.0.3 addr=172.32.0.13:53147 candidates=1
+[INFO] punching peer 9a30d04722eba9ce2ed40f64f464705c at 172.32.0.13:53147 (+0 candidate(s))
+[INFO] path to 9a30d04722eba9ce2ed40f64f464705c: direct (172.32.0.13:53147)
+[INFO] exit node: 9a30d04722eba9ce2ed40f64f464705c (hops=1, rtt unknown)
+[INFO] handshake initiated with 9a30d04722eba9ce2ed40f64f464705c
+[INFO] route update to 9a30d04722eba9ce2ed40f64f464705c: 0 entries, 0 exits
+[INFO] session established with 9a30d04722eba9ce2ed40f64f464705c (initiator, index=2c6aef1d)
+--- edge3 logs ---
+[INFO] spray: peer 9dfac2d51064440810a9455e1ae6aabc round 11/15, 64 ports near 172.32.0.12:41475:41475
+[INFO] spray: peer 9dfac2d51064440810a9455e1ae6aabc round 12/15, 64 ports near 172.32.0.12:41475:41475
+[INFO] spray: peer 9dfac2d51064440810a9455e1ae6aabc round 13/15, 64 ports near 172.32.0.12:41475:41475
+[INFO] spray: peer 9dfac2d51064440810a9455e1ae6aabc round 14/15, 64 ports near 172.32.0.12:41475:41475
+[INFO] spray: peer 9dfac2d51064440810a9455e1ae6aabc round 15/15, 64 ports near 172.32.0.12:41475:41475
+[INFO] path to 9dfac2d51064440810a9455e1ae6aabc: direct (172.32.0.12:41475)
+[INFO] route update to 9dfac2d51064440810a9455e1ae6aabc: 0 entries, 1 exits
+[INFO] session established with 9dfac2d51064440810a9455e1ae6aabc (responder, index=2c6aef1d)

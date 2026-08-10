@@ -1,0 +1,41 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create network & containers ==
+== wait for virtual IPs ==
+e1 vip=10.0.0.130  e2 vip=10.0.0.131
+ok: e2 vip from SN2 pool
+== 双 SN 下 e1 ping e2 ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+  ping attempt 3 failed, retrying...
+PING 10.0.0.131 (10.0.0.131) 56(84) bytes of data.
+64 bytes from 10.0.0.131: icmp_seq=1 ttl=64 time=0.228 ms
+64 bytes from 10.0.0.131: icmp_seq=2 ttl=64 time=0.235 ms
+
+--- 10.0.0.131 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1024ms
+rtt min/avg/max/mdev = 0.228/0.231/0.235/0.003 ms
+== 杀掉 SN1 ==
+== 既有通信不受影响（e1 <-> e2 直连会话不依赖 SN）==
+PING 10.0.0.131 (10.0.0.131) 56(84) bytes of data.
+64 bytes from 10.0.0.131: icmp_seq=1 ttl=64 time=0.243 ms
+64 bytes from 10.0.0.131: icmp_seq=2 ttl=64 time=0.238 ms
+
+--- 10.0.0.131 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1020ms
+rtt min/avg/max/mdev = 0.238/0.240/0.243/0.002 ms
+== 新节点 E3 经 SN2 分配+发现（SN1 已死）==
+e3 vip=10.0.0.132
+== e3 ping e1（经 SN2 发现）==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+  ping attempt 3 failed, retrying...
+PING 10.0.0.130 (10.0.0.130) 56(84) bytes of data.
+64 bytes from 10.0.0.130: icmp_seq=1 ttl=64 time=0.196 ms
+64 bytes from 10.0.0.130: icmp_seq=2 ttl=64 time=0.260 ms
+
+--- 10.0.0.130 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1049ms
+rtt min/avg/max/mdev = 0.196/0.228/0.260/0.032 ms
+M7 MULTISN TEST PASSED

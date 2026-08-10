@@ -1,0 +1,32 @@
+== prepare rootfs (offline ping + libsodium) ==
+rootfs prepared: 140 files
+== build image ==
+== create network & containers ==
+== wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== ping 10.0.0.3 from edge1 (触发握手 + 加密 DATA) ==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+== ping 10.0.0.2 from edge2 (反方向，复用已建会话) ==
+PING 10.0.0.2 (10.0.0.2) 56(84) bytes of data.
+64 bytes from 10.0.0.2: icmp_seq=1 ttl=64 time=0.301 ms
+64 bytes from 10.0.0.2: icmp_seq=2 ttl=64 time=0.265 ms
+64 bytes from 10.0.0.2: icmp_seq=3 ttl=64 time=0.274 ms
+
+--- 10.0.0.2 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2040ms
+rtt min/avg/max/mdev = 0.265/0.280/0.301/0.015 ms
+== check handshake logs ==
+[INFO] session established with e5fd17843beb647fe926e1d03e9893d4 (initiator, index=678fa28e)
+[INFO] session established with 9b3f2a7f6b3f030548abab2271d71317 (responder, index=678fa28e)
+ok: no relayed DATA on direct path
+== ping 10.0.0.3 from edge1 (确认加密链路稳定) ==
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.191 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.248 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.252 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2037ms
+rtt min/avg/max/mdev = 0.191/0.230/0.252/0.027 ms
+M2 TEST PASSED

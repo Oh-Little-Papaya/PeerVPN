@@ -1,0 +1,110 @@
+-- The CXX compiler identification is GNU 12.2.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- libsodium: include=/usr/include lib=/usr/lib/x86_64-linux-gnu/libsodium.so.23
+-- Configuring done
+-- Generating done
+-- Build files have been written to: /home/runner/work/PeerVPN/PeerVPN/build
+[  1%] Building CXX object CMakeFiles/peervpn.dir/src/main.cpp.o
+[  3%] Building CXX object CMakeFiles/peervpn.dir/src/config.cpp.o
+[  4%] Building CXX object CMakeFiles/peervpn.dir/src/configfile.cpp.o
+[  6%] Building CXX object CMakeFiles/peervpn.dir/src/acl.cpp.o
+[  7%] Building CXX object CMakeFiles/peervpn.dir/src/status.cpp.o
+[  9%] Building CXX object CMakeFiles/peervpn.dir/src/tun.cpp.o
+[ 10%] Building CXX object CMakeFiles/peervpn.dir/src/transport.cpp.o
+[ 12%] Building CXX object CMakeFiles/peervpn.dir/src/proto.cpp.o
+[ 14%] Building CXX object CMakeFiles/peervpn.dir/src/crypto.cpp.o
+[ 15%] Building CXX object CMakeFiles/peervpn.dir/src/supernode.cpp.o
+[ 17%] Building CXX object CMakeFiles/peervpn.dir/src/edge.cpp.o
+[ 18%] Building CXX object CMakeFiles/peervpn.dir/src/peer.cpp.o
+[ 20%] Building CXX object CMakeFiles/peervpn.dir/src/routing.cpp.o
+[ 21%] Building CXX object CMakeFiles/peervpn.dir/src/binding.cpp.o
+[ 23%] Linking CXX executable peervpn
+[ 23%] Built target peervpn
+[ 25%] Building CXX object CMakeFiles/test_proto.dir/tests/test_proto.cpp.o
+[ 26%] Building CXX object CMakeFiles/test_proto.dir/src/proto.cpp.o
+[ 28%] Linking CXX executable test_proto
+[ 28%] Built target test_proto
+[ 29%] Building CXX object CMakeFiles/test_crypto.dir/tests/test_crypto.cpp.o
+[ 31%] Building CXX object CMakeFiles/test_crypto.dir/src/crypto.cpp.o
+[ 32%] Building CXX object CMakeFiles/test_crypto.dir/src/proto.cpp.o
+[ 34%] Linking CXX executable test_crypto
+[ 34%] Built target test_crypto
+[ 35%] Building CXX object CMakeFiles/test_routing.dir/tests/test_routing.cpp.o
+[ 37%] Building CXX object CMakeFiles/test_routing.dir/src/routing.cpp.o
+[ 39%] Building CXX object CMakeFiles/test_routing.dir/src/crypto.cpp.o
+[ 40%] Building CXX object CMakeFiles/test_routing.dir/src/proto.cpp.o
+[ 42%] Linking CXX executable test_routing
+[ 42%] Built target test_routing
+[ 43%] Building CXX object CMakeFiles/test_ctrlsec.dir/tests/test_ctrlsec.cpp.o
+[ 45%] Building CXX object CMakeFiles/test_ctrlsec.dir/src/crypto.cpp.o
+[ 46%] Building CXX object CMakeFiles/test_ctrlsec.dir/src/proto.cpp.o
+[ 48%] Building CXX object CMakeFiles/test_ctrlsec.dir/src/peer.cpp.o
+[ 50%] Building CXX object CMakeFiles/test_ctrlsec.dir/src/transport.cpp.o
+[ 51%] Linking CXX executable test_ctrlsec
+[ 51%] Built target test_ctrlsec
+[ 53%] Building CXX object CMakeFiles/test_peer.dir/tests/test_peer.cpp.o
+[ 54%] Building CXX object CMakeFiles/test_peer.dir/src/peer.cpp.o
+[ 56%] Building CXX object CMakeFiles/test_peer.dir/src/proto.cpp.o
+[ 57%] Building CXX object CMakeFiles/test_peer.dir/src/transport.cpp.o
+[ 59%] Linking CXX executable test_peer
+[ 59%] Built target test_peer
+[ 60%] Building CXX object CMakeFiles/test_edge.dir/tests/test_edge.cpp.o
+[ 62%] Building CXX object CMakeFiles/test_edge.dir/src/peer.cpp.o
+[ 64%] Building CXX object CMakeFiles/test_edge.dir/src/routing.cpp.o
+[ 65%] Building CXX object CMakeFiles/test_edge.dir/src/proto.cpp.o
+[ 67%] Building CXX object CMakeFiles/test_edge.dir/src/transport.cpp.o
+[ 68%] Linking CXX executable test_edge
+[ 68%] Built target test_edge
+[ 70%] Building CXX object CMakeFiles/test_binding.dir/tests/test_binding.cpp.o
+[ 71%] Building CXX object CMakeFiles/test_binding.dir/src/binding.cpp.o
+[ 73%] Building CXX object CMakeFiles/test_binding.dir/src/proto.cpp.o
+[ 75%] Linking CXX executable test_binding
+[ 75%] Built target test_binding
+[ 76%] Building CXX object CMakeFiles/test_config.dir/tests/test_config.cpp.o
+[ 78%] Building CXX object CMakeFiles/test_config.dir/src/config.cpp.o
+[ 79%] Building CXX object CMakeFiles/test_config.dir/src/configfile.cpp.o
+[ 81%] Building CXX object CMakeFiles/test_config.dir/src/acl.cpp.o
+[ 82%] Linking CXX executable test_config
+[ 82%] Built target test_config
+[ 84%] Building CXX object CMakeFiles/test_acl.dir/tests/test_acl.cpp.o
+[ 85%] Building CXX object CMakeFiles/test_acl.dir/src/acl.cpp.o
+[ 87%] Linking CXX executable test_acl
+[ 87%] Built target test_acl
+[ 89%] Building CXX object CMakeFiles/bench_mmsg.dir/tests/bench_mmsg.cpp.o
+[ 90%] Building CXX object CMakeFiles/bench_mmsg.dir/src/transport.cpp.o
+[ 92%] Linking CXX executable bench_mmsg
+[ 92%] Built target bench_mmsg
+[ 93%] Building CXX object CMakeFiles/bench_data.dir/tests/bench_data.cpp.o
+[ 95%] Building CXX object CMakeFiles/bench_data.dir/src/crypto.cpp.o
+[ 96%] Building CXX object CMakeFiles/bench_data.dir/src/proto.cpp.o
+[ 98%] Building CXX object CMakeFiles/bench_data.dir/src/transport.cpp.o
+[100%] Linking CXX executable bench_data
+[100%] Built target bench_data
+Internal ctest changing into directory: /home/runner/work/PeerVPN/PeerVPN/build
+Test project /home/runner/work/PeerVPN/PeerVPN/build
+    Start 1: proto
+1/9 Test #1: proto ............................   Passed    0.00 sec
+    Start 2: crypto
+2/9 Test #2: crypto ...........................   Passed    0.01 sec
+    Start 3: routing
+3/9 Test #3: routing ..........................   Passed    0.08 sec
+    Start 4: ctrlsec
+4/9 Test #4: ctrlsec ..........................   Passed    0.01 sec
+    Start 5: peer
+5/9 Test #5: peer .............................   Passed    0.00 sec
+    Start 6: binding
+6/9 Test #6: binding ..........................   Passed    0.00 sec
+    Start 7: edge
+7/9 Test #7: edge .............................   Passed    0.00 sec
+    Start 8: config
+8/9 Test #8: config ...........................   Passed    0.00 sec
+    Start 9: acl
+9/9 Test #9: acl ..............................   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 9
+
+Total Test time (real) =   0.11 sec

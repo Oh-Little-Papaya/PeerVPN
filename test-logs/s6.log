@@ -1,0 +1,32 @@
+== prepare rootfs (offline ping/ip6tables) ==
+rootfs prepared: 140 files
+== build image ==
+== create v6-only internal networks（对宿主隔离，无宿主 MASQUERADE/默认路由）==
+== create NAT66 gateways ==
+== create supernode & edges ==
+== sanity: e1 与 e2 的真实 v6 地址必须互不可达（否则打洞测试无意义）==
+ok: direct path unreachable
+== wait for virtual IPs（经 NAT66 v6 通道注册分配）==
+e1 vip=10.0.0.2  e2 vip=10.0.0.3
+== 断言注册经 NAT66（SN 观察到的来源为两个网关的公网 v6 地址）==
+[INFO] register: node=c20b0074d1f487f7b10df4f5905403a7 vip=10.0.0.2 addr=[fd00:ab::1]:55133 candidates=3 (peers=1)
+[INFO] register: node=6160f3488bc1fb25a93994f73e3da200 vip=10.0.0.3 addr=[fd00:ab::3]:57858 candidates=3 (peers=2)
+ok: both edges registered through NAT66
+== ping 10.0.0.3 from e1（v4 overlay over NAT66 v6 underlay）==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.240 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.301 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.314 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2044ms
+rtt min/avg/max/mdev = 0.240/0.285/0.314/0.032 ms
+== 断言直连锁定的是 NAT66 映射地址（fd00:ab::x，而非不可达的 LAN 地址）==
+[INFO] path to 6160f3488bc1fb25a93994f73e3da200: direct ([fd00:ab::3]:57858)
+[INFO] path to c20b0074d1f487f7b10df4f5905403a7: direct ([fd00:ab::1]:55133)
+ok: direct paths locked to NAT66-mapped addresses
+== 断言 supernode 0 DATA 中继（打洞直连，无中继兜底）==
+ok: supernode relayed 0 DATA packets
+S6 TEST PASSED

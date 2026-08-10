@@ -1,0 +1,26 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create network & containers ==
+== wait for virtual IPs ==
+edge1 vip=10.0.0.2  edge2 vip=10.0.0.3
+== ping 10.0.0.3 from edge1（直连建立）==
+  ping attempt 1 failed, retrying...
+  ping attempt 2 failed, retrying...
+ok: direct path established
+== roam: edge2 换 IP（172.50.0.12 -> 172.50.0.22）==
+== 断言 <15s 内恢复 ping（旧行为要等 45s 心跳超时）==
+ok: ping recovered 4s after roaming (<15s)
+== check logs: 漫游检测 / SN 推送 / 对端地址切换 ==
+[INFO] local addresses changed (roaming?), re-registering and re-punching
+[INFO] peer 867b4e785992b88b11a18f22c06f4458 addr changed -> 172.50.0.22:43075, pushed to 1 peer(s) (roaming?)
+[INFO] peer 867b4e785992b88b11a18f22c06f4458 roamed, addr -> 172.50.0.22:43075
+PING 10.0.0.3 (10.0.0.3) 56(84) bytes of data.
+64 bytes from 10.0.0.3: icmp_seq=1 ttl=64 time=0.191 ms
+64 bytes from 10.0.0.3: icmp_seq=2 ttl=64 time=0.264 ms
+64 bytes from 10.0.0.3: icmp_seq=3 ttl=64 time=0.256 ms
+
+--- 10.0.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2058ms
+rtt min/avg/max/mdev = 0.191/0.237/0.264/0.032 ms
+M9 TEST PASSED

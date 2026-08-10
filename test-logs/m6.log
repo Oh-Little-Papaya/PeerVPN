@@ -1,0 +1,33 @@
+== prepare rootfs ==
+rootfs prepared: 140 files
+== build image ==
+== create networks & containers ==
+== wait for virtual IPs ==
+A vip=10.0.0.2  B vip=10.0.0.3  C vip=10.0.0.4
+== negative control: B（未配 use-exit）ping 不通 inet ==
+ok: B cannot reach inet directly
+== wait for exit selection on A ==
+[INFO] exit node: 38d30d6685db21afdd066dde85509b64 (hops=2, rtt unknown)
+[INFO] exit node enabled: ip_forward=1, MASQUERADE src 10.0.0.0/24
+== ping 203.0.113.1 from A (经 B 多跳到 C，由 C 出访) ==
+PING 203.0.113.1 (203.0.113.1) 56(84) bytes of data.
+64 bytes from 203.0.113.1: icmp_seq=1 ttl=63 time=0.385 ms
+64 bytes from 203.0.113.1: icmp_seq=2 ttl=63 time=0.415 ms
+64 bytes from 203.0.113.1: icmp_seq=3 ttl=63 time=0.445 ms
+
+--- 203.0.113.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2077ms
+rtt min/avg/max/mdev = 0.385/0.415/0.445/0.024 ms
+== check logs: B 转发 + C 出口转发 + supernode 无 DATA 中继 ==
+B forwarded DATA packets: 3
+[INFO] exit: forward 10.0.0.2 -> 203.0.113.1 via kernel NAT
+ok: supernode relayed 0 DATA packets (multihop exit confirmed)
+== VPN 内部通信不受影响（A ping C 虚拟 IP）==
+PING 10.0.0.4 (10.0.0.4) 56(84) bytes of data.
+64 bytes from 10.0.0.4: icmp_seq=1 ttl=64 time=0.319 ms
+64 bytes from 10.0.0.4: icmp_seq=2 ttl=64 time=0.365 ms
+
+--- 10.0.0.4 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 1029ms
+rtt min/avg/max/mdev = 0.319/0.342/0.365/0.023 ms
+M6 TEST PASSED
