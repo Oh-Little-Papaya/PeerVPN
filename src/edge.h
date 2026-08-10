@@ -104,11 +104,12 @@ private:
     void subnet_origin_dead(const NodeId& origin);  // 判死：删全部宣告 + 毒化传播
     // 改进 10：出口连通性自测 tick（探测失败停止宣告，恢复重新宣告）
     void exit_probe_tick();
-    // 是否有通往 id 的路径（Direct/Relayed peer 或多跳路由）
+    // 是否有通往 id 的路径（Direct/Relayed peer 或多跳路由——数据面口径，中继兜底；
+    // 注意路由平面通告只用 Direct 链路，见 peer.h routing_plane_peer）
     bool has_path_to(const NodeId& id) const;
-    // 改进 23：子网路由的更严路径判定——Relayed（经中继"可达"）不算：Relayed 状态没有
-    // 存活证明，死 origin 会被当作一跳可达继续通告，其网段宣告在节点间互相刷新永不消失
-    // （幻影路径）；且子网转发流量本不应占用中继带宽。只认 Direct peer 或多跳路由
+    // 改进 23：子网路由的更严路径判定——Relayed（经中继"可达"）不算：子网转发流量本不应
+    // 占用中继带宽，且 Relayed 链路不进路由平面（批次 9 起整个路由平面都是 Direct 限定，
+    // 见 peer.h routing_plane_peer）。只认 Direct peer 或多跳路由
     bool has_real_path_to(const NodeId& id) const;
     // 按需查询 vip 对应的 peer（每 vip 限速 2s）
     void query_peer(uint32_t vip);
@@ -238,7 +239,7 @@ private:
     // 改进 10/11：出口撤回（origin -> 不可达宣告持有截止时间），触发更新传播窗口
     std::map<NodeId, std::chrono::steady_clock::time_point> poisoned_exits_;
     // ECHO 判死出口的防复活墓碑（批次 6）：origin -> 持有截止时间。
-    // 判死后邻居的距离矢量通告在其路由过期（对端 keepalive 45s 超时）前仍携带该死出口，
+    // 判死后邻居的距离矢量通告在其路由过期（对端 keepalive 15s 超时 + 级联删除）前仍携带该死出口，
     // 不挡会让死候选立刻被重新学到——"当前出口仍在候选且有路径则不切"的滞后检查会把
     // 节点粘回死出口整一轮探测周期（m7_failover 恢复时间 21s~41s 抖动的根因）。
     // 持有期取 kRouteExpire（60s），覆盖邻居路由过期

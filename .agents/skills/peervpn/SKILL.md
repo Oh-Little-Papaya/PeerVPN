@@ -16,10 +16,10 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 - 数据面：E2E 加密（X25519 握手 + ChaCha20-Poly1305，外层头部做 AAD，**TTL 字节在 AAD 中置 0**——它会被转发节点递减）。中间节点/relay 看不到明文。
 - 转包统一外层头部 `type(1B)|dst_id(16B)|src_id(16B)|ttl(1B)`，控制消息 payload 是 TLV。转发节点只读头部、ttl-1。
 - 选路优先级：**Direct 直连 > 多跳路由 > supernode 中继**。打洞状态机 Idle/Punching/Direct/Relayed 只决定"到下一跳 peer 的真实地址怎么发"。
-- 路由：签名距离矢量（ROUTE_UPDATE，毒化逆转，跳数上限 16，60s 过期，下一跳失联级联删除；**多路径记录**——同一目的各下一跳记录全保留，最优消失次优回填）。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口；出口候选按 origin 分通告者记录跳数取最优。
+- 路由：签名距离矢量（ROUTE_UPDATE，毒化逆转，跳数上限 16，60s 过期，下一跳失联级联删除；**多路径记录**——同一目的各下一跳记录全保留，最优消失次优回填）。**批次 9（项 14）评估过是否重写为链路状态（LS），结论保留 DV**（论证在 design.md §3.1 末尾：杀节点收敛瓶颈在故障检测而非传播，LS 同样靠邻居保活检测链路失效；几十节点/直径 2~4 下 LS 无感收益不覆盖重写出口墓碑/子网三级记录等已验证语义的风险）；落地增强：① 直连心跳 15s/45s → 5s/15s；② **路由平面限定 Direct 链路**（`routing_plane_peer`：ROUTE_UPDATE 只发 Direct peer、只 Direct 算一跳可达——幻影路径构造性消除；先做的"ROUTE_UPDATE 兼作 Relayed 存活证明"原型被 s7 实测否决：非相邻 Relayed 对互通报文把 DV 连成三环，杀节点后计数到无穷大涨至 16 跳（>30s），毒化逆转只防双节点环—— Relayed 目的回退中继覆盖，只损失等价路径）。收敛数据：s7 三跳链杀中间节点受控对比（同拓扑仅换二进制）45s→13~14s，断言 ≤25s。出口能力作为 `0.0.0.0/0` 条目随路由传播，天然支持多跳出口；出口候选按 origin 分通告者记录跳数取最优。
 - 子网路由（改进 23）：edge `--route <cidr>`（可重复，v4/v6）把内网网段宣告进 overlay（ROUTE_UPDATE 的 SUBNET_ENTRY，"经 origin 可访问 net/prefix"，随路由签名传播）；学习侧按（网段,origin,通告者）三级记录，最长前缀匹配取最优 origin（跳数小者优先，**Relayed 不算可达**——幻影路径防环），网段装表 101（fwmark 0x70 走主表防自身流量回环）；宣告节点 ip_forward 转发 + `--route-snat`（默认开）MASQUERADE 免回程配置；origin 用 ECHO 探测判死（3 次未应答删宣告+毒化）。
 - ACL 访问控制（改进 24）：配置文件 `[acl]` 节入向白名单（仅 edge），`allow = ["src -> dst[:port]", ...]` + `default`（不配 [acl] 全放行；配了缺省 deny）。执行点在 handle_data 解密后——源取 AEAD 认证的对端绑定 vip（内层源 IP 可伪造不用），首个命中放行，端口只匹配 TCP/UDP；同一执行点覆盖本机/宣告网段/出口三种访问。启动时加载，改动需重启。
-- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换；**判死立 60s 防复活墓碑**，忽略邻居通告里该 origin 的出口宣告，否则邻居路由 45s 过期前死候选被立刻学回、选择滞后粘回死出口——批次 6 修 m7_failover 21s~41s 抖动）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
+- 出口节点：`--exit-node`（开 ip_forward + iptables MASQUERADE + **连通性自测**：每 10s TCP connect `--exit-probe`（默认 114.114.114.114）:53，连续 2 次失败改发 hops=16 主动撤回宣告、恢复即重新宣告）；使用方 `--use-exit` 自动选（跳数优先、ECHO RTT 次之、3 次探测失败判死切换；**判死立 60s 防复活墓碑**，忽略邻居通告里该 origin 的出口宣告，否则邻居路由（对端 keepalive 15s 超时 + 级联删除）消失前死候选被立刻学回、选择滞后粘回死出口——批次 6 修 m7_failover 21s~41s 抖动）；fwmark=0x70 策略路由防止自身 UDP 进隧道。
 
 ## 代码地图（src/）
 
@@ -41,7 +41,7 @@ P2P VPN（L3，TUN），参考 n2n/Tailscale。C++20 + 单线程 epoll，唯一�
 ```bash
 bash third_party/fetch_libsodium.sh   # 仅当系统无 sodium.h 时（免 root 拉头文件）
 cmake -B build && cmake --build build # -Wall -Wextra 必须零警告；默认 -O2（批次 8，勿用 Release——NDEBUG 会关掉单测 assert）
-docker/run_tests.sh                   # 完整回归：干净构建+ctest+21 场景（约 12 分钟）
+docker/run_tests.sh                   # 完整回归：干净构建+ctest+22 场景（约 12 分钟）
 docker/run_tests.sh --fast            # 日常改代码后用（跳过干净重建）
 docker/run_tests.sh m5 m6 / --only m4 / unit / --list
 ./build/bench_mmsg / ./build/bench_data   # loopback 批量收发基准 / 数据面逐包开销拆解

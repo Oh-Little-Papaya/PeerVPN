@@ -205,7 +205,7 @@ void Supernode::on_udp() {
 
         // 改进 7：注册地址变化 => 主动把新地址（PEER_INFO）推送给其余在线 peer。
         // 对端收到后向新地址探测打洞（Direct 保留实测地址、漫游回包到达即切换），
-        // 明显快于 45s 心跳超时的被动收敛
+        // 明显快于心跳超时（kDirectTimeout，批次 9 起 15s）的被动收敛
         if (addr_changed) {
             PeerInfo pi = peer_to_info(*peers_.find_by_id(node_id));
             size_t notified = 0;

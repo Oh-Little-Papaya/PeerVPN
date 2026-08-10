@@ -142,7 +142,7 @@ static void test_punch_tick_sym_spray() {
     assert(d.state == PathState::Punching && !d.sym_active);
 }
 
-// 打洞 tick：Direct 状态——keepalive、45s 无确认回退重打洞
+// 打洞 tick：Direct 状态——keepalive、kDirectTimeout（15s）无确认回退重打洞
 static void test_punch_tick_direct() {
     const Clock::time_point t0{};
     PeerPath p;
@@ -160,7 +160,7 @@ static void test_punch_tick_direct() {
     assert(a.transition == PunchTransition::None && a.send_punch);
     assert(p.state == PathState::Direct);
 
-    // 45s 无确认：迁移 Punching 重打洞（喷扫进度复位），立即发 PUNCH
+    // kDirectTimeout 无确认：迁移 Punching 重打洞（喷扫进度复位），立即发 PUNCH
     p.spray_round = 3;  // 旧喷扫进度应被复位
     auto now = t0 + kDirectTimeout + std::chrono::milliseconds(1);
     a = punch_tick(p, now, false);
@@ -248,12 +248,22 @@ static void test_select_best_exit() {
     assert(best == b);
 }
 
+// 批次 9：路由平面口径——只有 Direct peer 进路由平面（ROUTE_UPDATE 交换/一跳可达）；
+// Relayed（幻影路径/DV 环风险，见 peer.h）、Punching、Idle 都不算
+static void test_routing_plane_peer() {
+    assert(routing_plane_peer(PathState::Direct));
+    assert(!routing_plane_peer(PathState::Relayed));
+    assert(!routing_plane_peer(PathState::Punching));
+    assert(!routing_plane_peer(PathState::Idle));
+}
+
 int main() {
     test_punch_tick_punching();
     test_punch_tick_sym_spray();
     test_punch_tick_direct();
     test_punch_tick_relayed_idle();
     test_select_best_exit();
+    test_routing_plane_peer();
     std::printf("all edge tests passed\n");
     return 0;
 }

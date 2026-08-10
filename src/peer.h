@@ -27,9 +27,24 @@ enum class PathState {
 // 打洞状态机参数（edge 的 200ms 打洞 tick 驱动）
 constexpr auto kPunchInterval = std::chrono::milliseconds(500);  // PUNCH 发送间隔
 constexpr auto kPunchTimeout = std::chrono::seconds(5);          // 打洞超时 -> 回退中继
-constexpr auto kDirectKeepalive = std::chrono::seconds(15);      // 直连空闲多久发 PUNCH 心跳
-constexpr auto kDirectTimeout = std::chrono::seconds(45);        // 直连多久无确认判失效
+// 批次 9（项 14 评估后增强）：心跳 15s/45s -> 5s/15s（3 次心跳未确认判死，与原 3x15 同构）。
+// 杀节点收敛的瓶颈是检测而非传播（触发更新已把传播压到秒级），检测 45s->15s 使
+// m5 类场景收敛 39s -> ~15s（docker s7 断言）；空闲开销每 peer 每 5s 一个 34B PUNCH，可忽略
+constexpr auto kDirectKeepalive = std::chrono::seconds(5);       // 直连空闲多久发 PUNCH 心跳
+constexpr auto kDirectTimeout = std::chrono::seconds(15);        // 直连多久无确认判失效
 constexpr auto kRelayRetry = std::chrono::seconds(30);           // 中继状态下打洞重试周期
+
+// 批次 9（项 14）：路由平面只用 Direct 链路——ROUTE_UPDATE 只向 Direct peer 发送、
+// 只有 Direct peer 算"一跳可达"（与改进 23 子网路由的严格路径同一规则）。理由：
+// (a) 幻影路径从构造上消除——Relayed（走中继）没有 PUNCH 心跳，死 peer 的中继"1 跳可达"
+//     通告曾被邻居学到后互相刷新、永不消失（曾考虑用 ROUTE_UPDATE 兼作 Relayed 存活证明，
+//     实测仍留 15s 检测窗口，窗口内的幻影通告足以喂环，见 (b)，故弃用改为 Direct 限定）；
+// (b) 非相邻的 Relayed 对互换路由通告会把距离矢量信息连成环——s7 实测：三跳链杀中间
+//     节点后，A-B-D（互为中继可达）经中继学到的备份路由形成三环计数到无穷大，跳数
+//     涨到 16 才清除（收敛 >30s；毒化逆转只防双节点环）。限定 Direct 后路由平面退化为
+//     真实链路图，上述环不存在。Relayed 目的由 route_send 回退 supernode 中继覆盖
+//     （经中继的多跳本就要付中继带宽，路由平面 Direct 化只损失这条等价路径）
+inline bool routing_plane_peer(PathState state) { return state == PathState::Direct; }
 constexpr auto kSprayInterval = std::chrono::milliseconds(200);  // 喷扫轮间隔（改进 5）
 // 改进 25：真·对称 NAT 多 socket 生日悖论喷扫（普通打洞 + 单 socket 喷扫超时未通后自动升级，
 // 可用 --no-symmetric-spray 关闭升级）。对称 NAT 下同一 socket 换目的地址会换映射端口且伪随机
@@ -130,7 +145,7 @@ std::vector<uint16_t> spray_ports(uint16_t base, uint32_t round, uint32_t seed);
 enum class PunchTransition {
     None,
     PunchTimeout,   // Punching 超时 -> Relayed（调用方停止毒化并触发路由通告）
-    DirectTimeout,  // Direct 45s 无确认 -> Punching 重打洞（调用方毒化传播）
+    DirectTimeout,  // Direct kDirectTimeout（15s）无确认 -> Punching 重打洞（调用方毒化传播）
     RelayRetry,     // Relayed 到点重试 -> Punching
 };
 

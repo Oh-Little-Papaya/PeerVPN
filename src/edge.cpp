@@ -113,7 +113,7 @@ std::vector<AddrCand> Edge::enum_local_addrs() {
 // 改进 7：节点漫游主动检测。周期性枚举本机接口地址并与快照比较，发现变化（漫游/
 // 网络切换）立即向所有 supernode 重注册（不等 10s 周期），并对所有 Direct peer 主动
 // 发 PUNCH——对端从本端新地址收到合法包即由 note_peer_packet 更新锁定地址，
-// 明显快于 45s 心跳超时的被动收敛
+// 明显快于心跳超时（kDirectTimeout，批次 9 起 15s）的被动收敛
 void Edge::check_roaming() {
     auto cur = enum_local_addrs();
     auto a = cur, b = last_local_addrs_;
@@ -750,7 +750,7 @@ void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
             addr_to_string(from).c_str());
     } else if (addr_changed) {
         // 改进 7：已知 peer 从新地址发来合法包（验签/解密通过）=> 对端漫游，
-        // 立即更新锁定地址（不等 45s 心跳超时）
+        // 立即更新锁定地址（不等心跳超时）
         log(LogLevel::Info, "peer %s roamed, addr -> %s", node_id_hex(peer.id).c_str(),
             addr_to_string(from).c_str());
     }
@@ -765,8 +765,8 @@ void Edge::on_punch_tick() {
         p.path.state = PathState::Relayed;
         p.path.sym_active = false;
         p.path.relay_retry = now + kRelayRetry;
-        poisoned_routes_.erase(p.id);  // 改进 8：经中继恢复一跳可达，停止毒化
-        routes_dirty_ = true;          // 变为中继可达，触发路由通告
+        poisoned_routes_.erase(p.id);  // 改进 8：经中继恢复数据面可达，停止毒化
+        routes_dirty_ = true;          // 链路状态变化（Direct 路由平面退出），触发路由通告
         log(LogLevel::Info, "path to %s: relayed (punch timeout)", node_id_hex(p.id).c_str());
     };
     peers_.for_each([this, now, &to_relayed](Peer& p) {
@@ -1011,14 +1011,13 @@ void Edge::on_route_tick() {
         log(LogLevel::Info, "rekey: re-handshaking with %s (attempt %d)",
             node_id_hex(p.id).c_str(), s.rekey_attempts);
     });
-    // 级联删除：下一跳不再一跳可达的路径记录全部删除（改进 11：最优消失时次优回填，
-    // 该目的记录全部消失才判不可达并毒化传播）
+    // 级联删除：下一跳退出路由平面（不再是 Direct 一跳）的路径记录全部删除
+    // （改进 11：最优消失时次优回填，该目的记录全部消失才判不可达并毒化传播）
     {
         std::set<NodeId> dead_nh;
         for (const auto& r : routes_.list_all()) {
             const Peer* p = peers_.find_by_id(r.next_hop);
-            bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
-                                              p->path.state == PathState::Relayed);
+            bool reachable = p != nullptr && routing_plane_peer(p->path.state);
             if (!reachable) dead_nh.insert(r.next_hop);
         }
         for (const auto& nh : dead_nh) {
@@ -1039,14 +1038,13 @@ void Edge::on_route_tick() {
             }
         }
     }
-    // 改进 23：网段簿中级联删除——通告者不再一跳可达（Direct/Relayed）的记录全部删除，
+    // 改进 23：网段簿中级联删除——通告者退出路由平面（不再是 Direct 一跳）的记录全部删除，
     // origin 记录全空的传播撤回并重选最优（与上面路由表的下一跳失联级联同理）
     {
         std::set<NodeId> dead_adv;
         for (const auto& adv : subnet_routes_.advertisers()) {
             const Peer* p = peers_.find_by_id(adv);
-            bool reachable = p != nullptr && (p->path.state == PathState::Direct ||
-                                              p->path.state == PathState::Relayed);
+            bool reachable = p != nullptr && routing_plane_peer(p->path.state);
             if (!reachable) dead_adv.insert(adv);
         }
         for (const auto& adv : dead_adv) {
@@ -1129,17 +1127,19 @@ void Edge::on_route_tick() {
 }
 
 void Edge::advertise_routes() {
-    // 一跳可达的 peer 集合
+    auto now = std::chrono::steady_clock::now();
+    // 批次 9：路由平面只用 Direct 链路（routing_plane_peer，理由见 peer.h——幻影路径
+    // 构造性消除 + 防 Relayed 对互通报文连成 DV 环）：通告的发送对象与一跳集合都只取
+    // Direct peer。Relayed peer 收不到通告，其路由表为空、数据面回退中继（等价路径）
     std::vector<Peer*> reachable;
     std::vector<NodeId> one_hop;
     peers_.for_each([&](Peer& p) {
-        if (p.path.state == PathState::Direct || p.path.state == PathState::Relayed) {
+        if (routing_plane_peer(p.path.state)) {
             reachable.push_back(&p);
             one_hop.push_back(p.id);
         }
     });
     // 改进 8：持有窗口内的失效目的（触发更新：随本次通告发不可达条目）
-    auto now = std::chrono::steady_clock::now();
     std::set<NodeId> poisoned;
     for (const auto& [d, until] : poisoned_routes_) {
         if (until > now) poisoned.insert(d);
@@ -1157,8 +1157,8 @@ void Edge::advertise_routes() {
         for (const auto& [xid, c] : exit_cands_) {
             NodeId nh{};
             const Peer* p = peers_.find_by_id(xid);
-            if (p != nullptr && (p->path.state == PathState::Direct ||
-                                 p->path.state == PathState::Relayed))
+            // 批次 9：出口路径判定同样只认 Direct 一跳（路由平面 Direct 化）
+            if (p != nullptr && routing_plane_peer(p->path.state))
                 nh = xid;  // 出口本身是一跳 peer
             else if (const Route* r = routes_.find(xid))
                 nh = r->next_hop;
@@ -1184,7 +1184,8 @@ void Edge::advertise_routes() {
                 if (origin == x->id) continue;
                 NodeId nh{};
                 const Peer* p = peers_.find_by_id(origin);
-                // 严格路径（改进 23）：Relayed 的 origin 不传播（无存活证明，防幻影路径）
+                // 严格路径（改进 23）：Relayed 的 origin 不传播（子网转发流量不应占用
+                // 中继带宽；批次 9 起整个路由平面都是 Direct 限定，见 peer.h）
                 if (p != nullptr && p->path.state == PathState::Direct)
                     nh = origin;  // origin 本身是 Direct 一跳 peer
                 else if (const Route* r = routes_.find(origin))
@@ -1956,6 +1957,8 @@ void Edge::exit_probe_tick() {
 
 bool Edge::has_path_to(const NodeId& id) const {
     const Peer* p = peers_.find_by_id(id);
+    // 数据面口径：Direct/Relayed peer（中继兜底）都算可达；路由平面通告另走
+    // routing_plane_peer（Direct 限定，见 peer.h）
     if (p != nullptr && (p->path.state == PathState::Direct ||
                          p->path.state == PathState::Relayed))
         return true;

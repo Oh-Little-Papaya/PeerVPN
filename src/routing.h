@@ -1,8 +1,10 @@
 #pragma once
 
 // M5 overlay 距离矢量路由表：以目的 node_id 为键。
-// 直连 peer（Direct/Relayed 路径）隐式视为 1 跳可达，不进本表；
+// 直连 peer（Direct 路径）隐式视为 1 跳可达，不进本表；
 // 本表只存经通告学到的多跳路由（dest -> 下一跳 node_id, 跳数, 刷新时间）。
+// 批次 9：路由平面只用 Direct 链路（routing_plane_peer，见 peer.h）——通告只发 Direct
+// peer、只有 Direct 算一跳可达，Relayed 链路不进路由平面（幻影路径构造性消除 + 防 DV 环）。
 //
 // 改进 8：毒化逆转（poison reverse）+ 触发更新，加速故障收敛、防计数到无穷大：
 // - 向 peer X 通告时，下一跳为 X 的路由以跳数=kMaxHops（不可达）回告（替代水平分割省略）；
