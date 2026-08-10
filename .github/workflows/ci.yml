@@ -50,8 +50,9 @@ jobs:
       # 新 glibc 链接的 ping/ip/iptables/peervpn 在 bookworm 镜像里跑不动）。
       # 且每个场景脚本自己都会先跑 prepare_rootfs（收集宿主工具），无法只前置收集一次。
       # 因此整个 run_tests.sh 都在 debian:bookworm 容器内跑（glibc 与测试镜像一致），
-      # 通过挂载 docker.sock 操控宿主机 daemon 建兄弟容器（场景脚本不 bind-mount，
-      # 仓库挂载到与宿主相同的路径，docker build 上下文路径因而对 daemon 有效）。
+      # 通过挂载 docker.sock 操控宿主机 daemon 建兄弟容器（仓库挂载到与宿主相同的
+      # 路径，docker build 上下文路径因而对 daemon 有效；场景脚本若 bind-mount 文件，
+      # 源路径必须放在 workspace 下——/tmp 是容器内路径、宿主 daemon 看不到）。
       #
       # 另一个坑（run #1 实锤）：runner 上 BuildKit 拉 debian:bookworm-slim 的 metadata
       # 时报 x509: certificate signed by unknown authority（访问 auth.docker.io），

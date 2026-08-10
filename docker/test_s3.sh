@@ -64,7 +64,10 @@ if [ -z "$VIPB" ]; then
 fi
 
 echo "== 准备 A 的配置文件（[acl] 白名单：只允许 B；缺省 default deny）=="
-TMPD=$(mktemp -d)
+# bind-mount 源路径必须对 docker daemon 可见：CI 里脚本在容器内跑、daemon 在宿主，
+# /tmp 是容器内路径宿主看不到（详见 test_s1.sh 同位置注释）；workspace 内外同路径。
+mkdir -p build/test-tmp
+TMPD=$(mktemp -d "$PWD/build/test-tmp/s3.XXXXXX")
 cat > "$TMPD/peervpn.conf" <<EOF
 supernode = ["172.60.0.2:9000"]
 tun = "pvpn0"

@@ -2414,6 +2414,15 @@ std::string Edge::build_status() const {
     o += "node_id=" + node_id_hex(identity_.id) + "\n";
     o += std::string("vip=") + (my_vip_ != 0 ? ip_to_string(my_vip_) : "(none)") + "\n";
     if (pool6_set_) o += "vip6=" + ip6_to_string(my_vip6_) + "\n";
+    // 本机 UDP 绑定端口（NAT 映射前的真实源端口；运维/测试定位映射关系用，如 m8 DNAT 端口发现）
+    {
+        sockaddr_storage bound{};
+        socklen_t blen = sizeof(bound);
+        if (getsockname(udp_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
+            std::snprintf(num, sizeof(num), "udp_port=%u\n", addr_port(bound));
+            o += num;
+        }
+    }
     if (vip_configured_)
         o += "vpn_net=" + ip_to_string(pool_net_) + "/" + std::to_string(pool_prefix_) + "\n";
     std::snprintf(num, sizeof(num), "uptime_s=%lld\n", age_s(started_, now));

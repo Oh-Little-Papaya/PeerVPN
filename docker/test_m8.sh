@@ -67,7 +67,7 @@ docker network connect --ip 172.40.0.3 "$NETPUB" "$GW2" || exit 1
 # gw1：确定性端口改判——到 supernode 的固定在 :40000（观察地址），到其他目的地（打洞）的
 # 改判到 :40030（观察端口 +30，落在喷扫 round 0 的 ±32 窗口内）；入向 :40030 DNAT 给
 # edge1（模拟改判端口上的宽松过滤，见脚本头部说明；DNAT 目标端口在 edge1 注册后从
-# gw1 的 conntrack 动态发现，见下文）
+# edge1 的 status IPC 动态发现，见下文）
 docker exec "$GW1" sh -c 'iptables -t nat -A POSTROUTING -o eth1 -p udp -d 172.40.0.2 --dport 9000 -j SNAT --to-source 172.40.0.1:40000 &&
     iptables -t nat -A POSTROUTING -o eth1 -p udp -j SNAT --to-source 172.40.0.1:40030' || { echo "FAIL: gw1 iptables"; exit 1; }
 # gw2：普通 MASQUERADE（restricted-cone 行为，edge2 的映射端口保持不变）
@@ -109,16 +109,19 @@ if ! docker logs "$SN" 2>&1 | grep -q "register: node=.* addr=172.40.0.1:40000";
     exit 1
 fi
 
-echo "== install gw1 DNAT :40030 -> edge1（从 conntrack 发现 edge1 真实端口） =="
+echo "== install gw1 DNAT :40030 -> edge1（从 edge1 status 发现真实端口） =="
+# 真实端口 = edge1 主 UDP socket 的绑定端口（NAT 映射前），经 status IPC 的 udp_port 查询。
+# 之前从 gw1 的 /proc/net/nf_conntrack 解析——依赖宿主内核 CONFIG_NF_CONNTRACK_PROCFS，
+# GH Actions 的 Azure 内核上该文件不存在（run #3 实锤），status 途径无此依赖。
 E1PORT=""
 for _ in $(seq 1 10); do
-    E1PORT=$(docker exec "$GW1" cat /proc/net/nf_conntrack | grep 'dport=9000' | head -1 |
-        sed -n 's/.*src=192\.168\.11\.11 dst=172\.40\.0\.2 sport=\([0-9]*\) .*/\1/p')
+    E1PORT=$(docker exec "$E1" peervpn status --socket /data/peervpn.sock 2>/dev/null |
+        sed -n 's/^udp_port=\([0-9]*\)$/\1/p')
     [ -n "$E1PORT" ] && break
     sleep 1
 done
 if [ -z "$E1PORT" ]; then
-    echo "FAIL: cannot discover edge1 real port on gw1"
+    echo "FAIL: cannot discover edge1 real port via status"
     exit 1
 fi
 echo "edge1 real port = $E1PORT"

@@ -38,7 +38,12 @@ echo "== build image =="
 docker build -q -f docker/Dockerfile -t "$IMAGE" . >/dev/null || { echo "FAIL: image build"; exit 1; }
 
 echo "== 改进 19：准备 edge1 的配置文件（含错误 name，验证 CLI 覆盖） =="
-TMPD=$(mktemp -d)
+# 注意：配置文件要 bind-mount 进容器，源路径必须对 docker daemon 可见。
+# CI 里本脚本跑在 bookworm 容器内、daemon 是宿主的，mktemp 默认的 /tmp 是容器内路径，
+# 宿主上不存在（daemon 会挂载成空目录，peervpn 读配置失败打印 usage 退出——run #3 实锤）。
+# workspace 在 CI 容器内外同路径挂载，放 build/test-tmp 下两侧都有效。
+mkdir -p build/test-tmp
+TMPD=$(mktemp -d "$PWD/build/test-tmp/s1.XXXXXX")
 cat > "$TMPD/peervpn.conf" <<'EOF'
 # edge1 节点配置
 supernode = ["172.32.0.2:9000"]

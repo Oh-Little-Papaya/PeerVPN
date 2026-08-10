@@ -104,17 +104,19 @@ if [ -z "$VIP1" ] || [ -z "$VIP2" ]; then
     exit 1
 fi
 
-# 从 gw 的 conntrack 发现 edge 的观察端口（注册流的映射端口；端口保持 == 真实端口）
-find_obs_port() {  # $1=gw 容器 $2=edge 内网 IP
-    docker exec "$1" cat /proc/net/nf_conntrack | grep 'dport=9000' | head -1 |
-        sed -n "s/.*src=$2 dst=172\.41\.0\.2 sport=\([0-9]*\) .*/\1/p"
+# 从 supernode 的 register 日志发现 edge 的观察端口（注册流的映射端口；端口保持 == 真实端口）。
+# 之前解析 gw 的 /proc/net/nf_conntrack——依赖宿主内核 CONFIG_NF_CONNTRACK_PROCFS，
+# GH Actions 的 Azure 内核上该文件不存在（run #3 实锤）；SN 日志途径无此依赖。
+find_obs_port() {  # $1=edge 的 vip
+    docker logs "$SN" 2>&1 | grep "register: node=.* vip=$1 " | tail -1 |
+        sed -n 's/.* addr=[0-9.]*:\([0-9]*\) .*/\1/p'
 }
 
 echo "== discover observed ports =="
 OBS1=""; OBS2=""
 for _ in $(seq 1 10); do
-    OBS1=$(find_obs_port "$GW1" '192\.168\.21\.11')
-    OBS2=$(find_obs_port "$GW2" '192\.168\.22\.11')
+    OBS1=$(find_obs_port "$VIP1")
+    OBS2=$(find_obs_port "$VIP2")
     [ -n "$OBS1" ] && [ -n "$OBS2" ] && break
     sleep 1
 done
