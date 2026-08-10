@@ -9,6 +9,10 @@ on:
   pull_request:
     branches: [master]
 
+# ci-logs 分支回推失败日志需要 contents: write
+permissions:
+  contents: write
+
 jobs:
   build-and-unit:
     runs-on: ubuntu-latest
@@ -80,3 +84,19 @@ jobs:
           name: test-logs
           path: build/test-logs/
           retention-days: 7
+
+      # artifact 下载要登录；公开仓库可把失败日志推到 ci-logs 分支，
+      # raw.githubusercontent.com 匿名可读（本机无 gh/token 时的排查通道）。
+      # orphan + force-push：每次失败整支替换，分支不膨胀。
+      - name: 推送失败日志到 ci-logs 分支
+        if: failure()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-logs-new
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          mkdir -p test-logs
+          cp build/test-logs/*.log test-logs/ 2>/dev/null || true
+          git add test-logs
+          git commit -m "CI failure logs: run $GITHUB_RUN_ID ($GITHUB_SHA)" || exit 0
+          git push -f origin HEAD:refs/heads/ci-logs
