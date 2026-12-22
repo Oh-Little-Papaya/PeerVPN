@@ -1,103 +1,84 @@
-# PeerVPN CI（批次 7 项 11）
-# - build-and-unit：ubuntu-latest 干净构建（-Wall -Wextra）+ ctest + fuzz 目标冒烟
-# - docker-scenarios：docker/run_tests.sh 全部场景
 name: CI
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
   pull_request:
-    branches: [master]
+  workflow_dispatch:
 
-# ci-logs 分支回推失败日志需要 contents: write
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-unit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 安装依赖
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsodium-dev cmake g++
-
-      - name: 构建
-        run: |
-          cmake -B build
-          cmake --build build -j"$(nproc)"
-
-      - name: 单元测试
-        run: ctest --test-dir build --output-on-failure
-
-      # fuzz 目标冒烟（项 12）：证明 -DPVPN_FUZZ=ON 能构建、各目标起步不崩；
-      # 完整 fuzz（每目标 60s）在本地/开发机跑，CI 只做 10s 冒烟
-      - name: fuzz 冒烟（每目标 10s）
-        run: tests/fuzz/run_fuzz.sh --seconds 10
-
-  docker-scenarios:
+  tests:
+    # 同仓库分支由 push 覆盖，外部贡献由 pull_request 触发。
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [release, sanitizers, fuzz, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      # 关键坑：测试镜像基于 debian:bookworm-slim（glibc 2.36），而 runner 的 ubuntu-latest
-      # glibc 更新——prepare_rootfs.sh "跳过 glibc 核心库、收集其余" 的策略只在
-      # 宿主 glibc <= 镜像 glibc 时成立（本地 Debian 宿主成立，runner 上反向不成立：
-      # 新 glibc 链接的 ping/ip/iptables/peervpn 在 bookworm 镜像里跑不动）。
-      # 且每个场景脚本自己都会先跑 prepare_rootfs（收集宿主工具），无法只前置收集一次。
-      # 因此整个 run_tests.sh 都在 debian:bookworm 容器内跑（glibc 与测试镜像一致），
-      # 通过挂载 docker.sock 操控宿主机 daemon 建兄弟容器（仓库挂载到与宿主相同的
-      # 路径，docker build 上下文路径因而对 daemon 有效；场景脚本若 bind-mount 文件，
-      # 源路径必须放在 workspace 下——/tmp 是容器内路径、宿主 daemon 看不到）。
-      #
-      # 另一个坑（run #1 实锤）：runner 上 BuildKit 拉 debian:bookworm-slim 的 metadata
-      # 时报 x509: certificate signed by unknown authority（访问 auth.docker.io），
-      # 但经典 puller 拉镜像正常。故禁用 BuildKit（DOCKER_BUILDKIT=0）+ 预先用经典
-      # puller 拉好基础镜像——本地有镜像后经典构建器完全不访问 registry。
-      - name: docker 场景全量（bookworm 容器内）
+      - name: 安装构建依赖
+        if: matrix.suite != 'docker'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsodium-dev cmake g++
+
+      - name: Release 全量测试和本地性能基准
+        if: matrix.suite == 'release'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure --no-tests=error
+          timeout 120 ./build/bench_data
+          timeout 120 ./build/bench_mmsg
+
+      - name: ASan 和 UBSan 全量测试
+        if: matrix.suite == 'sanitizers'
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: 全量模糊测试（每个目标 60 秒）
+        if: matrix.suite == 'fuzz'
+        run: tests/fuzz/run_fuzz.sh
+
+      # 构建环境与场景镜像使用相同的 glibc。工作目录原路径挂载，供同级容器使用。
+      - name: 安装、真实 TUN 网络回归和端到端性能基准
+        if: matrix.suite == 'docker'
         run: |
           docker pull debian:bookworm-slim
-          docker run --rm \
+          docker run --rm -i \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
-            -e DOCKER_BUILDKIT=0 \
-            debian:bookworm bash -c '
-              set -e
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                g++ cmake make libsodium-dev iputils-ping iproute2 iptables docker.io
-              rc=0
-              bash docker/run_tests.sh || rc=$?
-              # 容器内是 root，产物还给 workspace 属主（日志 artifact 上传/清理用）
-              chown -R "$(stat -c "%u:%g" .)" build docker/rootfs
-              exit $rc
-            '
+            -e DOCKER_BUILDKIT=0 -e CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+            debian:bookworm bash -eo pipefail <<'SCRIPT'
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            g++ cmake make libsodium-dev iputils-ping iproute2 iptables docker.io
+          ./install.sh
+          cmp build/peervpn /usr/local/bin/peervpn
+          rc=0
+          docker/run_tests.sh --fast || rc=1
+          timeout -k 20 240 bash docker/bench_e2e.sh 5 16 | tee build/test-logs/bench_e2e.log || rc=1
+          exit "$rc"
+          SCRIPT
 
-      # 失败时上传场景日志便于排查
-      - name: 上传场景日志
+      - name: 保留失败日志和模糊测试输入
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-logs
-          path: build/test-logs/
+          name: diagnostics-${{ matrix.suite }}
+          path: |
+            build/Testing/Temporary/
+            build/test-logs/
+            build-fuzz/fuzz-crashes/
           retention-days: 7
-
-      # artifact 下载要登录；公开仓库可把失败日志推到 ci-logs 分支，
-      # raw.githubusercontent.com 匿名可读（本机无 gh/token 时的排查通道）。
-      # orphan + force-push：每次失败整支替换，分支不膨胀。
-      - name: 推送失败日志到 ci-logs 分支
-        if: failure()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan ci-logs-new
-          git rm -rf --cached . >/dev/null 2>&1 || true
-          mkdir -p test-logs
-          cp build/test-logs/*.log test-logs/ 2>/dev/null || true
-          git add test-logs
-          git commit -m "CI failure logs: run $GITHUB_RUN_ID ($GITHUB_SHA)" || exit 0
-          git push -f origin HEAD:refs/heads/ci-logs

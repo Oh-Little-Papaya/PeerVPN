@@ -5,7 +5,7 @@
 # 测量：overlay 往返包速（ping 统计）、两端 peervpn 进程 CPU 占用（/proc/1/stat），
 #       对照组为同拓扑 underlay 直连 ping flood（不经 overlay）。
 # 用法：bash docker/bench_e2e.sh [打流时长秒]（需先 cmake --build build）
-set -u
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DUR=${1:-10}
@@ -16,8 +16,8 @@ E1=pvpn-bench-e1
 E2=pvpn-bench-e2
 
 cleanup() {
-    docker rm -f "$SN" "$E1" "$E2" >/dev/null 2>&1
-    docker network rm "$NET" >/dev/null 2>&1
+    docker rm -f "$SN" "$E1" "$E2" >/dev/null 2>&1 || true
+    docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 cleanup
@@ -48,7 +48,7 @@ get_vip() {
 echo "== wait for virtual IPs & direct path =="
 VIP1=""; VIP2=""
 for _ in $(seq 1 20); do
-    VIP1=$(get_vip "$E1"); VIP2=$(get_vip "$E2")
+    VIP1=$(get_vip "$E1") || VIP1=; VIP2=$(get_vip "$E2") || VIP2=
     [ -n "$VIP1" ] && [ -n "$VIP2" ] && break
     sleep 1
 done
@@ -59,7 +59,7 @@ fi
 ok=0
 for _ in $(seq 1 10); do
     if docker exec "$E1" ping -c 1 -W 2 "$VIP2" >/dev/null 2>&1 && \
-       docker logs "$E1" 2>&1 | grep -q "path to .* direct"; then
+       docker logs "$E1" 2>&1 | grep "path to .* direct" >/dev/null; then
         ok=1; break
     fi
     sleep 3
@@ -76,12 +76,13 @@ cpu_jiffies() { docker exec "$1" sh -c "awk '{printf \"%d %d\", \$14, \$15}' /pr
 # -q 抑制 flood 的逐包打点（否则 10s 产生上百 MB 输出）。
 flood() { # <container> <target> <并行流数>
     docker exec "$1" sh -c "
+        rm -f /tmp/flood.*.out
         pids=''
         for i in \$(seq 1 $3); do ping -f -q -s 1200 $2 > /tmp/flood.\$i.out 2>&1 & pids=\"\$pids \$!\"; done
         sleep $DUR
         kill -INT \$pids 2>/dev/null
         wait \$pids 2>/dev/null
-        awk '/packets transmitted/ {t+=\$1; r+=\$4; n++} END {printf \"%d transmitted, %d received (aggregated over %d streams)\n\", t, r, n}' /tmp/flood.*.out"
+        awk '/packets transmitted/ {t+=\$1; r+=\$4; n++} END {printf \"%d transmitted, %d received (aggregated over %d streams)\n\", t, r, n; if (n != $3 || t == 0 || r == 0) exit 1}' /tmp/flood.*.out"
 }
 
 E2IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$E2")
