@@ -80,6 +80,7 @@ public:
     size_t pending_bytes() const { return arena_.size(); }   // 排队字节数
     // 刷出全部排队包，返回发送失败（丢弃）的包数
     size_t flush(int fd);
+    void clear() { spans_.clear(); arena_.clear(); }
 
 private:
     struct Span {

@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -70,17 +71,19 @@ int main() {
         if (crypto_aead_chacha20poly1305_ietf_decrypt(dec.data(), &plen, nullptr, ct.data(),
                                                       clen, aad, sizeof(aad), nonce,
                                                       key.data()) != 0)
-            std::fprintf(stderr, "decrypt failed\n");
+            std::exit(EXIT_FAILURE);
     });
+    if (dec != plain) return 1;
     report("raw AEAD 解密", t_dec, kPayload);
 
     // 2. 每包一次堆分配的裸开销（malloc 1.2KB + free）
     double t_alloc = time_loop([&] {
-        auto* p = new uint8_t[kPayload];
-        p[0] = 1;
-        delete[] p;
+        // 指针本身可观察，否则 Release 会把整对分配和释放优化掉。
+        auto* volatile p = std::malloc(kPayload);
+        if (!p) std::exit(EXIT_FAILURE);
+        std::free(p);
     });
-    report("malloc/free 1.2KB", t_alloc, 0);
+    std::printf("malloc/free 1.2KB         %.1f ns/次\n", t_alloc * 1e9 / kPackets);
 
     // 3. 当前发送路径：build_data_payload + encode_packet + UdpSendQueue push（不发包，纯内存路径）
     Header h;
@@ -93,10 +96,7 @@ int main() {
                                               plain.size());
             auto pkt = encode_packet(h, payload);
             q.push(pkt.data(), pkt.size(), sockaddr_storage{});
-            if (q.size() >= kUdpBatchMax) {
-                // 不发包，仅回收缓冲（等价 flush 的内存侧开销）
-                q.flush(-1);
-            }
+            if (q.size() >= kUdpBatchMax) q.clear();  // 只测内存操作，不做系统调用
         });
     }
     report("当前发送路径（内存段）", t_tx, kPayload);
@@ -106,10 +106,11 @@ int main() {
     double t_rx = time_loop([&] {
         uint64_t counter = 0;
         std::vector<uint8_t> out;
-        parse_data_payload(payload.data(), payload.size(), key, 1, aad, sizeof(aad), counter, out);
+        if (!parse_data_payload(payload.data(), payload.size(), key, 1, aad, sizeof(aad),
+                                counter, out) || counter != 42 || out.size() != plain.size())
+            std::exit(EXIT_FAILURE);
     });
     report("当前接收路径（解密）", t_rx, kPayload);
 
-    std::printf("\n参考：bench_mmsg loopback 批量发送约 23 万 pps / 批量接收约 240 万 pps（syscall 段）\n");
     return 0;
 }

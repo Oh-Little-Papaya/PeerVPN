@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <poll.h>
 #include <cstring>
 #include <unistd.h>
 
@@ -18,19 +20,27 @@ constexpr size_t kChunk = kUdpBatchMax;  // 每轮收发与批量上限一致的
 constexpr size_t kPayload = 1200;        // 模拟常见 MTU 尺寸的 DATA 包
 
 // 接收侧榨干直到收满 want 个包（old_style=true 用逐包 udp_recv，否则批量 UdpBatchBuf）；
-// 返回实际耗时（秒）。loopback 上不会丢包，EAGAIN 时自旋等待。
+// 返回实际耗时（秒）。接收缓冲不足可能丢包，超时后明确失败。
 template <bool old_style>
 double drain(int fd, UdpBatchBuf& batch, size_t want) {
     auto t0 = std::chrono::steady_clock::now();
     uint8_t buf[65536];
     size_t got = 0;
     while (got < want) {
+        const auto before = got;
         if (old_style) {
             sockaddr_storage from{};
             ssize_t n = udp_recv(fd, buf, sizeof(buf), from);
             if (n > 0) got++;
         } else {
             got += batch.recv(fd);
+        }
+        if (got == before) {
+            pollfd event{fd, POLLIN, 0};
+            if (poll(&event, 1, 1000) != 1 || !(event.revents & POLLIN)) {
+                std::fprintf(stderr, "UDP loopback: received %zu/%zu packets\n", got, want);
+                std::exit(EXIT_FAILURE);
+            }
         }
     }
     auto t1 = std::chrono::steady_clock::now();
@@ -47,10 +57,13 @@ std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
     for (size_t done = 0; done < kPackets; done += kChunk) {
         auto t0 = std::chrono::steady_clock::now();
         if (old_style) {
-            for (size_t i = 0; i < kChunk; i++) udp_send(tx_fd, pkt.data(), pkt.size(), dst);
+            for (size_t i = 0; i < kChunk; i++) {
+                if (udp_send(tx_fd, pkt.data(), pkt.size(), dst) != ssize_t(pkt.size()))
+                    std::exit(EXIT_FAILURE);
+            }
         } else {
             for (size_t i = 0; i < kChunk; i++) q.push(pkt.data(), pkt.size(), dst);
-            q.flush(tx_fd);
+            if (q.flush(tx_fd) != 0) std::exit(EXIT_FAILURE);
         }
         auto t1 = std::chrono::steady_clock::now();
         t_send += std::chrono::duration<double>(t1 - t0).count();

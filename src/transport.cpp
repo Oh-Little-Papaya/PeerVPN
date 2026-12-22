@@ -345,8 +345,7 @@ size_t UdpSendQueue::flush(int fd) {
         done += static_cast<size_t>(sent);
     }
     const size_t failed = spans_.size() - done;
-    spans_.clear();
-    arena_.clear();
+    clear();
     return failed;
 }
 
