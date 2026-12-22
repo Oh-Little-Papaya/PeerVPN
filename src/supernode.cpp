@@ -174,23 +174,24 @@ void Supernode::on_udp() {
         bool is_new = existing == nullptr;
         // 改进 7：注册来源地址变化（节点漫游 / NAT 映射变化）
         bool addr_changed = existing != nullptr && !addr_equal(existing->addr, from);
-        peers_.upsert(node_id, vip, from, pk);
+        Peer& registered = peers_.upsert(node_id, vip, from, pk);
         // 候选地址（改进 6/16）：观察到的注册来源地址置顶 + edge 上报的局域网地址
         // （v4/v6 均可），去重限量；每次注册刷新（局域网地址可能变化）
         std::vector<sockaddr_storage> extra;
         for (const auto& a : local_addrs) extra.push_back(addr_from_cand(a));
-        peers_.find_by_id(node_id)->cand_addrs = merge_candidate_addrs(from, extra);
+        registered.cand_addrs = merge_candidate_addrs(from, extra);
         if (is_new)
             log(LogLevel::Info, "register: node=%s vip=%s addr=%s candidates=%zu (peers=%zu)",
                 node_id_hex(node_id).c_str(), ip_to_string(vip).c_str(),
                 addr_to_string(from).c_str(),
-                peers_.find_by_id(node_id)->cand_addrs.size(), peers_.size());
+                registered.cand_addrs.size(), peers_.size());
 
         // REGISTER_ACK：分配的虚拟 IP + supernode 公钥（TOFU 用）+ 地址池网段（改进 12）
         // [+ v6 地址池（改进 16，配了 --pool-v6 才下发）]
         // + 当前全部已知 peer 列表，由 supernode 签名（改进 3，edge 验签防伪造/篡改）
         std::vector<PeerInfo> infos;
-        for (const auto& p : peers_.list()) infos.push_back(peer_to_info(p));
+        infos.reserve(peers_.size());
+        for (const auto& [id, p] : peers_.entries()) infos.push_back(peer_to_info(p));
         auto ack_payload =
             build_register_ack(vip, identity_.pk, pool_base_,
                                static_cast<uint8_t>(prefix_len_), pool6_, infos);
@@ -207,9 +208,9 @@ void Supernode::on_udp() {
         // 对端收到后向新地址探测打洞（Direct 保留实测地址、漫游回包到达即切换），
         // 明显快于心跳超时（kDirectTimeout，批次 9 起 15s）的被动收敛
         if (addr_changed) {
-            PeerInfo pi = peer_to_info(*peers_.find_by_id(node_id));
+            PeerInfo pi = peer_to_info(registered);
             size_t notified = 0;
-            for (const auto& p : peers_.list()) {
+            for (const auto& [id, p] : peers_.entries()) {
                 if (p.id == node_id) continue;
                 auto push = build_peer_info(identity_.pk, {pi});
                 control_sign(identity_, "PVPN-PINFO", kMsgPeerInfo, p.id, now_unix(), nullptr,
@@ -365,7 +366,7 @@ std::string Supernode::build_status() const {
                   bindings_.size());
     o += num;
     // 注册表：node_id / 虚拟 IP / 注册来源地址 / 打洞候选数 / 最近注册距今
-    for (const auto& p : peers_.list()) {
+    for (const auto& [id, p] : peers_.entries()) {
         o += "peer node_id=" + node_id_hex(p.id) + " vip=" + ip_to_string(p.vip);
         o += " addr=" + addr_to_string(p.addr);
         std::snprintf(num, sizeof(num), " candidates=%zu seen_age_s=%lld\n",

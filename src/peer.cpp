@@ -18,14 +18,21 @@ bool addr_is_unspecified(const sockaddr_storage& a) {
 }
 } // namespace
 
-void PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr,
+Peer& PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr,
                        const Ed25519Pk& pk) {
     Peer& p = peers_[id];
     p.id = id;
-    p.vip = vip;
+    update_vip(p, vip);
     p.addr = addr;
     p.pk = pk;
     p.last_seen = std::chrono::steady_clock::now();
+    return p;
+}
+
+void PeerTable::update_vip(Peer& peer, uint32_t vip) {
+    if (peer.vip != vip) by_vip_.erase({peer.vip, peer.id});
+    peer.vip = vip;
+    by_vip_.try_emplace({vip, peer.id}, &peer);
 }
 
 Peer* PeerTable::find_by_id(const NodeId& id) {
@@ -39,19 +46,13 @@ const Peer* PeerTable::find_by_id(const NodeId& id) const {
 }
 
 Peer* PeerTable::find_by_vip(uint32_t vip) {
-    for (auto& [id, p] : peers_) {
-        (void)id;
-        if (p.vip == vip) return &p;
-    }
-    return nullptr;
+    auto it = by_vip_.lower_bound({vip, NodeId{}});
+    return it != by_vip_.end() && it->first.first == vip ? it->second : nullptr;
 }
 
 const Peer* PeerTable::find_by_vip(uint32_t vip) const {
-    for (auto& [id, p] : peers_) {
-        (void)id;
-        if (p.vip == vip) return &p;
-    }
-    return nullptr;
+    auto it = by_vip_.lower_bound({vip, NodeId{}});
+    return it != by_vip_.end() && it->first.first == vip ? it->second : nullptr;
 }
 
 const Peer* PeerTable::find_by_addr(const sockaddr_storage& addr) const {
@@ -71,6 +72,7 @@ size_t PeerTable::expire(std::chrono::seconds timeout) {
     size_t removed = 0;
     for (auto it = peers_.begin(); it != peers_.end();) {
         if (now - it->second.last_seen > timeout) {
+            by_vip_.erase({it->second.vip, it->first});
             it = peers_.erase(it);
             removed++;
         } else {
@@ -78,16 +80,6 @@ size_t PeerTable::expire(std::chrono::seconds timeout) {
         }
     }
     return removed;
-}
-
-std::vector<Peer> PeerTable::list() const {
-    std::vector<Peer> out;
-    out.reserve(peers_.size());
-    for (const auto& [id, p] : peers_) {
-        (void)id;
-        out.push_back(p);
-    }
-    return out;
 }
 
 bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_storage& from) {

@@ -221,6 +221,9 @@ static void test_parse_addr_v6() {
     assert(!parse_addr("[2001:db8::1]:99999", a));
     assert(!parse_addr("1.2.3.4:0x10", a));
     assert(!parse_addr("", a));
+    assert(!parse_addr("1.2.3.4: 9000", a));
+    assert(!parse_addr("1.2.3.4:+9000", a));
+    assert(!parse_addr(std::string("1.2.3.4:9\0x", 11), a));
 
     // AddrCand 互转往返（v4/v6）
     auto c4 = addr_to_cand(make_addr(0x0a000002, 40000));
@@ -254,12 +257,34 @@ static void test_v6_route_lookup() {
     assert(!ip6_in_pool(ext, pool, 64));
 }
 
+// 重注册、漫游换址和过期后，VIP 索引必须始终与主表一致。
+static void test_vip_index() {
+    PeerTable peers;
+    const PeerTable& view = peers;
+    auto addr = test_addr("192.0.2.1", 9000);
+    NodeId a{1}, b{2};
+    auto& second = peers.upsert(b, 7, addr, {});
+    auto& first = peers.upsert(a, 7, addr, {});
+    assert(view.find_by_vip(7) == &first);
+    peers.upsert(a, 8, addr, {});
+    assert(peers.find_by_vip(7) == &second);
+    assert(peers.find_by_vip(8) == &first);
+    peers.update_vip(first, 9);
+    assert(view.find_by_vip(8) == nullptr);
+    assert(view.find_by_vip(9) == &first);
+    first.last_seen -= std::chrono::seconds(61);
+    assert(peers.expire(std::chrono::seconds(60)) == 1);
+    assert(peers.find_by_vip(9) == nullptr);
+    assert(peers.find_by_vip(7) == &second);
+}
+
 int main() {
     test_merge_candidate_addrs();
     test_spray_ports();
     test_find_by_addr_candidates();
     test_peer_expire();
     test_peer_lookup();
+    test_vip_index();
     test_relay_source_ok_candidates();
     test_parse_addr_v6();
     test_v6_route_lookup();

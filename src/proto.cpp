@@ -120,13 +120,20 @@ bool TlvReader::next(uint8_t& tag, const uint8_t*& value, uint16_t& len) {
 
 // ---------- 外层头部 ----------
 
+std::array<uint8_t, kHeaderLen> encode_header(const Header& h) {
+    std::array<uint8_t, kHeaderLen> header{};
+    header[0] = h.type;
+    std::memcpy(header.data() + 1, h.dst.data(), h.dst.size());
+    std::memcpy(header.data() + 1 + h.dst.size(), h.src.data(), h.src.size());
+    header[kHeaderTtlOffset] = h.ttl;
+    return header;
+}
+
 std::vector<uint8_t> encode_packet(const Header& h, const std::vector<uint8_t>& payload) {
+    auto header = encode_header(h);
     std::vector<uint8_t> out;
     out.reserve(kHeaderLen + payload.size());
-    out.push_back(h.type);
-    out.insert(out.end(), h.dst.begin(), h.dst.end());
-    out.insert(out.end(), h.src.begin(), h.src.end());
-    out.push_back(h.ttl);
+    out.insert(out.end(), header.begin(), header.end());
     out.insert(out.end(), payload.begin(), payload.end());
     return out;
 }
@@ -136,7 +143,7 @@ bool decode_header(const uint8_t* data, size_t len, Header& h) {
     h.type = data[0];
     std::memcpy(h.dst.data(), data + 1, 16);
     std::memcpy(h.src.data(), data + 17, 16);
-    h.ttl = data[33];
+    h.ttl = data[kHeaderTtlOffset];
     return true;
 }
 

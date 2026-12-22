@@ -91,7 +91,11 @@ struct Peer {
 
 class PeerTable {
 public:
-    void upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr, const Ed25519Pk& pk);
+    PeerTable() = default;
+    PeerTable(const PeerTable&) = delete;
+    PeerTable& operator=(const PeerTable&) = delete;
+    Peer& upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr, const Ed25519Pk& pk);
+    void update_vip(Peer& peer, uint32_t vip);
     Peer* find_by_id(const NodeId& id);
     const Peer* find_by_id(const NodeId& id) const;
     Peer* find_by_vip(uint32_t vip);
@@ -108,11 +112,13 @@ public:
     }
     // 删除 last_seen 早于 timeout 的 peer，返回删除数量
     size_t expire(std::chrono::seconds timeout);
-    std::vector<Peer> list() const;
+    const auto& entries() const { return peers_; }
     size_t size() const { return peers_.size(); }
 
 private:
     std::map<NodeId, Peer> peers_;
+    // 主表的节点地址稳定。VIP 相同时保持原先按 node_id 最小者优先的顺序。
+    std::map<std::pair<uint32_t, NodeId>, Peer*> by_vip_;
 };
 
 // 改进 4：中继源端认证——src 必须已注册，且其注册 UDP 地址 == 包来源地址

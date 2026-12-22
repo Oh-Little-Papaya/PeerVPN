@@ -77,7 +77,8 @@ bool parse_addr(const std::string& s, sockaddr_storage& out) {
         port = s.substr(colon + 1);
         if (ip.find(':') != std::string::npos) return false;  // v6 字面量必须带方括号（消歧）
     }
-    if (ip.empty() || port.empty()) return false;
+    if (ip.empty() || port.empty() || s.find('\0') != s.npos ||
+        port.find_first_not_of("0123456789") != port.npos) return false;
     char* end = nullptr;
     long p = std::strtol(port.c_str(), &end, 10);
     if (end == port.c_str() || *end != '\0' || p < 0 || p > 65535) return false;
@@ -311,7 +312,6 @@ void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_storage& to)
 }
 
 size_t UdpSendQueue::flush(int fd) {
-    size_t failed = 0;
     size_t done = 0;
     const bool v6sock = sock_is_v6(fd);
     while (done < spans_.size()) {
@@ -340,14 +340,11 @@ size_t UdpSendQueue::flush(int fd) {
             mh.msg_iovlen = 1;
         }
         int sent = sendmmsg(fd, hdrs, static_cast<unsigned int>(chunk), MSG_DONTWAIT);
-        if (sent <= 0) {
-            // EAGAIN（socket 发送缓冲打满）等：本批及剩余全部丢弃，UDP 尽力而为不重传
-            failed += spans_.size() - done;
-            break;
-        }
+        if (sent <= 0) break;  // EAGAIN 等：丢弃未发送的尾部，避免忙等
+        // 部分成功时下轮从首个未发送的包继续，此时不能提前把它们计为丢包。
         done += static_cast<size_t>(sent);
-        failed += chunk - static_cast<size_t>(sent);  // 部分成功：未发出的丢弃计数
     }
+    const size_t failed = spans_.size() - done;
     spans_.clear();
     arena_.clear();
     return failed;

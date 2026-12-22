@@ -1,7 +1,9 @@
 // 配置文件解析器 + --config 集成单元测试（改进 19，覆盖 src/configfile.cpp / src/config.cpp）
 #include <cassert>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -9,6 +11,7 @@
 #include <unistd.h>
 
 #include "../src/config.h"
+#include "../src/crypto.h"
 #include "../src/configfile.h"
 
 using namespace pvpn;
@@ -160,43 +163,30 @@ listen = 1.2.3.4:9000   # 其他角色的节不生效
     }
 }
 
-// 配置文件里的非法值（坏布尔/坏 psk/标量写成数组）同样报错
+static std::string args_error(std::vector<std::string> args) {
+    try {
+        run_args(args);
+    } catch (const std::invalid_argument& e) {
+        return e.what();
+    }
+    assert(false);
+    return {};
+}
+
+// 配置文件的值类型、语法错误应指出具体字段。
+static void expect_config_error(const std::string& body, const std::string& key) {
+    auto conf = write_conf("invalid.conf", "supernode = [\"1.1.1.1:9000\"]\n" + body);
+    auto msg = args_error({"peervpn", "edge", "--config", conf});
+    assert(msg.find(key) != std::string::npos);
+}
+
 static void test_config_bad_values() {
-    bool threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badbool.conf", "supernode = [\"1.1.1.1:9000\"]\nexit_node = yes\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badpsk.conf", "supernode = [\"1.1.1.1:9000\"]\npsk = zz\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badarr.conf", "supernode = \"1.1.1.1:9000\"\n")});  // 须为数组
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-
-    // edge 缺 supernode（配置文件也没给）仍然报错
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config", write_conf("nosn.conf", "name = x\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
+    expect_config_error("exit_node = yes", "exit_node");
+    expect_config_error("psk = zz", "psk");
+    expect_config_error("tun = [\"pvpn0\"]", "tun");
+    expect_config_error("route = \"10.0.0.0/24\"", "route");
+    auto conf = write_conf("nosn.conf", "name = x\n");
+    assert(!args_error({"peervpn", "edge", "--config", conf}).empty());
 }
 
 // 改进 21：--sn-fingerprint / --show-fingerprint 解析（CLI、配置文件、非法值）
@@ -226,48 +216,16 @@ static void test_sn_fingerprint_args() {
         Config cfg = run_args({"peervpn", "supernode", "--show-fingerprint"});
         assert(cfg.show_fingerprint);
     }
-    // 非法值全部抛 invalid_argument
-    bool threw = false;
-    try {
-        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--sn-fingerprint", fp128});
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    for (const auto& spec : {fp128, "1.2.3.4:9000=" + fp128, std::string("1.2.3.4:9000")}) {
+        assert(args_error({"peervpn", "edge", "1.2.3.4", "--sn-fingerprint", spec})
+                   .find("--sn-fingerprint") != std::string::npos);
     }
-    assert(threw);  // 指纹非 64hex
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--sn-fingerprint",
-                  "1.2.3.4:9000"});  // 缺 =指纹
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-    threw = false;
-    try {
-        run_args({"peervpn", "supernode", "--sn-fingerprint", "1.2.3.4:9000=" + fp64});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);  // --sn-fingerprint 是 edge 参数
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--supernode", "1.2.3.4:9000", "--show-fingerprint"});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);  // --show-fingerprint 是 supernode 参数
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badfp.conf", "supernode = [\"1.2.3.4:9000\"]\n"
-                                           "sn_fingerprint = [\"bad\"]\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);  // 配置文件里的坏指纹同样报错
+    assert(!args_error({"peervpn", "supernode", "--sn-fingerprint", "1.2.3.4:9000=" + fp64}).empty());
+    assert(!args_error({"peervpn", "edge", "1.2.3.4", "--show-fingerprint"}).empty());
+    expect_config_error("sn_fingerprint = [\"bad\"]", "sn_fingerprint");
 }
 
-// 改进 24：[acl] 节集成——edge 生效（规则原文/默认策略进 Config，合法性加载时校验），
+// 改进 24：[acl] 节集成——edge 生效（规则和策略直接编译到 Config），
 // supernode 忽略；畸形规则/非法 default 抛 invalid_argument
 static void test_acl_config() {
     std::string conf = write_conf("acl.conf", R"(
@@ -280,46 +238,154 @@ unknown_acl_key = 1   # 未知 key 告警忽略，不报错
 )");
     {
         Config cfg = run_args({"peervpn", "edge", "--config", conf});
-        assert(cfg.acl_configured);
-        assert(cfg.acl_default == "accept");
-        assert(cfg.acl_rules.size() == 3);
-        assert(cfg.acl_rules[1] == "* -> 10.0.0.4:22");
+        assert(cfg.acl.configured);
+        assert(cfg.acl.default_accept);
+        assert(cfg.acl.rules.size() == 3);
+        assert(cfg.acl.rules[1].has_port && cfg.acl.rules[1].port == 22);
+        assert(cfg.acl.rules[1].src.any && cfg.acl.rules[1].dst.net[3] == 4);
+        assert(cfg.acl.rules[2].dst.prefix == 24);
     }
     // supernode 角色忽略 [acl]（中继不解密 DATA，无执行点）
     {
         Config cfg = run_args({"peervpn", "supernode", "--config", conf});
-        assert(!cfg.acl_configured);
-        assert(cfg.acl_rules.empty());
+        assert(!cfg.acl.configured);
+        assert(cfg.acl.rules.empty());
     }
-    // 畸形规则 / 非法 default 加载即报错
-    bool threw = false;
+    for (const auto* body : {"[acl]", "[acl]\n# no rules\n[edge]\nname = test"}) {
+        auto path = write_conf("empty-acl.conf", body);
+        auto edge = run_args({"peervpn", "edge", "192.0.2.1", "--config", path});
+        assert(edge.acl.configured && !edge.acl.default_accept && edge.acl.rules.empty());
+        assert(!edge.acl.allow(false, {}, false, {}, 22));
+        assert(!run_args({"peervpn", "supernode", "--config", path}).acl.configured);
+    }
+    auto path = write_conf("absent-acl.conf", "# [acl]\n");
+    assert(!run_args({"peervpn", "edge", "192.0.2.1", "--config", path}).acl.configured);
+    expect_config_error("[acl]\nallow = [\"10.0.0.2\"]", "acl.allow");
+    expect_config_error("[acl]\ndefault = \"drop\"", "acl.default");
+    expect_config_error("[acl]\nallow = \"* -> 10.0.0.4\"", "acl.allow");
+}
+
+// CLI 先收集再覆盖，--config 出现在中间或末尾也不改变优先级。
+static void test_option_precedence() {
+    const std::string conf = write_conf("options.conf", R"(
+data_dir = "/common"
+[edge]
+supernode = ["10.1.2.3:9000"]
+route = ["10.2.0.0/16"]
+route_snat = true
+symmetric_spray = false
+exit_via = "10.0.0.2"
+[supernode]
+listen = [::]:9000
+pool_v6 = fd00:10::/64
+[acl]
+allow = ["* -> 10.0.0.4:22"]
+)");
+    auto cfg = run_args({"peervpn", "edge", "--route", "10.9.0.0/16", "--route-snat",
+                         "--config", conf, "--route", "fd00:1::/64", "--no-route-snat",
+                         "--symmetric-spray", "--supernode", "10.1.2.4:9000",
+                         "--supernode", "[2001:db8::1]:9000", "--psk", std::string(64, 'A')});
+    assert(!cfg.route_snat && cfg.symmetric_spray);
+    assert(cfg.use_exit && cfg.exit_via == "10.0.0.2");
+    assert(cfg.supernodes == std::vector<std::string>({"10.1.2.4:9000", "[2001:db8::1]:9000"}));
+    assert(cfg.routes == std::vector<std::string>({"10.9.0.0/16", "fd00:1::/64"}));
+    assert(cfg.psk && cfg.psk->front() == 0xaa && cfg.psk->back() == 0xaa);
+    assert(cfg.acl.configured && !cfg.acl.default_accept);
+    std::array<uint8_t, 16> src{10, 0, 0, 3}, dst{10, 0, 0, 4};
+    assert(cfg.acl.allow(false, src, false, dst, 22));
+    assert(!cfg.acl.allow(false, src, false, dst, 80));
+
+    auto sn = run_args({"peervpn", "supernode", "--pool-v6", "fd00:20::/64", "--config", conf});
+    assert(sn.data_dir == "/common" && sn.listen == "[::]:9000" && sn.pool_v6 == "fd00:20::/64");
+    assert(!sn.acl.configured && sn.routes.empty());
+    auto edge = run_args({"peervpn", "edge", "--no-symmetric-spray", "--config", conf});
+    assert(edge.route_snat && !edge.symmetric_spray && edge.routes.size() == 1);
+
+    auto placeholder = write_conf("override.conf", R"(supernode = ["placeholder"])");
+    auto replacement = run_args({"peervpn", "edge", "192.0.2.1", "--config", placeholder});
+    assert(replacement.supernodes == std::vector<std::string>{"192.0.2.1:9000"});
+    assert(run_args({"peervpn", "supernode", "--config", placeholder}).role == Role::Supernode);
+    assert(!args_error({"peervpn", "edge", "--config", placeholder}).empty());
+    auto pins = write_conf("override-pin.conf", R"(sn_fingerprint = ["placeholder"])");
+    auto pinned = run_args({"peervpn", "edge", "--config", pins, "--supernode", "192.0.2.1",
+                            "--sn-fingerprint", "192.0.2.1=" + std::string(64, 'b')});
+    assert(pinned.sn_fingerprints == std::vector<std::string>{"192.0.2.1:9000=" + std::string(64, 'b')});
+}
+
+static void test_quick_start() {
+    auto sn = run_args({"peervpn", "supernode"});
+    assert(sn.listen == "0.0.0.0:9000" && sn.pool == "10.0.0.0/24");
+    const std::map<std::string, std::string> addresses = {
+        {"192.0.2.1", "192.0.2.1:9000"},
+        {"192.0.2.1:9001", "192.0.2.1:9001"},
+        {"2001:db8::1", "[2001:db8::1]:9000"},
+        {"[2001:db8::1]", "[2001:db8::1]:9000"},
+        {"[2001:db8::1]:9001", "[2001:db8::1]:9001"},
+    };
+    for (const auto& [input, expected] : addresses) {
+        auto conf = write_conf("simple.conf", "supernode = \"" + input + "\"\n");
+        auto simple = run_args({"peervpn", "edge", input});
+        auto flags = run_args({"peervpn", "edge", "--supernode", input});
+        auto file = run_args({"peervpn", "edge", "--config", conf});
+        assert(simple.supernodes == std::vector<std::string>{expected});
+        assert(flags.supernodes == simple.supernodes && file.supernodes == simple.supernodes);
+    }
+    auto conf = write_conf("many.conf", R"(supernode = ["192.0.2.1", "::1"])");
+    auto file = run_args({"peervpn", "edge", "--config", conf});
+    assert(file.supernodes == std::vector<std::string>({"192.0.2.1:9000", "[::1]:9000"}));
+    auto override = run_args({"peervpn", "edge", "192.0.2.2", "--config", conf,
+                              "--supernode", "192.0.2.3", "--sn-fingerprint",
+                              "192.0.2.2=" + std::string(64, 'a')});
+    assert(override.supernodes == std::vector<std::string>({"192.0.2.2:9000", "192.0.2.3:9000"}));
+    assert(override.sn_fingerprints.at(0) == "192.0.2.2:9000=" + std::string(64, 'a'));
+    for (const auto* bad : {"", "host", "1.2.3.4:", "1.2.3.4:0", "1.2.3.4:65536", "[::1"})
+        assert(args_error({"peervpn", "edge", bad}).find("--supernode") != std::string::npos);
+    assert(!args_error({"peervpn", "supernode", "192.0.2.1"}).empty());
+}
+
+static void test_help_and_errors() {
+    assert(usage().find("peervpn edge") != std::string::npos);
+    assert(usage("status").find("--socket") != std::string::npos);
+    assert(usage("edge").find("--no-route-snat") != std::string::npos);
+    assert(usage("edge").find("--pool") == std::string::npos);
+    assert(usage("supernode").find("--pool-v6") != std::string::npos);
+    assert(usage("supernode").find("--route") == std::string::npos);
+    assert(args_error({"peervpn", "edge", "--supernode", "--relay-only"})
+               .find("missing value for --supernode") != std::string::npos);
+    assert(args_error({"peervpn", "edge", "--bad-flag"}).find("--bad-flag") != std::string::npos);
+    auto error = args_error({"peervpn", "supernode", "--psk", "sensitive-key"});
+    assert(error.find("--psk") != std::string::npos && error.find("sensitive-key") == std::string::npos);
+    assert(args_error({"peervpn", "supernode", "--psk=sensitive-key"}).find("sensitive-key")
+           == std::string::npos);
+    assert(args_error({"peervpn", "--psk=sensitive-key"}).find("sensitive-key") == std::string::npos);
+    auto conf = write_conf("typed.conf", "[edge]\nroute_snat = off\n");
+    assert(args_error({"peervpn", "edge", "--config", conf}).find("typed.conf:2: edge.route_snat")
+           != std::string::npos);
+}
+
+static void test_init_network() {
+    auto path = g_tmpdir + "/peervpn.conf";
+    init_network("192.0.2.1", g_tmpdir, path);
+    struct stat info{};
+    assert(stat(path.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600);
+    auto server = run_args({"peervpn", "supernode", "--config", path});
+    auto client = run_args({"peervpn", "edge", "--config", path});
+    assert(server.listen == "0.0.0.0:9000");
+    assert(server.psk && client.psk == server.psk);
+    assert(client.supernodes == std::vector<std::string>{"192.0.2.1:9000"});
+    auto pin = pubkey_hex(load_or_create_identity(g_tmpdir).pk);
+    assert(client.sn_fingerprints == std::vector<std::string>{"192.0.2.1:9000=" + pin});
+    bool refused = false;
     try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badacl1.conf", "supernode = [\"1.1.1.1:9000\"]\n"
-                                             "[acl]\nallow = [\"10.0.0.2\"]\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
+        init_network("192.0.2.2", g_tmpdir, path);
+    } catch (const std::runtime_error&) {
+        refused = true;
     }
-    assert(threw);
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badacl2.conf", "supernode = [\"1.1.1.1:9000\"]\n"
-                                             "[acl]\ndefault = \"drop\"\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
-    // allow 写成标量同样报错
-    threw = false;
-    try {
-        run_args({"peervpn", "edge", "--config",
-                  write_conf("badacl3.conf", "supernode = [\"1.1.1.1:9000\"]\n"
-                                             "[acl]\nallow = \"* -> 10.0.0.4\"\n")});
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    assert(threw);
+    assert(refused && run_args({"peervpn", "edge", "--config", path}).psk == server.psk);
+    auto v6 = g_tmpdir + "/init-v6.conf";
+    init_network("[2001:db8::1]:9090", g_tmpdir, v6);
+    assert(run_args({"peervpn", "supernode", "--config", v6}).listen == "[::]:9090");
+    assert(run_args({"peervpn", "edge", "--config", v6}).supernodes.front() == "[2001:db8::1]:9090");
 }
 
 int main() {
@@ -336,6 +402,11 @@ int main() {
     test_config_bad_values();
     test_sn_fingerprint_args();
     test_acl_config();
+    test_option_precedence();
+    test_help_and_errors();
+    test_quick_start();
+    test_init_network();
+    std::filesystem::remove_all(g_tmpdir);
     std::printf("test_config PASSED\n");
     return 0;
 }

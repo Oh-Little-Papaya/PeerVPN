@@ -9,6 +9,7 @@
 // 标量不受影响）。key/section 名只允许 [A-Za-z0-9_-]。同 section+key 重复出现后者覆盖前者。
 // 畸形输入抛 std::invalid_argument（消息带 文件:行号）。
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -18,10 +19,15 @@ struct ConfValue {
     std::string str;               // 标量值（布尔为原文 "true"/"false"，解释交给使用方）
     std::vector<std::string> arr;  // 数组值（is_array 时有效）
     bool is_array = false;
+    int line = 0;  // 用于配置项的类型和取值诊断
 };
 
 class ConfFile {
 public:
+    // 即使节下没有键，也保留显式声明（例如空的 [acl]）。
+    void add_section(const std::string& name) { sections_.insert(name); }
+    bool has_section(const std::string& name) const { return sections_.count(name) != 0; }
+
     // 追加/覆盖条目（解析器与测试用）
     void set(std::string section, std::string key, ConfValue v);
 
@@ -37,6 +43,7 @@ private:
         std::string key;
         ConfValue v;
     };
+    std::set<std::string> sections_;
     std::vector<Entry> entries_;
 };
 

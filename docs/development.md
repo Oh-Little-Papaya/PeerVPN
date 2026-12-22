@@ -1,0 +1,38 @@
+# 构建与测试
+
+Linux，C++20、CMake 3.16 及以上、libsodium 开发包。Debian 和 Ubuntu 可安装 `g++ cmake make libsodium-dev`。缺头文件但已有运行库时，也可用 `bash third_party/fetch_libsodium.sh`。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j2
+(cd build && ctest --output-on-failure)
+```
+
+常规测试无需 root。隧道测试启动一个注册服务和两个设备进程，用真实回环 UDP 验证共享配置、握手、直连、中继和双栈数据。TUN 和状态查询通道以 socketpair 替代。网络规则测试记录命令和失败回滚，不修改主机路由。
+
+| 任务 | 命令 |
+| --- | --- |
+| 安装编译结果 | `sudo cmake --install build` |
+| Docker 全部 22 个网络场景 | `docker/run_tests.sh` |
+| 列出场景或只测 NAT 和子网 | `docker/run_tests.sh --list`、`docker/run_tests.sh --fast m4 s2` |
+| 6 个解析器模糊测试 | `tests/fuzz/run_fuzz.sh --seconds 10` |
+| 本地性能基准 | `./build/bench_data`、`./build/bench_mmsg` |
+| 端到端性能基准 | `bash docker/bench_e2e.sh` |
+
+Docker 场景使用真实 TUN、网络命名空间和防火墙，建议在专用测试机运行。日志在 `build/test-logs/`。
+
+## 从哪里读代码
+
+| 关注点 | 对应源码 |
+| --- | --- |
+| 帮助、接入、选项优先级 | `main.cpp`、`config.cpp`、`configfile.cpp` |
+| 注册、分配地址和中继 | `supernode.cpp`、`binding.cpp`、`edge_discovery.cpp` |
+| 事件分发、UDP 和 TUN | `edge.cpp`、`transport.cpp`、`tun.cpp` |
+| 直连、打洞和漫游 | `edge_punch.cpp`、`peer.cpp` |
+| 握手、换钥和协议 | `edge_session.cpp`、`crypto.cpp`、`proto.cpp` |
+| 收发、内层 IP 和访问控制 | `edge_data.cpp`、`ip_packet.h`、`acl.cpp` |
+| 多跳选路、出口与子网探测 | `edge_routing.cpp`、`routing.cpp`、`edge_probes.cpp` |
+| 出口、子网和系统规则 | `edge_gateway.cpp`、`network_rules.cpp` |
+| 运行状态 | `edge_status.cpp`、`status.cpp` |
+
+[设计与历史决策](design.md)记录了原理和早期实验。当前接口以 [使用指南](usage.md) 和各命令的 `--help` 为准。
