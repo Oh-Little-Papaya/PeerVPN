@@ -191,7 +191,7 @@ void init_network(const std::string& address, const std::string& data_dir,
         secure_zero(key.data(), key.size());
         const auto pin = pubkey_hex(identity.pk);
         int n = dprintf(fd, "psk = \"%s\"\n\n[supernode]\nlisten = \"%s\"\n\n[edge]\n"
-                        "supernode = \"%s\"\nsn_fingerprint = [\"%s=%s\"]\n",
+                        "supernode = [\"%s\"]\nsn_fingerprint = [\"%s=%s\"]\n",
                         hex, listen.c_str(), server.c_str(), server.c_str(), pin.c_str());
         secure_zero(hex, sizeof(hex));
         if (n < 0 || fsync(fd) != 0)

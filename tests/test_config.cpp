@@ -368,6 +368,8 @@ static void test_init_network() {
     init_network("192.0.2.1", g_tmpdir, path);
     struct stat info{};
     assert(stat(path.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600);
+    // 旧版 edge 只接受数组，生成的文件也应能用于滚动升级。
+    assert(to_map(parse_config_file(path)).at("edge.supernode").is_array);
     auto server = run_args({"peervpn", "supernode", "--config", path});
     auto client = run_args({"peervpn", "edge", "--config", path});
     assert(server.listen == "0.0.0.0:9000");
