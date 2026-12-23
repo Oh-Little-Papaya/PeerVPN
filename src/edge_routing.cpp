@@ -8,20 +8,19 @@ namespace {
 constexpr auto kRouteAdvertise = std::chrono::seconds(15);    // 周期通告间隔
 } // namespace
 
-bool Edge::route_send(const NodeId& dst, const uint8_t* data, size_t len, bool is_data) {
+bool Edge::route_send(Peer& peer, const uint8_t* data, size_t len, bool is_data) {
     if (cfg_.relay_only) {
         udp_tx_.push(data, len, sn_addr());
         return true;
     }
-    Peer* peer = peers_.find_by_id(dst);
     // 优先级 1：Direct 直连
-    if (peer != nullptr && peer->path.state == PathState::Direct) {
-        peer_xmit(*peer, data, len);
-        peer->path.last_tx = std::chrono::steady_clock::now();
+    if (peer.path.state == PathState::Direct) {
+        peer_xmit(peer, data, len);
+        peer.path.last_tx = std::chrono::steady_clock::now();
         return true;
     }
     // 优先级 2：多跳路由（下一跳必须是一跳可达的 peer）
-    const Route* r = routes_.find(dst);
+    const Route* r = routes_.find(peer.id);
     if (r != nullptr) {
         Peer* next = peers_.find_by_id(r->next_hop);
         if (next != nullptr && (next->path.state == PathState::Direct ||
@@ -31,7 +30,7 @@ bool Edge::route_send(const NodeId& dst, const uint8_t* data, size_t len, bool i
         }
     }
     // Punching：DATA 丢弃等打洞结果（控制消息照常走中继）
-    if (peer != nullptr && peer->path.state == PathState::Punching && is_data) return false;
+    if (peer.path.state == PathState::Punching && is_data) return false;
     // 优先级 3：supernode 中继
     udp_tx_.push(data, len, sn_addr());
     return true;
@@ -87,11 +86,10 @@ void Edge::on_route_tick() {
     // （最优消失时次优回填，该目的记录全部消失才判不可达并毒化传播）
     {
         std::set<NodeId> dead_nh;
-        for (const auto& r : routes_.list_all()) {
-            const Peer* p = peers_.find_by_id(r.next_hop);
-            bool reachable = p != nullptr && routing_plane_peer(p->path.state);
-            if (!reachable) dead_nh.insert(r.next_hop);
-        }
+        routes_.for_each_next_hop([&](const NodeId& nh) {
+            const Peer* p = peers_.find_by_id(nh);
+            if (!p || !routing_plane_peer(p->path.state)) dead_nh.insert(nh);
+        });
         for (const auto& nh : dead_nh) {
             std::vector<NodeId> gone, changed;
             routes_.remove_via(nh, &gone, &changed);

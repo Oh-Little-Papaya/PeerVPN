@@ -16,16 +16,19 @@ cmake --build build -j2
 | Docker 全部 23 个网络场景 | `docker/run_tests.sh` |
 | 列出场景或只测 NAT 和子网 | `docker/run_tests.sh --list`、`docker/run_tests.sh --fast m4 s2` |
 | 6 个模糊测试，每项 60 秒 | `tests/fuzz/run_fuzz.sh` |
-| 本地性能基准 | `./build/bench_data`、`./build/bench_mmsg` |
+| 节点、选路、子网与地址分配基准 | `./build/bench_tables` |
+| 封包、解包与批量收发基准 | `./build/bench_data`、`./build/bench_mmsg` |
 | 端到端性能基准 | `bash docker/bench_e2e.sh` |
 
 Docker 场景使用真实 TUN、网络命名空间和防火墙，建议在专用测试机运行。日志在 `build/test-logs/`。
+
+`bench_tables` 使用固定种子，分别测试 16、256、1,024 个节点。表中每个目的有 8 条路径，IPv4 和 IPv6 各有同等数量的网段。输出预热后 5 轮的单次操作耗时中位数和校验和。分配测试只测内存，最多 256 个地址。
 
 ## 自动测试
 
 每次推送分支时，[GitHub Actions](https://github.com/Oh-Little-Papaya/PeerVPN/actions/workflows/ci.yml) 测试该次推送的最新提交。外部 PR 也会触发测试。同仓库 PR 复用分支测试。
 
-Release、ASan/UBSan、模糊测试和 Docker 四组并行，任一组失败不取消其余组。Docker 包含安装和[首页](../README.md)的双向互通测试。三项性能基准记录实测值，不设机器相关的速度门槛。失败日志可在对应运行页下载，保留 7 天。
+Release、ASan/UBSan、模糊测试和 Docker 四组并行，任一组失败不取消其余组。Docker 包含安装和[首页](../README.md)的双向互通测试。四项性能基准记录实测值，不设机器相关的速度门槛。失败日志可在对应运行页下载，保留 7 天。
 
 ## 从哪里读代码
 

@@ -181,9 +181,9 @@ void Edge::refresh_subnet_routes() {
     }
     // 冲突告警：多节点宣告同一网段——选最优者生效，记录一次（恢复单 origin 后复位）
     for (const auto& [sk, origins] : subnet_routes_.all()) {
-        std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
         if (origins.size() > 1) {
             if (subnet_conflict_logged_.insert(sk).second) {
+                std::string cidr = cidr_to_string(sk.is_v6, sk.net, sk.prefix);
                 auto cur = subnet_best_.find(sk);
                 log(LogLevel::Warn,
                     "subnet %s advertised by %zu routers (conflict), using %s", cidr.c_str(),

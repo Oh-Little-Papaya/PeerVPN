@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstdio>
+#include <random>
 #include <set>
 
 #include "../src/peer.h"
@@ -122,7 +123,7 @@ static void test_find_by_addr_candidates() {
     auto pub = test_addr("203.0.113.9", 40000);
     peers.upsert(id, 0x0a000002, pub, pk);
     auto lan = test_addr("192.168.5.11", 40000);
-    peers.find_by_id(id)->cand_addrs = merge_candidate_addrs(pub, {lan});
+    peers.update_candidates(*peers.find_by_id(id), merge_candidate_addrs(pub, {lan}));
 
     assert(peers.find_by_addr(pub) != nullptr);  // 主地址
     assert(peers.find_by_addr(lan) != nullptr);  // 候选地址
@@ -188,7 +189,7 @@ static void test_relay_source_ok_candidates() {
     auto pub = test_addr("203.0.113.20", 40000);
     peers.upsert(id, 0x0a000008, pub, pk);
     auto lan = test_addr("192.168.8.20", 40000);
-    peers.find_by_id(id)->cand_addrs = merge_candidate_addrs(pub, {lan});
+    peers.update_candidates(*peers.find_by_id(id), merge_candidate_addrs(pub, {lan}));
 
     // find_by_addr 认候选地址（识别转发来源），但中继认证只认注册主地址
     assert(peers.find_by_addr(lan) != nullptr);
@@ -278,7 +279,62 @@ static void test_vip_index() {
     assert(peers.find_by_vip(7) == &second);
 }
 
+// 有序主表作为独立参照。覆盖扩容、重复地址、主地址与候选互换，以及批量过期。
+static void test_peer_indexes() {
+    PeerTable table;
+    std::mt19937 rng(9);
+    auto endpoint = [](unsigned i) {
+        if (i % 2) return make_addr(0xc0000200 + i, 9000 + i);
+        std::array<uint8_t, 16> v6{0xfd, 0xab};
+        v6.back() = uint8_t(i);
+        return make_addr6(v6, 9000 + i);
+    };
+    std::array<NodeId, 128> ids{};
+    for (auto& id : ids) {
+        for (auto& b : id) b = uint8_t(rng());
+        table.upsert(id, rng() % 64, endpoint(rng() % 64), {});
+    }
+    for (unsigned step = 0; step < 1200; ++step) {
+        const auto& id = ids[rng() % ids.size()];
+        Peer* p = table.find_by_id(id);
+        if (!p) p = &table.upsert(id, rng() % 64, endpoint(rng() % 64), {});
+        assert(p->id == id);
+        switch (rng() % 5) {
+            case 0: table.update_vip(*p, rng() % 64); break;
+            case 1: table.update_addr(*p, endpoint(rng() % 64)); break;
+            case 2: table.update_candidates(*p, {p->addr, endpoint(rng() % 64)}); break;
+            case 3: table.update_candidates(*p, {}); break;
+            default:
+                p->last_seen -= std::chrono::seconds(120);
+                assert(table.expire(std::chrono::seconds(60)) == 1);
+                assert(table.find_by_id(id) == nullptr);
+        }
+        if (step % 10 != 0) continue;
+        for (unsigned i = 0; i < 65; ++i) {
+            auto addr = endpoint(i);
+            const Peer* by_vip = nullptr;
+            const Peer* by_addr = nullptr;
+            for (const auto& [key, item] : table.entries()) {
+                if (!by_vip && item.vip == i) by_vip = &item;
+                if (by_addr) continue;
+                if (addr_equal(item.addr, addr)) by_addr = &item;
+                for (const auto& candidate : item.cand_addrs)
+                    if (addr_equal(candidate, addr)) by_addr = &item;
+            }
+            assert(table.find_by_vip(i) == by_vip);
+            assert(table.find_by_addr(addr) == by_addr);
+        }
+    }
+    const auto count = table.size();
+    assert(table.expire(std::chrono::seconds(-1)) == count);
+    for (unsigned i = 0; i < 64; ++i) {
+        assert(!table.find_by_vip(i));
+        assert(!table.find_by_addr(endpoint(i)));
+    }
+}
+
 int main() {
+    test_peer_indexes();
     test_merge_candidate_addrs();
     test_spray_ports();
     test_find_by_addr_candidates();

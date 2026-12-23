@@ -38,6 +38,7 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error
           timeout 120 ./build/bench_data
           timeout 120 ./build/bench_mmsg
+          timeout 120 ./build/bench_tables
 
       - name: ASan 和 UBSan 全量测试
         if: matrix.suite == 'sanitizers'

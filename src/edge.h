@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "config.h"
@@ -57,8 +58,8 @@ private:
     // 学习 peer（REGISTER_ACK 只入表；PEER_INFO 推送另由调用方触发打洞）。
     // 返回表内条目；是自己是 nullptr。
     Peer* learn_peer(const PeerInfo& p);
-    // 本地发出的报文按优先级选路发往 dst；is_data=true 时 Punching 状态下丢弃（返回 false）
-    bool route_send(const NodeId& dst, const uint8_t* data, size_t len, bool is_data);
+    // 本地发出的报文按优先级选路发往 peer；is_data=true 时 Punching 状态下丢弃（返回 false）
+    bool route_send(Peer& peer, const uint8_t* data, size_t len, bool is_data);
     // 经某个一跳 peer 转发：Direct 直发，否则经 supernode 转给它
     void send_via_peer(Peer& next, const uint8_t* data, size_t len);
     // 转发 dst 不是本节点的包（ttl-1，payload 不动）
@@ -150,7 +151,7 @@ private:
     void handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
                                const sockaddr_storage& from);
     // raw_header 指向报文起始的 34B 外层头部（作为 AAD）
-    void handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
+    void handle_data(const Header& h, const uint8_t* raw_header, uint8_t* payload,
                      size_t len, const sockaddr_storage& from);
 
     Config cfg_;
@@ -258,7 +259,12 @@ private:
     // 网段撤回持有窗口（(网段, origin) -> 不可达通告持有截止时间），触发更新传播用
     std::map<std::pair<SubnetKey, NodeId>, TimePoint>
         poisoned_subnets_;
-    std::map<SubnetKey, NodeId> subnet_best_;   // 各网段当前生效的最优 origin（全零行不出现）
+    struct SubnetHash {
+        size_t operator()(const SubnetKey& sk) const noexcept {
+            return NodeHash{}(sk.net) ^ (size_t(sk.prefix) << 1) ^ sk.is_v6;
+        }
+    };
+    std::unordered_map<SubnetKey, NodeId, SubnetHash> subnet_best_;   // 各网段当前生效的最优 origin（全零行不出现）
     std::set<SubnetKey> subnet_conflict_logged_;  // 多 origin 冲突已告警的网段（去重）
 
     // 状态查询 IPC（unix socket，默认 <data-dir>/peervpn.sock）+ 收发计数

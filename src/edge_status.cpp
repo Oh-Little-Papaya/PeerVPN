@@ -91,16 +91,16 @@ std::string Edge::build_status() const {
     // 子网路由——本机宣告的网段 + 学到的网段路由（最优 origin 与跳数）
     for (const auto& sk : local_subnets_)
         o += "route_advertised=" + cidr_to_string(sk.is_v6, sk.net, sk.prefix) + "\n";
-    for (const auto& [sk, best] : subnet_best_) {
+    // 按有序路由簿展示，避免哈希桶顺序影响状态快照。
+    for (const auto& [sk, origins] : subnet_routes_.all()) {
+        auto current = subnet_best_.find(sk);
+        if (current == subnet_best_.end()) continue;
+        const auto& best = current->second;
         o += "subnet_route net=" + cidr_to_string(sk.is_v6, sk.net, sk.prefix);
         o += " via=" + node_id_hex(best);
-        auto sit = subnet_routes_.all().find(sk);
-        if (sit != subnet_routes_.all().end()) {
-            auto oit = sit->second.find(best);
-            if (oit != sit->second.end()) {
-                std::snprintf(num, sizeof(num), " hops=%d", oit->second.best_hops());
-                o += num;
-            }
+        if (auto oit = origins.find(best); oit != origins.end()) {
+            std::snprintf(num, sizeof(num), " hops=%d", oit->second.best_hops());
+            o += num;
         }
         o += "\n";
     }

@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 using namespace pvpn;
@@ -15,26 +16,48 @@ int main() {
     assert(getsockname(rx, reinterpret_cast<sockaddr*>(&bound), &len) == 0);
     auto dst = make_addr(INADDR_LOOPBACK, addr_port(bound));
 
-    UdpSendQueue queue;
-    assert(queue.flush(tx) == 0);
+    UdpSendQueue queue(tx);
+    assert(queue.flush() == 0);
 
     // 目的端口 0 使 sendmmsg 只成功发送首包，再次发送剩余部分时返回错误。
     // 失败计数只能包含两个未发送的包，否则调用方的 size - failed 会下溢。
     queue.push("a", 1, dst);
     queue.push("b", 1, local);
     queue.push("c", 1, dst);
-    assert(queue.flush(tx) == 2);
+    assert(queue.flush() == 2);
     assert(queue.empty() && queue.pending_bytes() == 0);
     UdpBatchBuf batch;
     assert(batch.recv(rx) == 1);
     assert(batch.len(0) == 1 && batch.data(0)[0] == 'a');
+
+    // 控制包和转发包共用一队，混排后仍按原顺序发送，统计和清理涵盖两种缓冲。
+    queue.push("one", 3, dst);
+    queue.forward(batch, 0, dst);
+    queue.push("two", 3, dst);
+    assert(queue.pending_bytes() == 7);
+    assert(queue.flush() == 0 && queue.pending_bytes() == 0);
+    assert(batch.recv(rx) == 3);
+    assert(batch.len(0) == 3 && std::memcmp(batch.data(0), "one", 3) == 0);
+    assert(batch.len(1) == 1 && batch.data(1)[0] == 'a');
+    assert(batch.len(2) == 3 && std::memcmp(batch.data(2), "two", 3) == 0);
+    queue.forward(batch, 2, dst);
+    queue.clear();
+    assert(queue.empty() && queue.pending_bytes() == 0);
+    // 即使内核启用双栈，也单独验证原生 IPv4 socket 的发送分支。
+    int v4 = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(v4 >= 0);
+    UdpSendQueue native(v4);
+    native.push("v4", 2, dst);
+    assert(native.flush() == 0 && batch.recv(rx) == 1);
+    assert(batch.len(0) == 2 && std::memcmp(batch.data(0), "v4", 2) == 0);
+    close(v4);
 
     // 复用队列跨批发送，完整收到且顺序不变。
     for (size_t i = 0; i <= kUdpBatchMax; ++i) {
         auto seq = static_cast<uint8_t>(i);
         queue.push(&seq, 1, dst);
     }
-    assert(queue.flush(tx) == 0);
+    assert(queue.flush() == 0);
     size_t received = 0;
     while (size_t n = batch.recv(rx)) {
         for (size_t i = 0; i < n; ++i) {
@@ -44,8 +67,9 @@ int main() {
     }
     assert(received == kUdpBatchMax + 1);
 
-    queue.push("d", 1, dst);
-    assert(queue.flush(-1) == 1 && queue.empty());
+    UdpSendQueue invalid;
+    invalid.push("d", 1, dst);
+    assert(invalid.flush() == 1 && invalid.empty());
     close(rx);
     close(tx);
     std::puts("test_transport: all tests PASSED");

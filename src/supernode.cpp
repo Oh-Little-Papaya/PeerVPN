@@ -56,8 +56,9 @@ Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
     int host_bits = 32 - prefix;
     uint32_t mask = host_bits == 32 ? 0 : (~0u) << host_bits;
     pool_base_ = base & mask;
-    pool_last_ = pool_base_ + ((1u << host_bits) - 1) - 1;  // 去掉广播地址
-    self_vip_ = pool_base_ + 1;                             // supernode 占第一个地址
+    uint32_t last = pool_base_ + ((1u << host_bits) - 2);  // 去掉广播地址
+    self_vip_ = pool_base_ + 1;  // supernode 占第一个地址
+    bindings_ = BindingTable(pool_base_, last, self_vip_);
     // 非私网地址池只警告不拒绝（RFC1918 + CGNAT 之外多半是配错）
     bool is_private = (pool_base_ & 0xff000000u) == 0x0a000000u ||    // 10.0.0.0/8
                       (pool_base_ & 0xfff00000u) == 0xac100000u ||    // 172.16.0.0/12
@@ -98,11 +99,10 @@ Supernode::Supernode(const Config& cfg) : cfg_(cfg) {
 // 地址分配策略在 binding.cpp（改进 13 起单测可覆盖）；这里只负责分配变化后的持久化
 uint32_t Supernode::allocate_vip(const NodeId& id, std::optional<uint32_t> want) {
     bool changed = false;
-    uint32_t vip = pvpn::allocate_vip(bindings_, pool_base_, pool_last_, self_vip_, id, want,
-                                      changed);
+    uint32_t vip = bindings_.allocate(id, want, changed);
     if (changed) {
         try {
-            bindings_save(bindings_path_, bindings_);
+            bindings_.save(bindings_path_);
         } catch (const std::exception& e) {
             // 持久化失败不影响本次分配（重启后该绑定丢失，退化为旧行为），但必须有日志
             log(LogLevel::Error, "persist bindings failed: %s", e.what());
@@ -131,7 +131,7 @@ void Supernode::on_udp() {
             continue;
         }
         if (h.type != kMsgRegister) {
-            relay_forward(buf, n, h, from);
+            relay_forward(i, h);
             continue;
         }
 
@@ -179,7 +179,7 @@ void Supernode::on_udp() {
         // （v4/v6 均可），去重限量；每次注册刷新（局域网地址可能变化）
         std::vector<sockaddr_storage> extra;
         for (const auto& a : local_addrs) extra.push_back(addr_from_cand(a));
-        registered.cand_addrs = merge_candidate_addrs(from, extra);
+        peers_.update_candidates(registered, merge_candidate_addrs(from, extra));
         if (is_new)
             log(LogLevel::Info, "register: node=%s vip=%s addr=%s candidates=%zu (peers=%zu)",
                 node_id_hex(node_id).c_str(), ip_to_string(vip).c_str(),
@@ -230,7 +230,7 @@ void Supernode::on_udp() {
     // 本批收包产生的全部发送一次刷出（改进 15）；失败包计数告警（UDP 尽力而为）
     if (!udp_tx_.empty()) {
         size_t n = udp_tx_.size();
-        size_t failed = udp_tx_.flush(udp_fd_);
+        size_t failed = udp_tx_.flush();
         st_udp_tx_pkts_ += n - failed;  // 改进 17 统计
         if (failed > 0)
             log(LogLevel::Warn, "udp send: %zu packet(s) dropped (socket send buffer full?)",
@@ -299,8 +299,9 @@ void Supernode::handle_peer_query(const Header& h, const uint8_t* payload, size_
     }
 }
 
-void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
-                              const sockaddr_storage& from) {
+void Supernode::relay_forward(size_t slot, const Header& h) {
+    const auto& from = udp_rx_.from(slot);
+    const size_t n = udp_rx_.len(slot);
     NodeId zero{};
     // dst 是自己或全零：发给 supernode 的控制消息，不认识的类型直接丢
     if (h.dst == identity_.id || h.dst == zero) return;
@@ -327,8 +328,9 @@ void Supernode::relay_forward(uint8_t* buf, size_t n, const Header& h,
         return;
     }
     if (addr_equal(target->addr, from)) return;  // 发回来源会形成环路
-    buf[33]--;  // ttl-1（外层头部偏移 33，payload 原样不动）
-    udp_tx_.push(buf, n, target->addr);
+    udp_rx_.data(slot)[kHeaderTtlOffset]--;
+    // on_udp 在本批结束时同步发送，期间接收槽一直有效。
+    udp_tx_.forward(udp_rx_, slot, target->addr);
     st_relay_pkts_++;     // 改进 17 统计
     st_relay_bytes_ += n;
     // 逐包日志限速（M7）：1s 窗口最多一条，抑制数随下一条输出
@@ -387,12 +389,13 @@ std::string Supernode::build_status() const {
 
 int Supernode::run() {
     identity_ = load_or_create_identity(cfg_.data_dir);
-    bindings_load(bindings_path_, bindings_);  // 改进 13：恢复重启前的地址绑定（不存在则空表）
+    bindings_.load(bindings_path_);  // 改进 13：恢复重启前的地址绑定（不存在则空表）
     started_ = std::chrono::steady_clock::now();
     sockaddr_storage listen_addr{};
     if (!parse_addr(cfg_.listen, listen_addr))
         throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);
     udp_fd_ = udp_socket_bind(listen_addr);
+    udp_tx_ = UdpSendQueue(udp_fd_);
     log(LogLevel::Info, "supernode listening on %s, node_id=%s, pool %s (self vip %s)%s%s",
         addr_to_string(listen_addr).c_str(), node_id_hex(identity_.id).c_str(),
         cfg_.pool.c_str(), ip_to_string(self_vip_).c_str(),

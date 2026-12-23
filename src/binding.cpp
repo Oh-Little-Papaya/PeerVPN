@@ -8,7 +8,7 @@
 
 namespace pvpn {
 
-bool bindings_load(const std::string& path, std::map<NodeId, uint32_t>& out) {
+bool BindingTable::load(const std::string& path) {
     std::ifstream in(path);
     if (!in.is_open()) return false;  // 首次启动没有绑定文件，正常
     std::string line;
@@ -29,7 +29,7 @@ bool bindings_load(const std::string& path, std::map<NodeId, uint32_t>& out) {
             log(LogLevel::Warn, "bindings %s:%zu: malformed line, skipped", path.c_str(), lineno);
             continue;
         }
-        if (out.emplace(id, vip).second) loaded++;
+        if (insert(id, vip)) loaded++;
     }
     if (in.bad())
         throw std::runtime_error("read bindings failed: " + path);
@@ -38,13 +38,13 @@ bool bindings_load(const std::string& path, std::map<NodeId, uint32_t>& out) {
     return true;
 }
 
-void bindings_save(const std::string& path, const std::map<NodeId, uint32_t>& bindings) {
+void BindingTable::save(const std::string& path) const {
     std::string tmp = path + ".tmp";
     {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out.is_open())
             throw std::runtime_error("write bindings failed: " + tmp);
-        for (const auto& [id, vip] : bindings)
+        for (const auto& [id, vip] : rows_)
             out << node_id_hex(id) << ' ' << ip_to_string(vip) << '\n';
         out.flush();
         if (!out)
@@ -54,58 +54,59 @@ void bindings_save(const std::string& path, const std::map<NodeId, uint32_t>& bi
         throw std::runtime_error("rename bindings failed: " + path);
 }
 
-uint32_t allocate_vip(std::map<NodeId, uint32_t>& bindings, uint32_t pool_base,
-                      uint32_t pool_last, uint32_t self_vip, const NodeId& id,
-                      std::optional<uint32_t> want, bool& changed) {
+bool BindingTable::insert(const NodeId& id, uint32_t ip) {
+    auto [row, added] = rows_.try_emplace(id, ip);
+    if (!added) return false;
+    if (in_pool(ip)) {
+        try {
+            ++refs_[ip];
+        } catch (...) {
+            rows_.erase(row);
+            throw;
+        }
+        if (ip == next_) ++next_;
+    }
+    return true;
+}
+
+void BindingTable::release(uint32_t ip) {
+    auto it = refs_.find(ip);
+    if (it == refs_.end() || --it->second != 0) return;
+    refs_.erase(it);
+    if (ip < next_) next_ = ip;
+}
+
+uint32_t BindingTable::allocate(const NodeId& id, std::optional<uint32_t> want, bool& changed) {
     changed = false;
-    auto in_pool = [&](uint32_t ip) { return ip >= pool_base + 1 && ip <= pool_last; };
-    auto it = bindings.find(id);
-    if (it != bindings.end()) {
-        // 多 SN（M7）：edge 带来的 IP 不在本池 => 是经其他 SN 分配的权威地址，更新记录
-        if (want.has_value() && !in_pool(*want) && it->second != *want) {
+    const bool foreign = want && !in_pool(*want);
+    auto it = rows_.find(id);
+    if (it != rows_.end()) {
+        if (foreign && it->second != *want) {
             log(LogLevel::Info, "record binding update: node=%s vip %s -> %s (allocated elsewhere)",
                 node_id_hex(id).c_str(), ip_to_string(it->second).c_str(),
                 ip_to_string(*want).c_str());
+            release(it->second);
             it->second = *want;
             changed = true;
         }
-        // 已有绑定是权威：WANT_IP 与绑定冲突时以绑定为准
         return it->second;
     }
 
-    auto used = [&](uint32_t ip) {
-        if (ip == self_vip) return true;
-        for (const auto& [nid, vip] : bindings) {
-            (void)nid;
-            if (vip == ip) return true;
-        }
-        return false;
-    };
-
-    // 多 supernode（M7，design §4.1）：want_ip 不在本池说明本节点不是分配 SN，
-    // 只记录绑定、不分配（地址段预划分不重叠，记录哪台 SN 的段都行）
-    if (want.has_value() && !in_pool(*want)) {
-        bindings[id] = *want;
-        changed = true;
+    uint32_t ip;
+    if (want && (foreign || available(*want))) {
+        ip = *want;
+    } else {
+        // 跳过已预订或从文件恢复的地址。仅在旧绑定移出本池时回退游标。
+        while (next_ <= last_ && !available(static_cast<uint32_t>(next_))) ++next_;
+        if (next_ > last_) throw std::runtime_error("address pool exhausted");
+        ip = static_cast<uint32_t>(next_);
+    }
+    insert(id, ip);
+    changed = true;
+    if (foreign)
         log(LogLevel::Info, "record binding: node=%s vip=%s (allocated elsewhere)",
-            node_id_hex(id).c_str(), ip_to_string(*want).c_str());
-        return *want;
-    }
-    // edge 想续用旧 IP：在池内且空闲则满足
-    if (want.has_value() && in_pool(*want) && !used(*want)) {
-        bindings[id] = *want;
-        changed = true;
-        return *want;
-    }
-    // 顺序扫描找第一个空闲地址
-    for (uint32_t ip = pool_base + 1; ip <= pool_last; ip++) {
-        if (!used(ip)) {
-            bindings[id] = ip;
-            changed = true;
-            return ip;
-        }
-    }
-    throw std::runtime_error("address pool exhausted");
+            node_id_hex(id).c_str(), ip_to_string(ip).c_str());
+    return ip;
 }
 
 } // namespace pvpn

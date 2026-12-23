@@ -1,11 +1,7 @@
-// 批次 8 项 13 基准：DATA 数据面逐包开销拆解（定位瓶颈在加解密、堆分配、拷贝还是 syscall）。
-// 非单元测试，不接入 ctest：cmake --build build --target bench_data && ./build/bench_data
-//
-// 对照项（1200B 载荷，与 bench_mmsg 对齐）：
-//   raw AEAD      —— libsodium chacha20poly1305 直接加解密到预分配缓冲（纯密码学上限）
-//   当前发送路径   —— build_data_payload（分配）+ encode_packet（再分配+整体拷贝）+ UdpSendQueue push（第三次拷贝）
-//   当前接收路径   —— parse_data_payload（分配 + 解密）
-//   malloc/free    —— 每包一次 1.2KB 堆分配/释放的裸开销（评估"去分配"的收益上限）
+// DATA 内存路径基准（不收发真实网络流量）。
+// cmake --build build --target bench_data && ./build/bench_data
+// 同一进程跑 vector 和原地接口。发送均含 UDP 入队，收包均含 AAD 构造和认证解密。
+// TUN / UDP 输入预填充在计时区间外，避免原地解密后恢复密文影响结果。
 
 #include <chrono>
 #include <cstdio>
@@ -37,6 +33,75 @@ void report(const char* name, double sec, size_t bytes_per_pkt) {
     double pps = kPackets / sec;
     std::printf("%-26s %.3fs  %9.0f pps  %7.2f Gbps\n", name, sec, pps,
                 pps * bytes_per_pkt * 8 / 1e9);
+}
+template <typename F>
+double time_batches(std::span<const uint8_t> seed, F&& process) {
+    using Clock = std::chrono::steady_clock;
+    static_assert(kPackets % kUdpBatchMax == 0);
+    std::vector<uint8_t> batch(seed.size() * kUdpBatchMax);
+    Clock::duration elapsed{};
+    for (size_t n = 0; n < kPackets; n += kUdpBatchMax) {
+        for (size_t i = 0; i < batch.size(); i += seed.size())
+            std::memcpy(batch.data() + i, seed.data(), seed.size());
+        auto start = Clock::now();
+        for (size_t i = 0; i < batch.size(); i += seed.size())
+            process(std::span(batch).subspan(i, seed.size()));
+        elapsed += Clock::now() - start;
+    }
+    return std::chrono::duration<double>(elapsed).count();
+}
+
+void bench_data(size_t bytes) {
+    std::printf("\nDATA %zu bytes, %zu packets, batch %zu\n", bytes, kPackets, kUdpBatchMax);
+    Header h{kMsgData};
+    SessionKey key{};
+    randombytes_buf(key.data(), key.size());
+    uint64_t seq = 0;
+    std::vector<uint8_t> seed(kDataOverhead + bytes, 0xab);
+    UdpSendQueue queue;
+    sockaddr_storage to{};
+    to.ss_family = AF_INET;
+    auto enqueue = [&](const uint8_t* pkt, size_t len) {
+        if (len != seed.size()) std::exit(EXIT_FAILURE);
+        queue.push(pkt, len, to);
+        if (queue.size() == kUdpBatchMax) queue.clear();
+    };
+
+    report("TX vector + queue", time_batches(seed, [&](auto packet) {
+        auto aad = encode_header(h);
+        aad[kHeaderTtlOffset] = 0;
+        auto payload = build_data_payload(key, 1, ++seq, aad.data(), aad.size(),
+                                          packet.data() + kDataBodyOffset, bytes);
+        auto pkt = encode_packet(h, payload);
+        enqueue(pkt.data(), pkt.size());
+    }), bytes);
+    report("TX in-place + queue", time_batches(seed, [&](auto packet) {
+        auto body = packet.subspan(kDataBodyOffset, bytes);
+        size_t len = build_data_packet(h, key, 1, ++seq, body, packet);
+        enqueue(packet.data(), len);
+    }), bytes);
+
+    auto body = std::span(seed).subspan(kDataBodyOffset, bytes);
+    if (build_data_packet(h, key, 1, ++seq, body, seed) != seed.size())
+        std::exit(EXIT_FAILURE);
+    report("RX vector", time_batches(seed, [&](auto packet) {
+        auto payload = packet.subspan(kHeaderLen);
+        uint8_t aad[kHeaderLen];
+        std::memcpy(aad, packet.data(), kHeaderLen);
+        aad[kHeaderTtlOffset] = 0;
+        uint64_t counter;
+        std::vector<uint8_t> out;
+        if (!parse_data_payload(payload.data(), payload.size(), key, 1, aad, sizeof(aad),
+                                counter, out) || counter != seq || out.size() != bytes)
+            std::exit(EXIT_FAILURE);
+    }), bytes);
+    report("RX in-place", time_batches(seed, [&](auto packet) {
+        uint64_t counter;
+        std::span<const uint8_t> out;
+        if (!decrypt_data_in_place(packet.first(kHeaderLen), packet.subspan(kHeaderLen),
+                                   key, 1, counter, out) || counter != seq || out.size() != bytes)
+            std::exit(EXIT_FAILURE);
+    }), bytes);
 }
 } // namespace
 
@@ -85,32 +150,7 @@ int main() {
     });
     std::printf("malloc/free 1.2KB         %.1f ns/次\n", t_alloc * 1e9 / kPackets);
 
-    // 3. 当前发送路径：build_data_payload + encode_packet + UdpSendQueue push（不发包，纯内存路径）
-    Header h;
-    h.type = kMsgData;
-    double t_tx = 0;
-    {
-        UdpSendQueue q;
-        t_tx = time_loop([&] {
-            auto payload = build_data_payload(key, 1, 42, aad, sizeof(aad), plain.data(),
-                                              plain.size());
-            auto pkt = encode_packet(h, payload);
-            q.push(pkt.data(), pkt.size(), sockaddr_storage{});
-            if (q.size() >= kUdpBatchMax) q.clear();  // 只测内存操作，不做系统调用
-        });
-    }
-    report("当前发送路径（内存段）", t_tx, kPayload);
-
-    // 4. 当前接收路径：parse_data_payload（含分配）
-    auto payload = build_data_payload(key, 1, 42, aad, sizeof(aad), plain.data(), plain.size());
-    double t_rx = time_loop([&] {
-        uint64_t counter = 0;
-        std::vector<uint8_t> out;
-        if (!parse_data_payload(payload.data(), payload.size(), key, 1, aad, sizeof(aad),
-                                counter, out) || counter != 42 || out.size() != plain.size())
-            std::exit(EXIT_FAILURE);
-    });
-    report("当前接收路径（解密）", t_rx, kPayload);
-
+    bench_data(64);
+    bench_data(kPayload);
     return 0;
 }

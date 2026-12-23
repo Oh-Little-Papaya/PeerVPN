@@ -6,6 +6,7 @@
 
 #include "transport.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
@@ -260,11 +261,12 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from) {
 // ---------- 批量收发（改进 15） ----------
 
 struct UdpBatchBuf::Impl {
-    // kUdpBatchMax × kUdpPacketCap（64 × 64KB = 4MB，堆上一次分配复用）
-    std::vector<std::vector<uint8_t>> bufs{kUdpBatchMax, std::vector<uint8_t>(kUdpPacketCap)};
-    std::vector<sockaddr_storage> addrs{kUdpBatchMax};
-    std::vector<iovec> iov{kUdpBatchMax};
-    std::vector<mmsghdr> hdrs{kUdpBatchMax};
+    // 单块分配，包体由内核按实际长度写入。错开一条缓存行，避免
+    // 64 KiB 步长让所有包头映射到同一组 L1 缓存。
+    std::array<std::array<uint8_t, kUdpPacketCap + 64>, kUdpBatchMax> bufs;
+    std::array<sockaddr_storage, kUdpBatchMax> addrs{};
+    std::array<iovec, kUdpBatchMax> iov{};
+    std::array<mmsghdr, kUdpBatchMax> hdrs{};
 
     Impl() {
         for (size_t i = 0; i < kUdpBatchMax; i++) {
@@ -286,7 +288,10 @@ size_t UdpBatchBuf::recv(int fd) {
     // MSG_DONTWAIT 显式保证非阻塞（fd 本身已是 O_NONBLOCK，双保险防误用阻塞 fd 挂死事件循环）
     int n = recvmmsg(fd, impl_->hdrs.data(), kUdpBatchMax, MSG_DONTWAIT, nullptr);
     n_ = n <= 0 ? 0 : static_cast<size_t>(n);
-    for (size_t i = 0; i < n_; i++) normalize_addr(impl_->addrs[i]);  // v4-mapped -> AF_INET
+    for (size_t i = 0; i < n_; i++) {
+        normalize_addr(impl_->addrs[i]);  // v4-mapped -> AF_INET
+        impl_->hdrs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
+    }
     return n_;
 }
 
@@ -296,50 +301,59 @@ size_t UdpBatchBuf::len(size_t i) const { return impl_->hdrs[i].msg_len; }
 
 const sockaddr_storage& UdpBatchBuf::from(size_t i) const { return impl_->addrs[i]; }
 
-void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_storage& to) {
-    if (spans_.empty()) {
-        // 首个包时预留一轮攒批的典型容量（32 × ~1.5KB），避免逐包扩容
-        arena_.reserve(kUdpBatchMax * 2048);
-        spans_.reserve(kUdpBatchMax);
-    }
-    Span s;
-    s.to = to;
-    s.off = static_cast<uint32_t>(arena_.size());
-    s.len = static_cast<uint32_t>(len);
-    const auto* p = static_cast<const uint8_t*>(buf);
-    arena_.insert(arena_.end(), p, p + len);
-    spans_.push_back(s);
+UdpSendQueue::UdpSendQueue(int fd) : fd_(fd), v6_(fd >= 0 && sock_is_v6(fd)) {
+    arena_.reserve(kUdpBatchMax * 2048);
+    spans_.reserve(kUdpBatchMax);
 }
 
-size_t UdpSendQueue::flush(int fd) {
+UdpSendQueue::Span& UdpSendQueue::append(size_t len, const sockaddr_storage& to) {
+    // 入队时转成 socket 实际需要的格式，sendmmsg 直接引用紧凑的地址槽。
+    auto& s = spans_.emplace_back();
+    if (v6_ && to.ss_family == AF_INET) {
+        const auto mapped = to_v4_mapped(*reinterpret_cast<const sockaddr_in*>(&to));
+        std::memcpy(s.to.data(), &mapped, sizeof(mapped));
+        s.addr_len = sizeof(mapped);
+    } else if (to.ss_family == AF_INET6) {
+        std::memcpy(s.to.data(), &to, sizeof(sockaddr_in6));
+        s.addr_len = sizeof(sockaddr_in6);
+    } else {
+        std::memcpy(s.to.data(), &to, sizeof(sockaddr_in));
+        s.addr_len = sizeof(sockaddr_in);
+    }
+    s.off = static_cast<uint32_t>(arena_.size());
+    s.len = static_cast<uint32_t>(len);
+    return s;
+}
+
+void UdpSendQueue::forward(UdpBatchBuf& batch, size_t slot, const sockaddr_storage& to) {
+    auto& s = append(batch.len(slot), to);
+    s.borrowed = batch.data(slot);
+    borrowed_bytes_ += s.len;
+}
+
+void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_storage& to) {
+    append(len, to).borrowed = nullptr;
+    const auto* p = static_cast<const uint8_t*>(buf);
+    arena_.insert(arena_.end(), p, p + len);
+}
+
+size_t UdpSendQueue::flush() {
     size_t done = 0;
-    const bool v6sock = sock_is_v6(fd);
     while (done < spans_.size()) {
-        size_t chunk = spans_.size() - done;
-        if (chunk > kUdpBatchMax) chunk = kUdpBatchMax;
-        mmsghdr hdrs[kUdpBatchMax]{};
-        iovec iov[kUdpBatchMax]{};
-        sockaddr_in6 mapped[kUdpBatchMax]{};  // 双栈 socket 上 v4 目的的 mapped 转换存放
+        const size_t chunk = std::min(kUdpBatchMax, spans_.size() - done);
+        mmsghdr hdrs[kUdpBatchMax];
+        iovec iov[kUdpBatchMax];
         for (size_t i = 0; i < chunk; i++) {
-            const Span& s = spans_[done + i];
-            iov[i].iov_base = arena_.data() + s.off;
-            iov[i].iov_len = s.len;
+            auto& s = spans_[done + i];
+            iov[i] = {s.borrowed ? s.borrowed : arena_.data() + s.off, s.len};
             auto& mh = hdrs[i].msg_hdr;
-            if (s.to.ss_family == AF_INET6) {
-                mh.msg_name = const_cast<sockaddr_storage*>(&s.to);
-                mh.msg_namelen = sizeof(sockaddr_in6);
-            } else if (v6sock) {
-                mapped[i] = to_v4_mapped(*reinterpret_cast<const sockaddr_in*>(&s.to));
-                mh.msg_name = &mapped[i];
-                mh.msg_namelen = sizeof(sockaddr_in6);
-            } else {
-                mh.msg_name = const_cast<sockaddr_storage*>(&s.to);
-                mh.msg_namelen = sizeof(sockaddr_in);
-            }
+            mh = {};
+            mh.msg_name = s.to.data();
+            mh.msg_namelen = s.addr_len;
             mh.msg_iov = &iov[i];
             mh.msg_iovlen = 1;
         }
-        int sent = sendmmsg(fd, hdrs, static_cast<unsigned int>(chunk), MSG_DONTWAIT);
+        int sent = sendmmsg(fd_, hdrs, static_cast<unsigned int>(chunk), MSG_DONTWAIT);
         if (sent <= 0) break;  // EAGAIN 等：丢弃未发送的尾部，避免忙等
         // 部分成功时下轮从首个未发送的包继续，此时不能提前把它们计为丢包。
         done += static_cast<size_t>(sent);

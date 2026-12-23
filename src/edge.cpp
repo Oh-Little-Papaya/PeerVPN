@@ -22,7 +22,7 @@ void Edge::flush_udp_tx() {
     if (udp_tx_.empty()) return;
     size_t n = udp_tx_.size();
     size_t bytes = udp_tx_.pending_bytes();
-    size_t failed = udp_tx_.flush(udp_fd_);
+    size_t failed = udp_tx_.flush();
     // 统计：失败批被整批丢弃，字节数无法精确到包，只在全部成功时计字节
     st_udp_tx_pkts_ += n - failed;
     if (failed == 0) st_udp_tx_bytes_ += bytes;
@@ -46,7 +46,7 @@ void Edge::on_udp() {
 void Edge::handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& from) {
     Header h;
     if (!decode_header(buf, n, h)) return;
-    const uint8_t* payload = buf + kHeaderLen;
+    uint8_t* payload = buf + kHeaderLen;
     size_t plen = n - kHeaderLen;
 
     // dst 不是本节点：转发（M5 多跳）；全零是发给 supernode 的控制消息，edge 不处理
@@ -154,6 +154,7 @@ void Edge::start() {
     tun_fd_ = tun_open(cfg_.tun_name);
     // edge 的 UDP 端口无需固定：supernode 按 REGISTER 来源地址记录并下发给其他 peer
     udp_fd_ = udp_socket_bind(make_addr(0, 0));
+    udp_tx_ = UdpSendQueue(udp_fd_);
     // 与 use-exit 策略路由配套：自身 UDP 打 SO_MARK 留在主表，防回环进隧道
     int mark = static_cast<int>(kSelfFwmark);
     if (setsockopt(udp_fd_, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0)

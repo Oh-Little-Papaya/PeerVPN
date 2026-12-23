@@ -252,7 +252,7 @@ void Edge::note_peer_packet(Peer& peer, const sockaddr_storage& from) {
     // 漫游或初次连接时，区分真实来源与其他 peer 的转发地址。
     const Peer* fwd = peers_.find_by_addr(from);
     if (fwd != nullptr && fwd->id != peer.id) return;
-    peer.addr = from;              // 以实测来源地址为准（NAT 映射地址）
+    peers_.update_addr(peer, from);              // 以实测来源地址为准（NAT 映射地址）
     peer.path.direct_verified = std::chrono::steady_clock::now();
     if (peer.path.state != PathState::Direct) {
         peer.path.state = PathState::Direct;

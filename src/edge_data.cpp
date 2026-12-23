@@ -1,7 +1,7 @@
 #include "edge.h"
 #include "ip_packet.h"
 
-#include <cstring>
+#include <array>
 #include <unistd.h>
 
 namespace pvpn {
@@ -54,7 +54,7 @@ bool Edge::allow_delivery(const IpPacket& ip) {
     return true;
 }
 
-void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t* payload,
+void Edge::handle_data(const Header& h, const uint8_t* raw_header, uint8_t* payload,
                        size_t len, const sockaddr_storage& from) {
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr || peer->session.state != SessionState::Established) return;
@@ -76,12 +76,9 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, const uint8_t
     }
 
     uint64_t counter;
-    std::vector<uint8_t> plain;
-    // 外层头部作为 AAD；TTL 中继可变，置 0 后再校验
-    uint8_t aad[kHeaderLen];
-    std::memcpy(aad, raw_header, kHeaderLen);
-    aad[kHeaderTtlOffset] = 0;
-    if (!parse_data_payload(payload, len, *rx_key, si, aad, sizeof(aad), counter, plain)) {
+    std::span<const uint8_t> plain;
+    if (!decrypt_data_in_place({raw_header, kHeaderLen}, {payload, len}, *rx_key, si,
+                               counter, plain)) {
         log(LogLevel::Warn, "undecryptable DATA from %s, dropped",
             node_id_hex(h.src).c_str());
         return;
@@ -137,10 +134,13 @@ Peer* Edge::resolve_destination(const IpPacket& ip) {
 }
 
 void Edge::on_tun() {
-    uint8_t buf[2048];
+    // TUN 直接读到密文位置，前置包头、后置认证标签，原地完成封包。
+    constexpr size_t kTunCapacity = 2048;
+    std::array<uint8_t, kTunCapacity + kDataOverhead> packet;
+    uint8_t* buf = packet.data() + kDataBodyOffset;
     // epoll 水平触发。每轮读一批后让出事件循环，持续满载时也能处理 UDP 和定时器。
     for (size_t i = 0; i < kUdpBatchMax; ++i) {
-        ssize_t n = read(tun_fd_, buf, sizeof(buf));
+        ssize_t n = read(tun_fd_, buf, kTunCapacity);
         if (n <= 0) break;
         ++st_tun_rx_pkts_;
         IpPacket ip;
@@ -160,13 +160,9 @@ void Edge::on_tun() {
         h.type = kMsgData;
         h.dst = peer->id;
         h.src = identity_.id;
-        // 外层头部作为 AAD；TTL 会被中继递减（可变字段），AAD 中置 0
-        auto hdr = encode_header(h);
-        hdr[kHeaderTtlOffset] = 0;
-        auto payload = build_data_payload(sess.tx_key, sess.session_index, counter, hdr.data(),
-                                          hdr.size(), buf, static_cast<size_t>(n));
-        auto pkt = encode_packet(h, payload);
-        route_send(peer->id, pkt.data(), pkt.size(), true);
+        size_t len = build_data_packet(h, sess.tx_key, sess.session_index, counter,
+                                       {buf, static_cast<size_t>(n)}, packet);
+        if (len) route_send(*peer, packet.data(), len, true);
     }
     flush_udp_tx();
 }

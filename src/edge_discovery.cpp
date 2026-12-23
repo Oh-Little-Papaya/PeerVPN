@@ -274,7 +274,7 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     Peer* peer = peers_.find_by_id(p.node_id);
     if (peer == nullptr) {
         peer = &peers_.upsert(p.node_id, p.vip, addr, p.pk);
-        peer->cand_addrs = std::move(cands);
+        peers_.update_candidates(*peer, std::move(cands));
         log(LogLevel::Info, "learned peer %s vip=%s addr=%s candidates=%zu",
             node_id_hex(p.node_id).c_str(), ip_to_string(p.vip).c_str(),
             addr_to_string(addr).c_str(), peer->cand_addrs.size());
@@ -287,7 +287,7 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
     peers_.update_vip(*peer, p.vip);
     peer->pk = p.pk;
     peer->last_seen = now;
-    peer->cand_addrs = std::move(cands);  // 候选地址随 supernode 下发刷新
+    peers_.update_candidates(*peer, std::move(cands));  // 候选地址随 supernode 下发刷新
     bool addr_changed = !addr_equal(peer->addr, addr);
     // Direct 状态保留实测地址不动：NAT 的 p2p 映射地址可能与 supernode 观察到的注册地址不同。
     // 但对端可能漫游（注册地址已变）——向新地址/全部候选发 PUNCH 探测；
@@ -305,7 +305,7 @@ Peer* Edge::learn_peer(const PeerInfo& p) {
         return peer;
     }
     if (addr_changed && peer->path.state != PathState::Direct) {
-        peer->addr = addr;
+        peers_.update_addr(*peer, addr);
         start_punch(*peer);
     }
     return peer;

@@ -51,7 +51,7 @@ double drain(int fd, UdpBatchBuf& batch, size_t want) {
 template <bool old_style>
 std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
                               const std::vector<uint8_t>& pkt) {
-    UdpSendQueue q;
+    UdpSendQueue q(tx_fd);
     UdpBatchBuf batch;
     double t_send = 0, t_recv = 0;
     for (size_t done = 0; done < kPackets; done += kChunk) {
@@ -63,7 +63,7 @@ std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
             }
         } else {
             for (size_t i = 0; i < kChunk; i++) q.push(pkt.data(), pkt.size(), dst);
-            if (q.flush(tx_fd) != 0) std::exit(EXIT_FAILURE);
+            if (q.flush() != 0) std::exit(EXIT_FAILURE);
         }
         auto t1 = std::chrono::steady_clock::now();
         t_send += std::chrono::duration<double>(t1 - t0).count();

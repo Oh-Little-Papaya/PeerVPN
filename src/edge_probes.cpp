@@ -207,7 +207,7 @@ void Edge::send_echo_probes() {
         h.dst = id;
         h.src = identity_.id;
         auto pkt = encode_packet(h, payload);
-        route_send(id, pkt.data(), pkt.size(), false);
+        route_send(*p, pkt.data(), pkt.size(), false);
     }
 }
 
@@ -238,7 +238,7 @@ void Edge::handle_echo(const Header& h, const uint8_t* payload, size_t len) {
     rh.dst = h.src;
     rh.src = identity_.id;
     auto pkt = encode_packet(rh, pl);
-    route_send(h.src, pkt.data(), pkt.size(), false);
+    route_send(*peer, pkt.data(), pkt.size(), false);
 }
 
 void Edge::handle_echo_reply(const Header& h, const uint8_t* payload, size_t len) {

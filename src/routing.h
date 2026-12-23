@@ -20,9 +20,12 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "node_hash.h"
 #include "proto.h"
 
 namespace pvpn {
@@ -55,15 +58,31 @@ public:
     // removed 回填完全不可达的目的（毒化传播用），changed 回填最优变化（次优回填）的目的
     size_t expire(std::chrono::milliseconds timeout, std::vector<NodeId>* removed = nullptr,
                   std::vector<NodeId>* changed = nullptr);
-    std::vector<Route> list() const;      // 每个目的的最优路由（通告用）
-    std::vector<Route> list_all() const;  // 全部路径记录（级联删除用）
+    std::vector<Route> list() const;      // 每个目的的最优路由快照
+    std::vector<Route> list_all() const;  // 全部路径快照
     size_t size() const { return routes_.size(); }
 
+    // 只读遍历，回调期间不修改路由表。级联检查不需要复制整张表。
+    template <typename F>
+    void for_each_next_hop(F&& f) const {
+        for (const auto& [dest, paths] : routes_)
+            for (const auto& [hop, path] : paths) f(hop);
+    }
+    template <typename F>
+    void for_each_best(F&& f) const {
+        for (const auto& [dest, paths] : routes_) f(best_.at(dest));
+    }
+
 private:
-    // dest -> (next_hop -> 记录)。同一目的的多路径记录全部保留，生效最优者（改进 11）
-    std::map<NodeId, std::map<NodeId, Route>> routes_;
-    // 最优记录：跳数最小；map 按 next_hop 有序，严格 < 比较使并列时取下一跳小者（确定性）
-    static const Route* best_of(const std::map<NodeId, Route>& paths);
+    struct Path {
+        uint8_t hops;
+        std::chrono::steady_clock::time_point updated;
+    };
+    using Paths = std::map<NodeId, Path>;
+    std::map<NodeId, Paths> routes_;  // 控制面按目的、下一跳排序，保证通告和撤回顺序
+    // 数据面只访问最优路径。按值保存，无跨容器指针，支持独立复制和移动。
+    std::unordered_map<NodeId, Route, NodeHash> best_;
+    static Route select_best(const NodeId& dest, const Paths& paths);  // paths 必须非空
 };
 
 // 一条通告条目的应用结果（改进 8/11）
@@ -189,7 +208,13 @@ public:
     size_t size() const { return routes_.size(); }
 
 private:
-    std::map<SubnetKey, SubnetOriginBook> routes_;
+    using Routes = std::map<SubnetKey, SubnetOriginBook>;
+    Routes routes_;  // 保持通告与撤回的确定性顺序
+    // 只索引活跃前缀，按长度降序查询。IPv4 键沿用 SubnetKey 的尾部补零格式。
+    using PrefixGroups = std::map<uint8_t, std::unordered_set<std::array<uint8_t, 16>, NodeHash>,
+                                  std::greater<>>;
+    PrefixGroups v4_, v6_;
+    Routes::iterator erase_if_empty(Routes::iterator it);
 };
 
 } // namespace pvpn

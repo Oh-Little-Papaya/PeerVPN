@@ -44,7 +44,7 @@ void Edge::send_handshake_init(Peer& peer, bool rekey) {
     h.dst = peer.id;
     h.src = identity_.id;
     auto pkt = encode_packet(h, payload);
-    route_send(peer.id, pkt.data(), pkt.size(), false);  // 握手控制消息可走中继/多跳
+    route_send(peer, pkt.data(), pkt.size(), false);  // 握手控制消息可走中继/多跳
     if (rekey)
         log(LogLevel::Info, "rekey: re-handshaking with %s (attempt %d)",
             node_id_hex(peer.id).c_str(), sess.rekey_attempts);
@@ -116,7 +116,7 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
             rh.dst = h.src;
             rh.src = identity_.id;
             auto pkt = encode_packet(rh, sess.last_resp);
-            route_send(h.src, pkt.data(), pkt.size(), false);
+            route_send(*peer, pkt.data(), pkt.size(), false);
             return;
         }
         case InitAction::Accept:
@@ -157,7 +157,7 @@ void Edge::handle_handshake_init(const Header& h, const uint8_t* payload, size_t
     rh.dst = h.src;
     rh.src = identity_.id;
     auto pkt = encode_packet(rh, resp);
-    route_send(h.src, pkt.data(), pkt.size(), false);
+    route_send(*peer, pkt.data(), pkt.size(), false);
     log(LogLevel::Info, "session established with %s (responder, index=%08x)",
         node_id_hex(h.src).c_str(), session_index);
 }

@@ -2,6 +2,7 @@
 
 // UDP socket 封装 + 单线程 epoll 事件循环（TUN fd + UDP socket + 定时器）。
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -74,20 +75,30 @@ private:
 // 内部用拼接缓冲（arena）存放排队包字节，push 均摊 O(1)、无逐包堆分配。
 class UdpSendQueue {
 public:
+    // 借用发送 socket，不负责关闭。仅在构造时查询一次地址族。
+    explicit UdpSendQueue(int fd = -1);
     void push(const void* buf, size_t len, const sockaddr_storage& to);
+    // 转发本批收到的包时仅引用接收槽。在下一次 recv 前必须 flush 或 clear。
+    void forward(UdpBatchBuf& batch, size_t slot, const sockaddr_storage& to);
     bool empty() const { return spans_.empty(); }
     size_t size() const { return spans_.size(); }            // 排队包数（改进 17 统计用）
-    size_t pending_bytes() const { return arena_.size(); }   // 排队字节数
+    size_t pending_bytes() const { return arena_.size() + borrowed_bytes_; }   // 排队字节数
     // 刷出全部排队包，返回发送失败（丢弃）的包数
-    size_t flush(int fd);
-    void clear() { spans_.clear(); arena_.clear(); }
+    size_t flush();
+    void clear() { spans_.clear(); arena_.clear(); borrowed_bytes_ = 0; }
 
 private:
     struct Span {
-        sockaddr_storage to;
+        alignas(sockaddr_in6) std::array<uint8_t, sizeof(sockaddr_in6)> to;
+        socklen_t addr_len;
+        uint8_t* borrowed;  // 非空时直接引用本批收包缓冲
         uint32_t off;  // 包字节在 arena_ 中的偏移
         uint32_t len;
     };
+    int fd_;
+    bool v6_;
+    size_t borrowed_bytes_ = 0;
+    Span& append(size_t len, const sockaddr_storage& to);
     std::vector<uint8_t> arena_;  // 全部排队包的字节拼接（一次性扩容复用）
     std::vector<Span> spans_;
 };

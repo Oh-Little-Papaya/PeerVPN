@@ -58,7 +58,7 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
-foreach(name IN ITEMS data mmsg)
+foreach(name IN ITEMS data mmsg tables)
     add_executable(bench_${name} tests/bench_${name}.cpp)
     target_link_libraries(bench_${name} PRIVATE peervpn_core)
 endforeach()
