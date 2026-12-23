@@ -86,20 +86,23 @@ jobs:
           retention-days: 7
 
   throughput:
-    # perf: 提交额外对比父版本和当前版本，普通提交继续跑上面的全部回归。
+    # 连续的 perf: 提交以优化前版本为基线，普通提交继续跑上面的全部回归。
     if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'perf:')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 8
           persist-credentials: false
       - name: 真实 TUN 同机对比直连和中继吞吐
         run: |
           mkdir -p .previous
-          git archive HEAD^ | tar -x -C .previous
-          git log -2 --oneline
+          base=$(git log -1 --first-parent --format=%H --invert-grep --grep='^perf:' HEAD^)
+          base=${base:-HEAD^}
+          git archive "$base" | tar -x -C .previous
+          git log -1 --oneline "$base"
+          git log -1 --oneline HEAD
           docker pull debian:bookworm-slim
           docker run --rm -i \
             -v /var/run/docker.sock:/var/run/docker.sock \

@@ -60,6 +60,7 @@ sample() {
         return 1
     fi
     if [[ $version == dual ]]; then grep -qx 'tun_queues=2' <<< "$status"; fi
+    docker exec "$a" ip -o link show dev pvpn0
     docker exec -d "$b" iperf3 -s -B "$vip"
     sleep 1
     for streams in 1 16; do

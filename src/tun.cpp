@@ -1,5 +1,6 @@
 #include "tun.h"
 
+#include "crypto.h"
 #include "log.h"
 #include "network_rules.h"
 #include "proto.h"
@@ -58,6 +59,19 @@ void tun_config_addr(const std::string& name, uint32_t vip_host_order, int prefi
     ifreq ifr{};
     std::strncpy(ifr.ifr_name, name.c_str(), IFNAMSIZ - 1);
 
+    // 默认 TUN MTU 为 1500。预留 IPv6 外层、UDP 和 DATA 封装，避免
+    // 满尺寸 TCP 段封装后依赖外层分片，导致 UDP_SEGMENT 无法工作。
+    // 保留已有的非默认 MTU（例如使用巨帧或更小的路径 MTU）。
+    constexpr int kLinkMtu = 1500;
+    constexpr int kTunnelMtu = kLinkMtu - 40 - 8 - kDataOverhead;
+    static_assert(kTunnelMtu >= 1280);
+    ioctl_or_throw(SIOCGIFMTU, ifr, "SIOCGIFMTU");
+    if (ifr.ifr_mtu == kLinkMtu) {
+        ifr.ifr_mtu = kTunnelMtu;
+        ioctl_or_throw(SIOCSIFMTU, ifr, "SIOCSIFMTU");
+    }
+    int mtu = ifr.ifr_mtu;
+
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(vip_host_order);
@@ -76,8 +90,8 @@ void tun_config_addr(const std::string& name, uint32_t vip_host_order, int prefi
     ioctl_or_throw(SIOCSIFFLAGS, ifr, "SIOCSIFFLAGS");
 
     close(sock);
-    log(LogLevel::Info, "tun %s configured: %s/%d (ioctl)", name.c_str(),
-        ip_to_string(vip_host_order).c_str(), prefix_len);
+    log(LogLevel::Info, "tun %s configured: %s/%d mtu=%d (ioctl)", name.c_str(),
+        ip_to_string(vip_host_order).c_str(), prefix_len, mtu);
 }
 
 // v6 地址只更新本机 TUN 上指定的地址，不先删除已有地址。

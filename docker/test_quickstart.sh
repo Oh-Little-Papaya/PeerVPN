@@ -48,6 +48,11 @@ for ((i = 0; i < 30; i++)); do
        docker exec "$b" ping -I pvpn0 -c 1 -W 1 "$va"; then
         docker exec "$a" peervpn status | grep -x 'tun_queues=2'
         docker exec "$b" peervpn status | grep -x 'tun_queues=1'
+        # 外层预留 110 字节。1390 字节内层 IPv4 包在 DF 下也能通过。
+        for edge in "$a" "$b"; do
+            docker exec "$edge" ip link show dev pvpn0 | grep -E 'mtu 1390( |$)'
+        done
+        docker exec "$a" ping -I pvpn0 -M do -s 1362 -c 3 -W 2 "$vb"
         echo "QUICKSTART PASSED ($va, $vb)"
         exit 0
     fi

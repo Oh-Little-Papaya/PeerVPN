@@ -34,6 +34,8 @@
 
 默认使用一个线程，自动尝试 UDP GSO/GRO。多流大包可试 `--workers 2`，或在 `[edge]` 写 `workers = 2`（范围 1–8）。内核不支持多队列时回退到单队列。`peervpn status` 显示实际队列数 `tun_queues`、并行批次 `parallel_batches` 和收发卸载包数 `gro_packets`、`gso_packets`。线程数越多，调度开销也越大，建议按实测选择。
 
+TUN 的默认 MTU 从 1500 调整为 1390，给外层 IPv6、UDP 和隧道预留 110 字节。已有的非默认 MTU 保持不变。如果底层链路小于 1500，请按实际路径 MTU 调小 TUN。
+
 服务器地址使用 IP 字面量。原有 `--supernode IP:端口` 写法继续可用。多台服务器使用互不重叠的地址池，分别配置指纹。
 
 子网和出口节点需要内核转发以及 `iptables`，IPv6 转换还需要 `ip6tables`。子网默认启用 SNAT，已有回程路由时可用 `--no-route-snat`。使用出口会改变外网流量路径，请留意远程管理连接。
