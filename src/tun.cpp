@@ -17,13 +17,13 @@
 
 namespace pvpn {
 
-int tun_open(const std::string& name) {
-    int fd = open("/dev/net/tun", O_RDWR);
+int tun_open(const std::string& name, bool multi_queue) {
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
     if (fd < 0)
         throw std::runtime_error(std::string("open /dev/net/tun: ") + std::strerror(errno));
 
     ifreq ifr{};
-    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI | (multi_queue ? IFF_MULTI_QUEUE : 0);
     std::strncpy(ifr.ifr_name, name.c_str(), IFNAMSIZ - 1);
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
         std::string err = std::string("ioctl(TUNSETIFF): ") + std::strerror(errno);

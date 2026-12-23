@@ -356,6 +356,8 @@ std::string Supernode::build_status() const {
     char num[256];
     auto now = std::chrono::steady_clock::now();
     o += "role=supernode\n";
+    o += "gso_packets=" + std::to_string(udp_tx_.gso_packets()) + "\n";
+    o += "gro_packets=" + std::to_string(udp_rx_.gro_packets()) + "\n";
     o += "node_id=" + node_id_hex(identity_.id) + "\n";
     o += "listen=" + cfg_.listen + "\n";
     o += "pool=" + cfg_.pool + "\n";
@@ -395,6 +397,7 @@ int Supernode::run() {
     if (!parse_addr(cfg_.listen, listen_addr))
         throw std::invalid_argument("invalid --listen addr: " + cfg_.listen);
     udp_fd_ = udp_socket_bind(listen_addr);
+    udp_rx_.enable_gro(udp_fd_);
     udp_tx_ = UdpSendQueue(udp_fd_);
     log(LogLevel::Info, "supernode listening on %s, node_id=%s, pool %s (self vip %s)%s%s",
         addr_to_string(listen_addr).c_str(), node_id_hex(identity_.id).c_str(),

@@ -53,6 +53,7 @@ std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
                               const std::vector<uint8_t>& pkt) {
     UdpSendQueue q(tx_fd);
     UdpBatchBuf batch;
+    if (!old_style) batch.enable_gro(rx_fd);
     double t_send = 0, t_recv = 0;
     for (size_t done = 0; done < kPackets; done += kChunk) {
         auto t0 = std::chrono::steady_clock::now();
@@ -69,11 +70,14 @@ std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
         t_send += std::chrono::duration<double>(t1 - t0).count();
         t_recv += drain<old_style>(rx_fd, batch, kChunk);
     }
+    if (!old_style)
+        std::printf("GSO packets=%llu GRO packets=%llu\n",
+                    (unsigned long long)q.gso_packets(), (unsigned long long)batch.gro_packets());
     return {t_send, t_recv};
 }
 
 void report(const char* name, double t_send, double t_recv, size_t send_syscalls) {
-    std::printf("%-14s 发送 %.3fs（%.0f pps，send 系统调用 %zu 次）  接收 %.3fs（%.0f pps）\n",
+    std::printf("%-14s 发送 %.3fs（%.0f pps，发送轮次 %zu 次）  接收 %.3fs（%.0f pps）\n",
                 name, t_send, kPackets / t_send, send_syscalls, t_recv, kPackets / t_recv);
 }
 } // namespace
@@ -101,7 +105,7 @@ int main() {
     auto [os, orr] = run<true>(tx_fd, rx_fd, dst, pkt);
     report("逐包 sendto", os, orr, kPackets);
     auto [ns, nr] = run<false>(tx_fd, rx_fd, dst, pkt);
-    report("批量 mmsg", ns, nr, kPackets / kChunk);
+    report("mmsg+卸载", ns, nr, kPackets / kChunk);
 
     std::printf("加速比：发送 %.2fx，接收 %.2fx\n", os / ns, orr / nr);
     close(rx_fd);

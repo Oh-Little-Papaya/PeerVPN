@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "batch.h"
 #include "config.h"
 #include "network_rules.h"
 #include "crypto.h"
@@ -43,7 +44,9 @@ private:
     Peer* resolve_destination(const IpPacket& ip);
     bool acl_allows(const IpPacket& ip, uint32_t peer_vip);
     bool allow_delivery(const IpPacket& ip);
-    void on_tun();
+    void on_tun(int fd);
+    void drain_data();
+    void deliver_data(size_t i);
     void on_udp();
     void on_punch_tick();  // 200ms 打洞/保活 tick
     void on_route_tick();  // 1s 路由维护 tick（过期/级联删除/通告/出口选择/探测）
@@ -61,7 +64,7 @@ private:
     // 本地发出的报文按优先级选路发往 peer；is_data=true 时 Punching 状态下丢弃（返回 false）
     bool route_send(Peer& peer, const uint8_t* data, size_t len, bool is_data);
     // 经某个一跳 peer 转发：Direct 直发，否则经 supernode 转给它
-    void send_via_peer(Peer& next, const uint8_t* data, size_t len);
+    void send_via_peer(Peer& next, const uint8_t* data, size_t len, bool borrow = false);
     // 转发 dst 不是本节点的包（ttl-1，payload 不动）
     void forward_packet(uint8_t* buf, size_t n, const Header& h);
     // 路由通告
@@ -134,7 +137,7 @@ private:
     void close_peer_socket(Peer& peer);  // 关闭已认领的专用 socket（直连失效时）
     // 向 peer 当前锁定地址发包：有专用 socket（ded_fd）时必须经它直发（NAT 映射绑在该
     // socket 上），否则入主 socket 攒批队列
-    void peer_xmit(Peer& peer, const uint8_t* data, size_t len);
+    void peer_xmit(Peer& peer, const uint8_t* data, size_t len, bool borrow = false);
     // on_udp/on_sym_udp 共用的单报文分发（解码头 + 按类型处理/转发）
     void handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& from);
     // 枚举本机局域网候选地址（v4 + v6 全球地址；排除回环/链路本地/本 VPN TUN 网卡），注册时上报
@@ -150,16 +153,22 @@ private:
                                const sockaddr_storage& from);
     void handle_handshake_resp(const Header& h, const uint8_t* payload, size_t len,
                                const sockaddr_storage& from);
-    // raw_header 指向报文起始的 34B 外层头部（作为 AAD）
-    void handle_data(const Header& h, const uint8_t* raw_header, uint8_t* payload,
-                     size_t len, const sockaddr_storage& from);
+    void handle_data(const Header& h, std::span<uint8_t> packet, const sockaddr_storage& from);
 
     Config cfg_;
     Identity identity_{};
-    int tun_fd_ = -1;
+    std::vector<int> tun_fds_;
+    std::unique_ptr<CryptoBatch> batch_;
+    struct PacketContext {
+        Peer* peer;
+        ReplayWindow* window;
+        const sockaddr_storage* from;
+    };
+    std::array<PacketContext, kUdpBatchMax> contexts_;
+    size_t pending_rx_ = 0;
     int udp_fd_ = -1;
     EventLoop loop_;
-    UdpBatchBuf udp_rx_;   // UDP 批量收包缓冲（改进 15，每 epoll 唤醒最多收 kUdpBatchMax 包）
+    UdpBatchBuf udp_rx_;   // UDP 批量收包缓冲（含 GRO 拆包视图）
     UdpSendQueue udp_tx_;  // UDP 发送攒批队列（处理周期结束 flush_udp_tx 一次刷出）
     PeerTable peers_;
     RouteTable routes_;

@@ -27,9 +27,11 @@ static void test_ipv4() {
     assert(acl.allow(false, bound, false, ip.dst, ip.dport));
     assert(!acl.allow(false, ip.src, false, ip.dst, ip.dport));
 
+    auto first = ip.flow_hash();
     bytes[7] = 1;
     assert(parse_ip_packet(bytes, sizeof(bytes), ip) && ip.dport == 0);
     assert(!acl.allow(false, bound, false, ip.dst, ip.dport));
+    assert(first == ip.flow_hash());
     bytes[7] = 0;
     bytes[9] = IPPROTO_ICMP;
     assert(parse_ip_packet(bytes, sizeof(bytes), ip) && ip.dport == 0);
@@ -50,6 +52,10 @@ static void test_ipv6() {
     assert(ip.is_v6 && ip.dst == dst && ip.low32(ip.dst) == 0x0a000003 && ip.dport == 53);
     assert(ip.peer_address(0x0a000002, &pool) == vip6_from_vip4(pool, 0x0a000002));
     assert(ip.peer_address(0x0a000002, nullptr) == IpPacket::Address{});
+    auto flow = ip.flow_hash();
+    bytes[41] = 1;
+    assert(parse_ip_packet(bytes, sizeof(bytes), ip) && ip.flow_hash() != flow);
+    assert(ip.sport == 1);
     bytes[6] = IPPROTO_FRAGMENT;
     assert(parse_ip_packet(bytes, sizeof(bytes), ip) && ip.dport == 0);
 }

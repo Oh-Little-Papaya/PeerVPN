@@ -10,12 +10,13 @@ constexpr auto kRouteAdvertise = std::chrono::seconds(15);    // 周期通告间
 
 bool Edge::route_send(Peer& peer, const uint8_t* data, size_t len, bool is_data) {
     if (cfg_.relay_only) {
-        udp_tx_.push(data, len, sn_addr());
+        if (is_data) udp_tx_.borrow(data, len, sn_addr());
+        else udp_tx_.push(data, len, sn_addr());
         return true;
     }
     // 优先级 1：Direct 直连
     if (peer.path.state == PathState::Direct) {
-        peer_xmit(peer, data, len);
+        peer_xmit(peer, data, len, is_data);
         peer.path.last_tx = std::chrono::steady_clock::now();
         return true;
     }
@@ -25,24 +26,26 @@ bool Edge::route_send(Peer& peer, const uint8_t* data, size_t len, bool is_data)
         Peer* next = peers_.find_by_id(r->next_hop);
         if (next != nullptr && (next->path.state == PathState::Direct ||
                                 next->path.state == PathState::Relayed)) {
-            send_via_peer(*next, data, len);
+            send_via_peer(*next, data, len, is_data);
             return true;
         }
     }
     // Punching：DATA 丢弃等打洞结果（控制消息照常走中继）
     if (peer.path.state == PathState::Punching && is_data) return false;
     // 优先级 3：supernode 中继
-    udp_tx_.push(data, len, sn_addr());
+    if (is_data) udp_tx_.borrow(data, len, sn_addr());
+    else udp_tx_.push(data, len, sn_addr());
     return true;
 }
 
-void Edge::send_via_peer(Peer& next, const uint8_t* data, size_t len) {
+void Edge::send_via_peer(Peer& next, const uint8_t* data, size_t len, bool borrow) {
     if (!cfg_.relay_only && next.path.state == PathState::Direct) {
-        peer_xmit(next, data, len);
+        peer_xmit(next, data, len, borrow);
         next.path.last_tx = std::chrono::steady_clock::now();
     } else {
         // 下一跳 Relayed：经 supernode 转给它（supernode 按其注册地址转发）
-        udp_tx_.push(data, len, sn_addr());
+        if (borrow) udp_tx_.borrow(data, len, sn_addr());
+        else udp_tx_.push(data, len, sn_addr());
     }
 }
 

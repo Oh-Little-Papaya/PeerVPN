@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 
 ROOTFS=docker/rootfs
 BINS="ping ip iptables ip6tables"  # ip 供测试脚本查询接口地址；iptables/ip6tables 供 M4/M14 网关与出口容器做 MASQUERADE/NAT66
+if [[ ${PVPN_IPERF:-0} == 1 ]]; then BINS+=" iperf3"; fi
 LIBONLY="build/peervpn"  # 只收集其动态库（如 libsodium.so.23），二进制由 Dockerfile COPY
 
 rm -rf "$ROOTFS"

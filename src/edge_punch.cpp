@@ -77,7 +77,7 @@ void Edge::send_spray(Peer& peer) {
 // 直发——对称 NAT 的出向映射绑定在该 socket 上，换主 socket 发会拿到不同的映射端口，
 // 对端过滤不允许即丢包；无专用 socket 走主 socket 攒批队列（热路径批量优化不变）。
 // 专用通道是打洞失败的冷门兜底路径，逐包 sendto 的开销可接受
-void Edge::peer_xmit(Peer& peer, const uint8_t* data, size_t len) {
+void Edge::peer_xmit(Peer& peer, const uint8_t* data, size_t len, bool borrow) {
     if (peer.path.ded_fd >= 0) {
         if (udp_send(peer.path.ded_fd, data, len, peer.addr) >= 0) {
             st_udp_tx_pkts_++;
@@ -85,7 +85,8 @@ void Edge::peer_xmit(Peer& peer, const uint8_t* data, size_t len) {
         }
         return;
     }
-    udp_tx_.push(data, len, peer.addr);
+    if (borrow) udp_tx_.borrow(data, len, peer.addr);
+    else udp_tx_.push(data, len, peer.addr);
 }
 
 // 多 socket 阶段开启：开 kSymSockets 个临时 UDP socket（内核分配随机临时端口，经对称 NAT
@@ -216,6 +217,7 @@ void Edge::on_sym_udp(int fd) {
         }
         handle_udp_packet(buf, n, from);
     }
+    drain_data();
     flush_udp_tx();  // 本批收包产生的 queued 发送（如中继方向的包）一次刷出
 }
 

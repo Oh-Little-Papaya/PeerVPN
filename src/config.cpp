@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <variant>
 
+#include "batch.h"
 #include "configfile.h"
 #include "crypto.h"
 #include "log.h"
@@ -19,7 +21,7 @@ namespace {
 
 using Strings = std::vector<std::string>;
 using Psk = std::optional<std::array<uint8_t, 32>>;
-using Field = std::variant<std::string Config::*, bool Config::*, Strings Config::*, Psk Config::*>;
+using Field = std::variant<std::string Config::*, bool Config::*, unsigned Config::*, Strings Config::*, Psk Config::*>;
 
 // 文件键、命令行参数和分角色帮助共用这张表。字段类型决定取值方式，
 // 例如 supernode 在文件中支持单值或数组，在命令行中允许重复。
@@ -47,6 +49,7 @@ constexpr Option options[] = {
     {"show_fingerprint", &Config::show_fingerprint, " 打印公钥指纹后退出", Role::Supernode},
     {"supernode", &Config::supernodes, "<地址>  可重复，默认端口 9000", Role::Edge},
     {"sn_fingerprint", &Config::sn_fingerprints, "<地址=指纹>  可重复", Role::Edge},
+    {"workers", &Config::workers, "<1-8>  数据处理线程及 TUN 队列数，默认 1", Role::Edge},
     {"tun", &Config::tun_name, "<网卡名>  默认 pvpn0", Role::Edge},
     {"name", &Config::name, "<名称>  日志中的节点名", Role::Edge},
     {"relay_only", &Config::relay_only, " 强制中继", Role::Edge},
@@ -112,6 +115,13 @@ void apply_option(Config& cfg, const Option& opt, const ConfValue& v, const std:
     if (v.is_array) throw std::invalid_argument(label + " expects a scalar value");
     if (auto str = std::get_if<std::string Config::*>(&opt.field)) {
         cfg.*(*str) = v.str;
+    } else if (auto field = std::get_if<unsigned Config::*>(&opt.field)) {
+        unsigned n;
+        auto end = v.str.data() + v.str.size();
+        auto [ptr, ec] = std::from_chars(v.str.data(), end, n);
+        if (ec != std::errc{} || ptr != end || n < 1 || n > CryptoBatch::kMaxWorkers)
+            throw std::invalid_argument(label + " expects 1..8");
+        cfg.*(*field) = n;
     } else if (auto flag = std::get_if<bool Config::*>(&opt.field)) {
         if (v.str != "true" && v.str != "false")
             throw std::invalid_argument(label + " expects true/false");
@@ -271,6 +281,8 @@ Config parse_args(int argc, char** argv) {
                 break;
             }
         }
+        if (cfg.role == Role::Supernode && arg == "--workers")
+            throw std::invalid_argument("--workers is an edge option");
         if (!match)
             throw std::invalid_argument("unknown argument: " + std::string(arg.substr(0, arg.find('='))) +
                                         "\nSee peervpn " + command + " --help");

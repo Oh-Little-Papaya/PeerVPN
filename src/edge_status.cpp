@@ -39,6 +39,11 @@ std::string Edge::build_status() const {
     char num[256];
     auto now = std::chrono::steady_clock::now();
     o += "role=edge\n";
+    o += "workers=" + std::to_string(batch_->workers()) + "\n";
+    o += "tun_queues=" + std::to_string(tun_fds_.size()) + "\n";
+    o += "parallel_batches=" + std::to_string(batch_->parallel_batches()) + "\n";
+    o += "gso_packets=" + std::to_string(udp_tx_.gso_packets()) + "\n";
+    o += "gro_packets=" + std::to_string(udp_rx_.gro_packets()) + "\n";
     if (!cfg_.name.empty()) o += "name=" + cfg_.name + "\n";
     o += "node_id=" + node_id_hex(identity_.id) + "\n";
     o += std::string("vip=") + (my_vip_ != 0 ? ip_to_string(my_vip_) : "(none)") + "\n";

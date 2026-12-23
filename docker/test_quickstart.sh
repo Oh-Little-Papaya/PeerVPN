@@ -26,8 +26,10 @@ docker exec -d "$sn" peervpn supernode --config peervpn.conf
 
 # 只传配置，各容器在自己的默认目录生成身份。配置不落盘到宿主机。
 for edge in "$a" "$b"; do
+    options=()
+    if [[ $edge == "$a" ]]; then options=(--workers 2); fi
     docker create --name "$edge" --network "$net" --cap-add NET_ADMIN --device /dev/net/tun \
-        -w /tmp "$image" edge --config peervpn.conf >/dev/null
+        -w /tmp "$image" edge --config peervpn.conf "${options[@]}" >/dev/null
     docker cp "$sn:/tmp/peervpn.conf" - | docker cp - "$edge:/tmp/"
     docker start "$edge" >/dev/null
 done
@@ -44,6 +46,8 @@ for ((i = 0; i < 30; i++)); do
     if [[ -n $va && -n $vb && $va != "$vb" ]] &&
        docker exec "$a" ping -I pvpn0 -c 1 -W 1 "$vb" &&
        docker exec "$b" ping -I pvpn0 -c 1 -W 1 "$va"; then
+        docker exec "$a" peervpn status | grep -x 'tun_queues=2'
+        docker exec "$b" peervpn status | grep -x 'tun_queues=1'
         echo "QUICKSTART PASSED ($va, $vb)"
         exit 0
     fi

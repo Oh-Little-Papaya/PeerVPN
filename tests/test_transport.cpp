@@ -67,6 +67,39 @@ int main() {
     }
     assert(received == kUdpBatchMax + 1);
 
+    // 验证 GRO 槽复用和混合长度，包括跨批次的最后一个短包。
+    bool gro = batch.enable_gro(rx);
+    for (bool offload : {false, true}) {
+        UdpSendQueue q(tx, offload);
+        for (int round = 0; round < 3; ++round) {
+            std::array<uint8_t, 1200> bytes{};
+            for (size_t i = 0; i < 42; ++i) {
+                bytes.fill(i + round);
+                q.push(bytes.data(), i == 41 ? 73 : bytes.size(), dst);
+            }
+            assert(q.flush() == 0);
+            size_t got = 0;
+            while (size_t n = batch.recv(rx)) {
+                for (size_t i = 0; i < n; ++i) {
+                    assert(batch.len(i) == (got == 41 ? 73 : bytes.size()));
+                    assert(batch.from(i).ss_family == AF_INET);
+                    for (size_t k = 0; k < batch.len(i); ++k)
+                        assert(batch.data(i)[k] == got + round);
+                    ++got;
+                }
+            }
+            assert(got == 42);
+        }
+        if (!offload) assert(q.gso_packets() == 0);
+        std::printf("offload=%d gso_packets=%llu gro_enabled=%d gro_packets=%llu\n", offload,
+                    (unsigned long long)q.gso_packets(), gro, (unsigned long long)batch.gro_packets());
+        // 即使首条内核消息包含多个分段，错误返回仍按逻辑包计数。
+        for (int i = 0; i < 5; ++i) q.push("first", 5, dst);
+        for (int i = 0; i < 3; ++i) q.push("error", 5, local);
+        assert(q.flush() == 3);
+        assert(batch.recv(rx) == 5 && batch.recv(rx) == 0);
+    }
+
     UdpSendQueue invalid;
     invalid.push("d", 1, dst);
     assert(invalid.flush() == 1 && invalid.empty());

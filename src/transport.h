@@ -43,13 +43,11 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from);
 
 // ---------- 批量收发（改进 15，recvmmsg/sendmmsg）----------
 
-constexpr size_t kUdpBatchMax = 64;      // 每次 epoll 唤醒最多批量收取/刷出的包数
+constexpr size_t kUdpBatchMax = 64;      // 每次 recvmmsg 最多读取的内核消息数，或单次加解密的包数
 constexpr size_t kUdpPacketCap = 65536;  // 单包缓冲上限（与单包 recvfrom 时代的缓冲一致）
 
 // UDP 批量收包缓冲（recvmmsg）。内部缓冲区堆上一次分配，对象长期复用（每个 UDP fd 一份）。
-// 每次 epoll 唤醒 recv() 一次系统调用最多收 kUdpBatchMax 个包；socket 队列若仍有剩余，
-// level-trigger 的 epoll 会再次唤醒，语义与原"循环 recvfrom 到 EAGAIN"一致（公平性还更好：
-// 单次唤醒处理量有上限，突发流量不会把 TUN/定时器饿死）。
+// GRO 合并的报文原地切成独立视图，返回的逻辑包数可能超过 kUdpBatchMax。
 class UdpBatchBuf {
 public:
     UdpBatchBuf();
@@ -57,6 +55,8 @@ public:
     UdpBatchBuf(const UdpBatchBuf&) = delete;
     UdpBatchBuf& operator=(const UdpBatchBuf&) = delete;
 
+    bool enable_gro(int fd);
+    uint64_t gro_packets() const { return gro_packets_; }
     // 非阻塞批量收包，返回包数；0 = 无数据（EAGAIN）
     size_t recv(int fd);
     uint8_t* data(size_t i);                         // 第 i 个包的载荷（可写，转发时 ttl-1 用）
@@ -66,7 +66,7 @@ public:
 private:
     struct Impl;  // mmsghdr/iovec/缓冲区数组（仅 transport.cpp 内定义，头文件不暴露）
     std::unique_ptr<Impl> impl_;
-    size_t n_ = 0;
+    uint64_t gro_packets_ = 0;
 };
 
 // UDP 发送攒批队列（sendmmsg）。一个事件/定时器处理周期内的发送先入队，周期结束 flush
@@ -76,7 +76,10 @@ private:
 class UdpSendQueue {
 public:
     // 借用发送 socket，不负责关闭。仅在构造时查询一次地址族。
-    explicit UdpSendQueue(int fd = -1);
+    explicit UdpSendQueue(int fd = -1, bool gso = true);
+    uint64_t gso_packets() const { return gso_packets_; }
+    // 数据包槽必须保持有效直至 flush/clear，动态生成的控制包仍用 push 复制。
+    void borrow(const uint8_t* buf, size_t len, const sockaddr_storage& to);
     void push(const void* buf, size_t len, const sockaddr_storage& to);
     // 转发本批收到的包时仅引用接收槽。在下一次 recv 前必须 flush 或 clear。
     void forward(UdpBatchBuf& batch, size_t slot, const sockaddr_storage& to);
@@ -96,7 +99,8 @@ private:
         uint32_t len;
     };
     int fd_;
-    bool v6_;
+    bool v6_, gso_;
+    uint64_t gso_packets_ = 0;
     size_t borrowed_bytes_ = 0;
     Span& append(size_t len, const sockaddr_storage& to);
     std::vector<uint8_t> arena_;  // 全部排队包的字节拼接（一次性扩容复用）

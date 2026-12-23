@@ -308,6 +308,20 @@ int main() {
     test_tofu_store();
     test_sn_fingerprint_pin();
     test_seen_sig_cache();
+    // 小容量下反复绕回、冲突和过期。满池时重复查询不能淘汰有效记录。
+    for (size_t cap : {1u, 3u, 11u}) {
+        SeenSigCache cache(cap);
+        Ed25519Sig sig{};
+        for (unsigned i = 0; i < 200; ++i) {
+            sig.back() = i;
+            assert(!cache.seen_or_insert(sig, 100));
+            for (unsigned n = 0; n < cap && n <= i; ++n) {
+                sig.back() = i - n;
+                assert(cache.seen_or_insert(sig, 100));
+            }
+        }
+        assert(!cache.seen_or_insert(sig, 100 + kSeenSigTtl));
+    }
     test_echo_auth();
     test_relay_source_ok();
     std::printf("all ctrlsec tests passed\n");

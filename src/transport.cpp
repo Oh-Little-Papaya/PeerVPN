@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/udp.h>
 #include <stdexcept>
 #include <sys/epoll.h>
 #include <sys/socket.h>
@@ -260,7 +261,16 @@ ssize_t udp_recv(int fd, uint8_t* buf, size_t cap, sockaddr_storage& from) {
 
 // ---------- 批量收发（改进 15） ----------
 
+namespace {
+struct alignas(cmsghdr) UdpControl {
+    unsigned char bytes[CMSG_SPACE(sizeof(int))];
+};
+} // namespace
+
 struct UdpBatchBuf::Impl {
+    struct Packet { uint8_t* data; size_t len, slot; };
+    std::vector<Packet> packets;
+    std::array<UdpControl, kUdpBatchMax> controls;
     // 单块分配，包体由内核按实际长度写入。错开一条缓存行，避免
     // 64 KiB 步长让所有包头映射到同一组 L1 缓存。
     std::array<std::array<uint8_t, kUdpPacketCap + 64>, kUdpBatchMax> bufs;
@@ -269,11 +279,14 @@ struct UdpBatchBuf::Impl {
     std::array<mmsghdr, kUdpBatchMax> hdrs{};
 
     Impl() {
+        packets.reserve(kUdpBatchMax * kUdpBatchMax);
         for (size_t i = 0; i < kUdpBatchMax; i++) {
             iov[i].iov_base = bufs[i].data();
             iov[i].iov_len = kUdpPacketCap;
             auto& mh = hdrs[i].msg_hdr;
             mh.msg_name = &addrs[i];
+            mh.msg_control = controls[i].bytes;
+            mh.msg_controllen = sizeof(controls[i].bytes);
             mh.msg_namelen = sizeof(sockaddr_storage);
             mh.msg_iov = &iov[i];
             mh.msg_iovlen = 1;
@@ -284,24 +297,53 @@ struct UdpBatchBuf::Impl {
 UdpBatchBuf::UdpBatchBuf() : impl_(new Impl()) {}
 UdpBatchBuf::~UdpBatchBuf() = default;
 
-size_t UdpBatchBuf::recv(int fd) {
-    // MSG_DONTWAIT 显式保证非阻塞（fd 本身已是 O_NONBLOCK，双保险防误用阻塞 fd 挂死事件循环）
-    int n = recvmmsg(fd, impl_->hdrs.data(), kUdpBatchMax, MSG_DONTWAIT, nullptr);
-    n_ = n <= 0 ? 0 : static_cast<size_t>(n);
-    for (size_t i = 0; i < n_; i++) {
-        normalize_addr(impl_->addrs[i]);  // v4-mapped -> AF_INET
-        impl_->hdrs[i].msg_hdr.msg_namelen = sizeof(sockaddr_storage);
-    }
-    return n_;
+bool UdpBatchBuf::enable_gro(int fd) {
+    int one = 1;
+    return setsockopt(fd, IPPROTO_UDP, UDP_GRO, &one, sizeof(one)) == 0;
 }
 
-uint8_t* UdpBatchBuf::data(size_t i) { return impl_->bufs[i].data(); }
+size_t UdpBatchBuf::recv(int fd) {
+    auto& packets = impl_->packets;
+    packets.clear();
+    int n = recvmmsg(fd, impl_->hdrs.data(), kUdpBatchMax, MSG_DONTWAIT, nullptr);
+    for (int i = 0; i < n; ++i) {
+        auto& msg = impl_->hdrs[i].msg_hdr;
+        int segment = 0;
+        for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == IPPROTO_UDP && c->cmsg_type == UDP_GRO) {
+                if (c->cmsg_len < CMSG_LEN(sizeof(segment))) segment = -1;
+                else std::memcpy(&segment, CMSG_DATA(c), sizeof(segment));
+                break;
+            }
+        }
+        // recvmmsg 会缩短这两个输入输出字段，下次使用前必须恢复。
+        msg.msg_namelen = sizeof(sockaddr_storage);
+        msg.msg_controllen = sizeof(impl_->controls[i].bytes);
+        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || segment < 0) continue;
+        normalize_addr(impl_->addrs[i]);
+        auto* data = impl_->bufs[i].data();
+        size_t len = impl_->hdrs[i].msg_len;
+        size_t step = static_cast<size_t>(segment);
+        if (!step || step >= len) {
+            packets.push_back({data, len, size_t(i)});
+            continue;
+        }
+        for (size_t off = 0; off < len; off += step) {
+            packets.push_back({data + off, std::min(step, len - off), size_t(i)});
+            ++gro_packets_;
+        }
+    }
+    return packets.size();
+}
 
-size_t UdpBatchBuf::len(size_t i) const { return impl_->hdrs[i].msg_len; }
+uint8_t* UdpBatchBuf::data(size_t i) { return impl_->packets[i].data; }
+size_t UdpBatchBuf::len(size_t i) const { return impl_->packets[i].len; }
+const sockaddr_storage& UdpBatchBuf::from(size_t i) const {
+    return impl_->addrs[impl_->packets[i].slot];
+}
 
-const sockaddr_storage& UdpBatchBuf::from(size_t i) const { return impl_->addrs[i]; }
-
-UdpSendQueue::UdpSendQueue(int fd) : fd_(fd), v6_(fd >= 0 && sock_is_v6(fd)) {
+UdpSendQueue::UdpSendQueue(int fd, bool gso)
+    : fd_(fd), v6_(fd >= 0 && sock_is_v6(fd)), gso_(gso) {
     arena_.reserve(kUdpBatchMax * 2048);
     spans_.reserve(kUdpBatchMax);
 }
@@ -326,8 +368,12 @@ UdpSendQueue::Span& UdpSendQueue::append(size_t len, const sockaddr_storage& to)
 }
 
 void UdpSendQueue::forward(UdpBatchBuf& batch, size_t slot, const sockaddr_storage& to) {
-    auto& s = append(batch.len(slot), to);
-    s.borrowed = batch.data(slot);
+    borrow(batch.data(slot), batch.len(slot), to);
+}
+
+void UdpSendQueue::borrow(const uint8_t* buf, size_t len, const sockaddr_storage& to) {
+    auto& s = append(len, to);
+    s.borrowed = const_cast<uint8_t*>(buf);  // sendmmsg 的 iovec 接口不带 const
     borrowed_bytes_ += s.len;
 }
 
@@ -339,24 +385,63 @@ void UdpSendQueue::push(const void* buf, size_t len, const sockaddr_storage& to)
 
 size_t UdpSendQueue::flush() {
     size_t done = 0;
+    bool group = gso_;
     while (done < spans_.size()) {
         const size_t chunk = std::min(kUdpBatchMax, spans_.size() - done);
         mmsghdr hdrs[kUdpBatchMax];
+        UdpControl controls[kUdpBatchMax];
         iovec iov[kUdpBatchMax];
-        for (size_t i = 0; i < chunk; i++) {
+        unsigned messages = 0;
+        for (size_t i = 0; i < chunk;) {
             auto& s = spans_[done + i];
-            iov[i] = {s.borrowed ? s.borrowed : arena_.data() + s.off, s.len};
-            auto& mh = hdrs[i].msg_hdr;
+            auto& mh = hdrs[messages].msg_hdr;
             mh = {};
             mh.msg_name = s.to.data();
             mh.msg_namelen = s.addr_len;
             mh.msg_iov = &iov[i];
-            mh.msg_iovlen = 1;
+            // 只合并同一目的地址的连续等长包。每个 iovec 仍是一条独立报文。
+            size_t first = i;
+            do {
+                auto& part = spans_[done + i];
+                iov[i] = {part.borrowed ? part.borrowed : arena_.data() + part.off, part.len};
+                ++i;
+                if (!group || !s.len || i == chunk || (i - first + 1) * s.len > 64000) break;
+                const auto& next = spans_[done + i];
+                if (next.len != s.len || next.addr_len != s.addr_len ||
+                    std::memcmp(s.to.data(), next.to.data(), s.addr_len)) break;
+            } while (true);
+            mh.msg_iovlen = i - first;
+            if (mh.msg_iovlen > 1) {
+                auto& control = controls[messages];
+                control = {};
+                mh.msg_control = control.bytes;
+                mh.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
+                auto* c = CMSG_FIRSTHDR(&mh);
+                c->cmsg_level = IPPROTO_UDP;
+                c->cmsg_type = UDP_SEGMENT;
+                c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+                uint16_t size = s.len;
+                std::memcpy(CMSG_DATA(c), &size, sizeof(size));
+            }
+            ++messages;
         }
-        int sent = sendmmsg(fd_, hdrs, static_cast<unsigned int>(chunk), MSG_DONTWAIT);
-        if (sent <= 0) break;  // EAGAIN 等：丢弃未发送的尾部，避免忙等
-        // 部分成功时下轮从首个未发送的包继续，此时不能提前把它们计为丢包。
-        done += static_cast<size_t>(sent);
+        int sent = sendmmsg(fd_, hdrs, messages, MSG_DONTWAIT);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) {
+            // 只重试尚未发送的部分。内核不支持 GSO 时永久回退，路径 MTU
+            // 等错误只在本次 flush 回退，避免一个目的地址影响所有对端。
+            if (group && hdrs[0].msg_hdr.msg_iovlen > 1) {
+                if (errno == ENOPROTOOPT || errno == EOPNOTSUPP || errno == EINVAL) gso_ = false;
+                group = false;
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < sent; ++i) {
+            size_t count = hdrs[i].msg_hdr.msg_iovlen;
+            if (count > 1) gso_packets_ += count;
+            done += count;
+        }
     }
     const size_t failed = spans_.size() - done;
     clear();

@@ -396,6 +396,20 @@ int main() {
     assert(dir != nullptr);
     g_tmpdir = dir;
 
+    auto file = write_conf("workers.conf", "[edge]\nsupernode = 127.0.0.1\nworkers = 3\n");
+    assert(run_args({"peervpn", "edge", "--config", file}).workers == 3);
+    assert(run_args({"peervpn", "edge", "--config", file, "--workers", "8"}).workers == 8);
+    assert(run_args({"peervpn", "edge", "127.0.0.1"}).workers == 1);
+    for (auto bad : {"0", "-2", "9", "1x", "1000000000000"}) {
+        try {
+            run_args({"peervpn", "edge", "127.0.0.1", "--workers", bad});
+            assert(false);
+        } catch (const std::invalid_argument&) {}
+    }
+    try {
+        run_args({"peervpn", "supernode", "--workers", "2"});
+        assert(false);
+    } catch (const std::invalid_argument&) {}
     test_parser_basic();
     test_parser_v6_listen_scalar();
     test_parser_duplicate_key();

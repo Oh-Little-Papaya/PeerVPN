@@ -54,14 +54,14 @@ bool Edge::allow_delivery(const IpPacket& ip) {
     return true;
 }
 
-void Edge::handle_data(const Header& h, const uint8_t* raw_header, uint8_t* payload,
-                       size_t len, const sockaddr_storage& from) {
+void Edge::handle_data(const Header& h, std::span<uint8_t> packet, const sockaddr_storage& from) {
+    if (packet.size() < kDataOverhead) return;
+    auto payload = packet.subspan(kHeaderLen);
     Peer* peer = peers_.find_by_id(h.src);
     if (peer == nullptr || peer->session.state != SessionState::Established) return;
     auto& sess = peer->session;
     auto now = std::chrono::steady_clock::now();
 
-    if (len < kDataPrefixLen) return;
     uint32_t si = (static_cast<uint32_t>(payload[0]) << 24) |
                   (static_cast<uint32_t>(payload[1]) << 16) |
                   (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
@@ -75,27 +75,42 @@ void Edge::handle_data(const Header& h, const uint8_t* raw_header, uint8_t* payl
         return;
     }
 
-    uint64_t counter;
-    std::span<const uint8_t> plain;
-    if (!decrypt_data_in_place({raw_header, kHeaderLen}, {payload, len}, *rx_key, si,
-                               counter, plain)) {
-        log(LogLevel::Warn, "undecryptable DATA from %s, dropped",
-            node_id_hex(h.src).c_str());
+    auto& job = (*batch_)[pending_rx_];
+    job.packet = packet;
+    job.key = rx_key;
+    job.index = si;
+    contexts_[pending_rx_++] = {peer, rx_window, &from};
+    if (pending_rx_ == kUdpBatchMax) drain_data();
+}
+
+void Edge::drain_data() {
+    if (!pending_rx_) return;
+    batch_->run(CryptoBatch::Mode::Decrypt, pending_rx_);
+    for (size_t i = 0; i < pending_rx_; ++i) deliver_data(i);
+    pending_rx_ = 0;
+}
+
+void Edge::deliver_data(size_t i) {
+    auto& job = (*batch_)[i];
+    const auto& [peer, window, from] = contexts_[i];
+    if (!job.ok) {
+        log(LogLevel::Warn, "undecryptable DATA from %s, dropped", node_id_hex(peer->id).c_str());
         return;
     }
-    if (!rx_window->check_and_update(counter)) {
+    if (!window->check_and_update(job.counter)) {
         log(LogLevel::Warn, "replayed/duplicate DATA from %s (counter=%llu), dropped",
-            node_id_hex(h.src).c_str(), (unsigned long long)counter);
+            node_id_hex(peer->id).c_str(), (unsigned long long)job.counter);
         return;
     }
+    auto plain = job.packet.subspan(kDataBodyOffset, job.packet.size() - kDataOverhead);
     IpPacket ip;
     if (!parse_ip_packet(plain.data(), plain.size(), ip) || !acl_allows(ip, peer->vip)) return;
 
-    note_peer_packet(*peer, from);
-    peer->last_seen = now;
-    sess.last_activity = now;
+    note_peer_packet(*peer, *from);
+    peer->last_seen = peer->session.last_activity = std::chrono::steady_clock::now();
     if (!allow_delivery(ip)) return;
-    if (write(tun_fd_, plain.data(), plain.size()) < 0)
+    size_t queue = tun_fds_.size() == 1 ? 0 : ip.flow_hash() % tun_fds_.size();
+    if (write(tun_fds_[queue], plain.data(), plain.size()) < 0)
         log(LogLevel::Warn, "write tun failed");
     else
         ++st_tun_tx_pkts_;
@@ -133,14 +148,13 @@ Peer* Edge::resolve_destination(const IpPacket& ip) {
     return nullptr;
 }
 
-void Edge::on_tun() {
-    // TUN 直接读到密文位置，前置包头、后置认证标签，原地完成封包。
-    constexpr size_t kTunCapacity = 2048;
-    std::array<uint8_t, kTunCapacity + kDataOverhead> packet;
-    uint8_t* buf = packet.data() + kDataBodyOffset;
-    // epoll 水平触发。每轮读一批后让出事件循环，持续满载时也能处理 UDP 和定时器。
+void Edge::on_tun(int fd) {
+    size_t count = 0;
+    // TUN 直接写入固定槽的密文位置，预留外层头和认证标签。每次唤醒只读一批。
     for (size_t i = 0; i < kUdpBatchMax; ++i) {
-        ssize_t n = read(tun_fd_, buf, kTunCapacity);
+        auto frame = batch_->frame(count);
+        auto* buf = frame.data() + kDataBodyOffset;
+        ssize_t n = read(fd, buf, CryptoBatch::kCapacity);
         if (n <= 0) break;
         ++st_tun_rx_pkts_;
         IpPacket ip;
@@ -155,15 +169,21 @@ void Edge::on_tun() {
         }
 
         auto& sess = peer->session;
-        uint64_t counter = ++sess.tx_counter;
-        Header h;
-        h.type = kMsgData;
-        h.dst = peer->id;
-        h.src = identity_.id;
-        size_t len = build_data_packet(h, sess.tx_key, sess.session_index, counter,
-                                       {buf, static_cast<size_t>(n)}, packet);
-        if (len) route_send(*peer, packet.data(), len, true);
+        auto& job = (*batch_)[count];
+        job.key = &sess.tx_key;
+        job.index = sess.session_index;
+        job.counter = ++sess.tx_counter;
+        job.flow = batch_->workers() == 1 ? 0 : ip.flow_hash();
+        job.packet = frame.first(n + kDataOverhead);
+        job.header = {kMsgData, peer->id, identity_.id};
+        contexts_[count++].peer = peer;
     }
+    batch_->run(CryptoBatch::Mode::Encrypt, count);
+    for (size_t i = 0; i < count; ++i) {
+        auto& job = (*batch_)[i];
+        if (job.ok) route_send(*contexts_[i].peer, job.packet.data(), job.packet.size(), true);
+    }
+    // udp_tx_ 借用本批固定槽，必须在下一轮 TUN 读取前刷出。
     flush_udp_tx();
 }
 

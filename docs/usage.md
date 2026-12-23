@@ -25,11 +25,14 @@
 | 非默认端口 | `peervpn edge 192.0.2.1:9100` |
 | IPv6 接入 | `peervpn edge 2001:db8::1` 或 `peervpn edge '[2001:db8::1]:9100'` |
 | 多台服务器 | `peervpn edge 192.0.2.1 192.0.2.2` |
+| 多核设备试用双队列 | `peervpn edge 192.0.2.1 --workers 2` |
 | 只用中继 | `peervpn edge 192.0.2.1 --relay-only` |
 | 共享本机局域网 | `peervpn edge 192.0.2.1 --route 192.168.50.0/24` |
 | 共享本机的上网出口 | `peervpn edge 192.0.2.1 --exit-node` |
 | 自动选择出口 | `peervpn edge 192.0.2.1 --use-exit` |
 | 指定出口 | `peervpn edge 192.0.2.1 --exit-via 10.0.0.4` |
+
+默认使用一个线程，自动尝试 UDP GSO/GRO。多流大包可试 `--workers 2`，或在 `[edge]` 写 `workers = 2`（范围 1–8）。内核不支持多队列时回退到单队列。`peervpn status` 显示实际队列数 `tun_queues`、并行批次 `parallel_batches` 和收发卸载包数 `gro_packets`、`gso_packets`。线程数越多，调度开销也越大，建议按实测选择。
 
 服务器地址使用 IP 字面量。原有 `--supernode IP:端口` 写法继续可用。多台服务器使用互不重叠的地址池，分别配置指纹。
 

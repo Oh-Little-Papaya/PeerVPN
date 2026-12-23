@@ -6,7 +6,7 @@
 #include <cstring>
 #include <netinet/in.h>
 
-#include "proto.h"
+#include "node_hash.h"
 
 namespace pvpn {
 
@@ -17,6 +17,19 @@ struct IpPacket {
     Address src{}, dst{};
     bool is_v6 = false;
     uint16_t dport = 0;  // 0 表示不能匹配带端口的 ACL 规则
+
+    uint16_t sport = 0;
+    uint8_t protocol = 0;
+    bool fragmented = false;
+
+    // 分片和 IPv6 扩展头不读端口，首片与后续分片选择同一队列。
+    uint32_t flow_hash() const noexcept {
+        uint32_t h = NodeHash{}(src) * 31u + NodeHash{}(dst);
+        h = h * 31u + protocol;
+        if (!fragmented) h ^= (uint32_t(sport) << 16) | dport;
+        h *= 0x9e3779b9u;
+        return h ^ (h >> 16);
+    }
 
     // IPv6 虚拟地址的低 32 位就是对应的 IPv4 VIP。
     uint32_t low32(const Address& addr) const {
@@ -40,7 +53,6 @@ inline bool parse_ip_packet(const uint8_t* data, size_t size, IpPacket& ip) {
     if (size < 20) return false;
     auto word = [data](size_t i) { return uint16_t((data[i] << 8) | data[i + 1]); };
     size_t header_len;
-    uint8_t protocol;
     ip = {};
     switch (data[0] >> 4) {
         case 4:
@@ -48,8 +60,9 @@ inline bool parse_ip_packet(const uint8_t* data, size_t size, IpPacket& ip) {
             if (header_len < 20 || header_len > size || word(2) != size) return false;
             std::memcpy(ip.src.data(), data + 12, 4);
             std::memcpy(ip.dst.data(), data + 16, 4);
+            ip.protocol = data[9];
+            ip.fragmented = (word(6) & 0x3fff) != 0;
             if ((word(6) & 0x1fff) != 0) return true;  // 后续分片没有传输层头
-            protocol = data[9];
             break;
         case 6:
             header_len = 40;
@@ -57,13 +70,15 @@ inline bool parse_ip_packet(const uint8_t* data, size_t size, IpPacket& ip) {
             ip.is_v6 = true;
             std::memcpy(ip.src.data(), data + 8, 16);
             std::memcpy(ip.dst.data(), data + 24, 16);
-            protocol = data[6];  // 有扩展头时仅按地址匹配，保持原 ACL 语义
+            ip.protocol = data[6];  // 有扩展头时仅按地址匹配，保持原 ACL 语义
             break;
         default:
             return false;
     }
-    if ((protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) && size >= header_len + 4)
+    if ((ip.protocol == IPPROTO_TCP || ip.protocol == IPPROTO_UDP) && size >= header_len + 4) {
+        ip.sport = word(header_len);
         ip.dport = word(header_len + 2);
+    }
     return true;
 }
 

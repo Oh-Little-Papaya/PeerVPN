@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <string_view>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -559,27 +561,33 @@ const char* ctrl_auth_str(CtrlAuth r) {
 
 // ---------- 控制消息签名查重缓存（改进 22）----------
 
+SeenSigCache::SeenSigCache(size_t cap)
+    : cap_(std::max(size_t{1}, cap)), slots_(new Slot[cap_]), buckets_(cap_, cap_) {}
+
+size_t SeenSigCache::bucket(const Ed25519Sig& sig) const {
+    std::string_view bytes(reinterpret_cast<const char*>(sig.data()), sig.size());
+    return std::hash<std::string_view>{}(bytes) % cap_;
+}
+
+void SeenSigCache::evict() {
+    auto& oldest = slots_[head_];
+    auto* link = &buckets_[bucket(oldest.sig)];
+    while (*link != head_) link = &slots_[*link].next;
+    *link = oldest.next;
+    head_ = (head_ + 1) % cap_;
+    --size_;
+}
+
 bool SeenSigCache::seen_or_insert(const Ed25519Sig& sig, uint32_t now) {
-    // 从队首清过期条目（插入时间单调不减，队首最旧）；map 中时间被覆盖过的陈旧
-    // 队列项（同签名过期后重新记录）只弹队列、不动 map
-    while (!order_.empty()) {
-        auto& [ts, s] = order_.front();
-        if (now < ts + kSeenSigTtl) break;
-        auto it = seen_.find(s);
-        if (it != seen_.end() && it->second == ts) seen_.erase(it);
-        order_.pop_front();
-    }
-    auto it = seen_.find(sig);
-    if (it != seen_.end()) return true;  // 窗口内重放
-    // 容量淘汰：过期条目已在上面清过，仍满则淘汰最旧
-    while (seen_.size() >= cap_ && !order_.empty()) {
-        auto& [ts, s] = order_.front();
-        auto e = seen_.find(s);
-        if (e != seen_.end() && e->second == ts) seen_.erase(e);
-        order_.pop_front();
-    }
-    seen_[sig] = now;
-    order_.emplace_back(now, sig);
+    while (size_ && uint64_t(now) >= uint64_t(slots_[head_].time) + kSeenSigTtl) evict();
+    auto& first = buckets_[bucket(sig)];
+    for (size_t i = first; i != cap_; i = slots_[i].next)
+        if (slots_[i].sig == sig) return true;
+    // 先查重再淘汰，满池时重放不能挤掉最老的有效条目。
+    if (size_ == cap_) evict();
+    size_t slot = (head_ + size_++) % cap_;
+    slots_[slot] = {sig, now, first};
+    first = slot;
     return false;
 }
 

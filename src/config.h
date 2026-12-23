@@ -30,6 +30,7 @@ struct Config {
     // edge
     std::vector<std::string> supernodes;
     std::vector<std::string> sn_fingerprints;  // <addr>=<64hex>，未指定的地址沿用 TOFU
+    unsigned workers = 1;
     std::string tun_name = "pvpn0";
     std::string name;
     bool relay_only = false;

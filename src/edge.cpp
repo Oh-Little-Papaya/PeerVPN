@@ -31,14 +31,15 @@ void Edge::flush_udp_tx() {
 }
 
 void Edge::on_udp() {
-    // 批量收取：一次 recvmmsg 最多 kUdpBatchMax 个包；队列有剩余时
-    // level-trigger 的 epoll 会再次唤醒，与原"循环 recvfrom 到 EAGAIN"等价
+    // 一次 recvmmsg 最多取 kUdpBatchMax 条内核消息，GRO 拆包后按小批次处理。
+    // 若队列仍有数据，水平触发的 epoll 会再次唤醒。
     size_t pkts = udp_rx_.recv(udp_fd_);
     st_udp_rx_pkts_ += pkts;  // 统计
     for (size_t i = 0; i < pkts; i++) {
         st_udp_rx_bytes_ += udp_rx_.len(i);
         handle_udp_packet(udp_rx_.data(i), udp_rx_.len(i), udp_rx_.from(i));
     }
+    drain_data();
     flush_udp_tx();  // 本批收包产生的全部发送一次刷出
 }
 
@@ -46,6 +47,12 @@ void Edge::on_udp() {
 void Edge::handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& from) {
     Header h;
     if (!decode_header(buf, n, h)) return;
+    if (h.type == kMsgData && h.dst == identity_.id) {
+        handle_data(h, {buf, n}, from);
+        return;
+    }
+    // 控制消息可能更新路由、地址或轮换密钥。先完成此前的 DATA，禁止跨会话借用。
+    drain_data();
     uint8_t* payload = buf + kHeaderLen;
     size_t plen = n - kHeaderLen;
 
@@ -72,8 +79,6 @@ void Edge::handle_udp_packet(uint8_t* buf, size_t n, const sockaddr_storage& fro
         handle_handshake_resp(h, payload, plen, from);
     } else if (h.type == kMsgPunch) {
         handle_punch(h, from);
-    } else if (h.type == kMsgData) {
-        handle_data(h, buf, payload, plen, from);
     }
     // 其余类型不认识，忽略
 }
@@ -151,9 +156,25 @@ void Edge::configure() {
 
 void Edge::start() {
     configure();
-    tun_fd_ = tun_open(cfg_.tun_name);
+    batch_ = std::make_unique<CryptoBatch>(cfg_.workers);
+    tun_fds_.reserve(batch_->workers());
+    // 带 %d 的动态名称不能保证每次打开的是同一块网卡。
+    if (batch_->workers() > 1 && !cfg_.tun_name.empty() &&
+        cfg_.tun_name.find('%') == std::string::npos) {
+        try {
+            for (unsigned i = 0; i < batch_->workers(); ++i)
+                tun_fds_.push_back(tun_open(cfg_.tun_name, true));
+        } catch (const std::runtime_error& e) {
+            for (int fd : tun_fds_) close(fd);
+            tun_fds_.clear();
+            log(LogLevel::Warn, "multi-queue TUN unavailable (%s), retrying single queue", e.what());
+        }
+    }
+    if (tun_fds_.empty()) tun_fds_.push_back(tun_open(cfg_.tun_name));
+    log(LogLevel::Info, "workers=%u tun_queues=%zu", batch_->workers(), tun_fds_.size());
     // edge 的 UDP 端口无需固定：supernode 按 REGISTER 来源地址记录并下发给其他 peer
     udp_fd_ = udp_socket_bind(make_addr(0, 0));
+    udp_rx_.enable_gro(udp_fd_);
     udp_tx_ = UdpSendQueue(udp_fd_);
     // 与 use-exit 策略路由配套：自身 UDP 打 SO_MARK 留在主表，防回环进隧道
     int mark = static_cast<int>(kSelfFwmark);
@@ -169,7 +190,7 @@ void Edge::start() {
         cfg_.relay_only ? " relay-only" : "", cfg_.psk.has_value() ? " psk" : "",
         cfg_.symmetric_spray ? "" : " no-sym-spray");
 
-    loop_.add_fd(tun_fd_, [this] { on_tun(); });
+    for (int fd : tun_fds_) loop_.add_fd(fd, [this, fd] { on_tun(fd); });
     loop_.add_fd(udp_fd_, [this] { on_udp(); });
     // 定时器处理周期内产生的发送同样攒批，周期结束统一刷出
     loop_.add_timer(kRegisterInterval, [this] { send_register(); flush_udp_tx(); });
@@ -209,7 +230,9 @@ void Edge::shutdown() noexcept {
         close(fd);
     }
     sym_socks_.clear();
-    if (tun_fd_ >= 0) close(tun_fd_);
+    batch_.reset();
+    for (int fd : tun_fds_) close(fd);
+    tun_fds_.clear();
     if (udp_fd_ >= 0) close(udp_fd_);
 }
 

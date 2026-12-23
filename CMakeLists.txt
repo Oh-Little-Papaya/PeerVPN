@@ -28,8 +28,9 @@ endif()
 message(STATUS "libsodium: include=${SODIUM_INCLUDE_DIR} lib=${SODIUM_LIBRARY}")
 
 # 各二进制共享同一个核心库，协议、加密和事件循环只编译一次。
+find_package(Threads REQUIRED)
 add_library(peervpn_core STATIC
-    src/acl.cpp src/binding.cpp src/config.cpp src/configfile.cpp
+    src/acl.cpp src/batch.cpp src/binding.cpp src/config.cpp src/configfile.cpp
     src/crypto.cpp src/network_rules.cpp src/peer.cpp src/proto.cpp src/routing.cpp
     src/status.cpp src/supernode.cpp src/transport.cpp src/tun.cpp
     src/edge.cpp src/edge_data.cpp src/edge_discovery.cpp src/edge_gateway.cpp
@@ -37,7 +38,7 @@ add_library(peervpn_core STATIC
     src/edge_session.cpp src/edge_status.cpp
 )
 target_include_directories(peervpn_core PUBLIC ${SODIUM_INCLUDE_DIR})
-target_link_libraries(peervpn_core PUBLIC ${SODIUM_LIBRARY})
+target_link_libraries(peervpn_core PUBLIC ${SODIUM_LIBRARY} Threads::Threads)
 
 add_executable(peervpn src/main.cpp)
 target_link_libraries(peervpn PRIVATE peervpn_core)
@@ -45,7 +46,7 @@ install(TARGETS peervpn RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
-    foreach(name IN ITEMS acl binding config crypto ctrlsec edge ip_packet network_rules peer proto routing transport tunnel)
+    foreach(name IN ITEMS acl batch binding config crypto ctrlsec edge ip_packet network_rules peer proto routing transport tunnel)
         add_executable(test_${name} tests/test_${name}.cpp)
         target_link_libraries(test_${name} PRIVATE peervpn_core)
         # Release 构建也要执行测试中的 assert。
@@ -58,7 +59,7 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
-foreach(name IN ITEMS data mmsg tables)
+foreach(name IN ITEMS batch data mmsg tables)
     add_executable(bench_${name} tests/bench_${name}.cpp)
     target_link_libraries(bench_${name} PRIVATE peervpn_core)
 endforeach()

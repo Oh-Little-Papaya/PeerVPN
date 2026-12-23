@@ -26,7 +26,10 @@ extern "C" int getifaddrs(ifaddrs**) noexcept {
 
 namespace pvpn {
 static int test_tun = -1;
-int tun_open(const std::string&) { return test_tun; }
+int tun_open(const std::string&, bool multi_queue) {
+    if (multi_queue) throw std::runtime_error("mock single-queue device");
+    return test_tun;
+}
 
 // 前两条数据报向测试进程报告实际分到的地址，后续数据报是解密后的 IP 包。
 void tun_config_addr(const std::string&, uint32_t ip, int) {
@@ -157,6 +160,7 @@ void scenario(const std::string& root, bool relay) {
 
     cfg = config("edge");
     cfg.relay_only = relay;
+    cfg.workers = relay ? 2 : 1;
     cfg.data_dir = root + "/a";
     Node a(cfg);
     a.receive(a.ip);
@@ -186,6 +190,7 @@ void scenario(const std::string& root, bool relay) {
     check(got4 == v4, "IPv4 payload changed");
     for (const auto* edge : {&a, &b}) {
         auto status = edge->status();
+        check(status.find("tun_queues=1") != std::string::npos, "single-queue fallback");
         check(status.find("session=established") != std::string::npos, "no session");
         bool direct = status.find("path=direct") != std::string::npos;
         check(direct == !relay, "wrong path");
