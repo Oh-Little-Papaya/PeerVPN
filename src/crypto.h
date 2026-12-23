@@ -28,8 +28,9 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <deque>
+#include <memory>
 #include <map>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,8 @@ using Ed25519Sig = std::array<uint8_t, 64>;
 constexpr size_t kHandshakeInitLen = 32 + 32 + kHandshakeNonceLen + kHandshakeTsLen + 64;
 constexpr size_t kHandshakeRespLen = 32 + 32 + kHandshakeNonceLen + kSessionIndexLen + 32 + 64;
 constexpr size_t kDataPrefixLen = kSessionIndexLen + kDataCounterLen;
+constexpr size_t kDataBodyOffset = kHeaderLen + kDataPrefixLen;
+constexpr size_t kDataOverhead = kDataBodyOffset + kAeadTagLen;
 
 // ---------- 身份 ----------
 
@@ -192,15 +195,23 @@ constexpr size_t kSeenSigDefaultCap = 65536;
 // 容量有上限：插入时先清过期条目，仍满则淘汰最旧（FIFO），内存可控。
 class SeenSigCache {
 public:
-    explicit SeenSigCache(size_t cap = kSeenSigDefaultCap) : cap_(cap) {}
+    explicit SeenSigCache(size_t cap = kSeenSigDefaultCap);
     // 签名已见过且未过期返回 true（重放）；否则记录（含过期清理/容量淘汰）并返回 false。
     // now 为 unix 秒（与控制消息时间戳同一时钟）。
     bool seen_or_insert(const Ed25519Sig& sig, uint32_t now);
 
 private:
-    size_t cap_;
-    std::map<Ed25519Sig, uint32_t> seen_;              // 签名 -> 记录时间
-    std::deque<std::pair<uint32_t, Ed25519Sig>> order_;  // 按记录时间排序（过期清理/淘汰用）
+    // 环形槽本身就是 FIFO。哈希桶和冲突链只存槽号，以 cap_ 表示空。
+    struct Slot {
+        Ed25519Sig sig;
+        uint32_t time;
+        size_t next;
+    };
+    void evict();
+    size_t bucket(const Ed25519Sig& sig) const;
+    size_t cap_, head_ = 0, size_ = 0;
+    std::unique_ptr<Slot[]> slots_;
+    std::vector<size_t> buckets_;
 };
 
 // 给控制消息 payload 追加 [AUTH_MAC] + TIMESTAMP + SIGNATURE（就地 append）。
@@ -256,7 +267,17 @@ bool verify_echo_payload(const uint8_t* payload, size_t len, const SessionKey& k
 
 // ---------- DATA 加解密 ----------
 
-// payload = session_index(4B BE) | counter(8B BE) | AEAD 密文；aad 为外层头部原始字节
+// 一次写入完整 DATA 包，返回包长，失败返回 0。明文须独立存放或恰好始于
+// packet[kDataBodyOffset]（原地加密）。收发两侧都在计算 AAD 时将 TTL 置零。
+size_t build_data_packet(const Header& h, const SessionKey& tx_key, uint32_t session_index,
+                         uint64_t counter, std::span<const uint8_t> plain, std::span<uint8_t> packet);
+
+// 解密会改写 payload。仅认证成功后返回借用其存储的明文视图及 counter。
+bool decrypt_data_in_place(std::span<const uint8_t> raw_header, std::span<uint8_t> payload,
+                           const SessionKey& rx_key, uint32_t expect_session_index,
+                           uint64_t& counter_out, std::span<const uint8_t>& plain_out);
+
+// 兼容接口：只处理 payload，调用方传入已将 TTL 置零的 AAD。
 std::vector<uint8_t> build_data_payload(const SessionKey& tx_key, uint32_t session_index,
                                         uint64_t counter, const uint8_t* aad, size_t aad_len,
                                         const uint8_t* plain, size_t plain_len);

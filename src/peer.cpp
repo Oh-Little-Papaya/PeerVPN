@@ -1,5 +1,6 @@
 #include "peer.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 
 #include "transport.h"  // addr_equal
@@ -16,78 +17,125 @@ bool addr_is_unspecified(const sockaddr_storage& a) {
     const auto* sin = reinterpret_cast<const sockaddr_in*>(&a);
     return sin->sin_addr.s_addr == 0;
 }
+
+// 同一地址可能对应多个节点，保持有序主表以最小 NodeId 为准的原语义。
+template<class Index>
+Peer* first_match(const Index& index, const typename Index::key_type& key) {
+    auto [it, end] = index.equal_range(key);
+    if (it == end) return nullptr;
+    Peer* best = it->second;
+    while (++it != end) {
+        if (it->second->id < best->id) best = it->second;
+    }
+    return best;
+}
+
+template<class Index>
+void unlink_peer(Index& index, const typename Index::key_type& key, Peer& peer) {
+    auto [it, end] = index.equal_range(key);
+    for (; it != end; ++it) {
+        if (it->second == &peer) {
+            index.erase(it);
+            return;
+        }
+    }
+}
 } // namespace
 
-void PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr,
+PeerTable::Endpoint::Endpoint(const sockaddr_storage& addr) : family(addr.ss_family) {
+    const auto c = addr_to_cand(addr);
+    ip = c.ip;
+    port = c.port;
+}
+
+Peer& PeerTable::upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr,
                        const Ed25519Pk& pk) {
-    Peer& p = peers_[id];
-    p.id = id;
-    p.vip = vip;
-    p.addr = addr;
+    auto [it, inserted] = peers_.try_emplace(id);
+    Peer& p = it->second;
+    if (inserted) {
+        p.id = id;
+        p.vip = vip;
+        p.addr = addr;
+        by_id_.emplace(id, &p);
+        by_vip_.emplace(vip, &p);
+        by_addr_.emplace(Endpoint(addr), &p);
+    } else {
+        update_vip(p, vip);
+        update_addr(p, addr);
+    }
     p.pk = pk;
     p.last_seen = std::chrono::steady_clock::now();
+    return p;
+}
+
+void PeerTable::update_vip(Peer& p, uint32_t vip) {
+    if (p.vip == vip) return;
+    unlink_peer(by_vip_, p.vip, p);
+    by_vip_.emplace(vip, &p);
+    p.vip = vip;
+}
+
+void PeerTable::index_candidates(Peer& p, bool add) {
+    for (const auto& a : p.cand_addrs) {
+        if (addr_equal(p.addr, a)) continue;  // 主地址已单独索引
+        if (add) by_addr_.emplace(Endpoint(a), &p);
+        else unlink_peer(by_addr_, Endpoint(a), p);
+    }
+}
+
+void PeerTable::update_addr(Peer& p, const sockaddr_storage& addr) {
+    const bool changed = !addr_equal(p.addr, addr);
+    if (changed) {
+        index_candidates(p, false);
+        unlink_peer(by_addr_, Endpoint(p.addr), p);
+        by_addr_.emplace(Endpoint(addr), &p);
+    }
+    p.addr = addr;  // IPv6 scope 等不参与 addr_equal 的信息也要更新
+    if (changed) index_candidates(p, true);
+}
+
+void PeerTable::update_candidates(Peer& p, std::vector<sockaddr_storage> candidates) {
+    const bool changed = !std::equal(p.cand_addrs.begin(), p.cand_addrs.end(),
+                                     candidates.begin(), candidates.end(), addr_equal);
+    if (changed) index_candidates(p, false);
+    p.cand_addrs = std::move(candidates);
+    if (changed) index_candidates(p, true);
 }
 
 Peer* PeerTable::find_by_id(const NodeId& id) {
-    auto it = peers_.find(id);
-    return it == peers_.end() ? nullptr : &it->second;
+    auto it = by_id_.find(id);
+    return it == by_id_.end() ? nullptr : it->second;
 }
 
 const Peer* PeerTable::find_by_id(const NodeId& id) const {
-    auto it = peers_.find(id);
-    return it == peers_.end() ? nullptr : &it->second;
+    auto it = by_id_.find(id);
+    return it == by_id_.end() ? nullptr : it->second;
 }
 
-Peer* PeerTable::find_by_vip(uint32_t vip) {
-    for (auto& [id, p] : peers_) {
-        (void)id;
-        if (p.vip == vip) return &p;
-    }
-    return nullptr;
-}
-
-const Peer* PeerTable::find_by_vip(uint32_t vip) const {
-    for (auto& [id, p] : peers_) {
-        (void)id;
-        if (p.vip == vip) return &p;
-    }
-    return nullptr;
-}
+Peer* PeerTable::find_by_vip(uint32_t vip) { return first_match(by_vip_, vip); }
+const Peer* PeerTable::find_by_vip(uint32_t vip) const { return first_match(by_vip_, vip); }
 
 const Peer* PeerTable::find_by_addr(const sockaddr_storage& addr) const {
-    for (auto& [id, p] : peers_) {
-        (void)id;
-        if (addr_equal(p.addr, addr)) return &p;
-        // 候选地址同样算"已知 peer 的地址"（改进 6）：来自这些地址的包不是第三方转发
-        for (const auto& c : p.cand_addrs) {
-            if (addr_equal(c, addr)) return &p;
-        }
-    }
-    return nullptr;
+    return first_match(by_addr_, Endpoint(addr));
 }
 
 size_t PeerTable::expire(std::chrono::seconds timeout) {
     auto now = std::chrono::steady_clock::now();
     size_t removed = 0;
     for (auto it = peers_.begin(); it != peers_.end();) {
-        if (now - it->second.last_seen > timeout) {
+        auto& p = it->second;
+        if (now - p.last_seen > timeout) {
+            index_candidates(p, false);
+            unlink_peer(by_addr_, Endpoint(p.addr), p);
+            unlink_peer(by_vip_, p.vip, p);
+            by_id_.erase(it->first);
             it = peers_.erase(it);
-            removed++;
+            ++removed;
         } else {
             ++it;
         }
     }
     return removed;
-}
-
-std::vector<Peer> PeerTable::list() const {
-    std::vector<Peer> out;
-    out.reserve(peers_.size());
-    for (const auto& [id, p] : peers_) {
-        (void)id;
-        out.push_back(p);
-    }
-    return out;
 }
 
 bool relay_source_ok(const PeerTable& peers, const NodeId& src, const sockaddr_storage& from) {

@@ -1,35 +1,43 @@
 #pragma once
 
-// supernode 地址绑定（node_id -> 虚拟 IP）持久化与分配策略（改进 13）。
-// 绑定表持久化在 <data-dir>/bindings，简单文本格式，每行一条：
-//   <node_id_hex> <vip 点分十进制>
-// 每次新分配后原子重写（写临时文件再 rename），supernode 重启后绑定不丢；
-// 多 supernode 场景各 SN 只持久化自己的绑定表（各自 data-dir），语义互不干扰。
-
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "proto.h"
 
 namespace pvpn {
 
-// 从 path 加载绑定表追加进 out（已存在的键不覆盖）。文件不存在返回 false（非错误）；
-// 单行畸形跳过并告警。打开/读取失败抛 std::runtime_error。
-bool bindings_load(const std::string& path, std::map<NodeId, uint32_t>& out);
+// 每个 supernode 管理自己的地址池。内存索引只记录已用地址，不按整个网段预分配。
+class BindingTable {
+public:
+    // 主机字节序，可分配范围为 (base, last]，其中 self 留给 supernode。
+    BindingTable(uint32_t base, uint32_t last, uint32_t self)
+        : base_(base), last_(last), self_(self), next_(uint64_t{base} + 1) {}
 
-// 原子重写绑定表（写 path.tmp 再 rename 到 path）；失败抛 std::runtime_error
-void bindings_save(const std::string& path, const std::map<NodeId, uint32_t>& bindings);
+    // 首次启动没有文件返回 false。重复加载保留已有绑定，畸形行跳过并告警。
+    bool load(const std::string& path);
+    // 按 NodeId 顺序原子重写 <data-dir>/bindings，每行 "<node_id_hex> <vip>"。
+    void save(const std::string& path) const;
+    size_t size() const { return rows_.size(); }
 
-// 地址分配策略（多 SN 语义见 design §4.1）：
-// - 已有绑定一律优先（持久化绑定是权威，WANT_IP 冲突时以绑定为准）；
-// - want 不在本池 => 经其他 SN 分配的权威地址，只记录不分配；
-// - want 在池内且空闲 => 满足（edge 重启续用旧 IP）；
-// - 否则顺序扫描第一个空闲地址（跳过 self_vip 与全部已绑定地址）。
-// 池满抛 std::runtime_error。changed 输出绑定表是否被修改（调用方据此决定持久化）。
-uint32_t allocate_vip(std::map<NodeId, uint32_t>& bindings, uint32_t pool_base,
-                      uint32_t pool_last, uint32_t self_vip, const NodeId& id,
-                      std::optional<uint32_t> want, bool& changed);
+    // 已有绑定优先。池外请求来自其他 supernode，可替换旧绑定。
+    // 新节点优先续用空闲的 want，否则取最小空闲地址。池满抛 std::runtime_error。
+    uint32_t allocate(const NodeId& id, std::optional<uint32_t> want, bool& changed);
+
+private:
+    bool in_pool(uint32_t ip) const { return ip > base_ && ip <= last_; }
+    bool available(uint32_t ip) const { return ip != self_ && !refs_.contains(ip); }
+    bool insert(const NodeId& id, uint32_t ip);
+    void release(uint32_t ip);
+
+    uint32_t base_, last_, self_;
+    uint64_t next_;  // 更小的地址都不可用。64 位可表示 UINT32_MAX 的下一位。
+    std::map<NodeId, uint32_t> rows_;
+    std::unordered_map<uint32_t, size_t> refs_;  // 旧文件可能有多个节点绑定同一地址
+};
 
 } // namespace pvpn

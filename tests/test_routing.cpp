@@ -4,10 +4,13 @@
 // 改进 11：多路径记录——最优消失回填次优、撤回只影响该通告者的记录、ExitPathBook。
 // 改进 23：子网路由簿（学习/撤销/冲突选择/最长前缀匹配/级联/过期）+ 网段条目签名覆盖。
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <random>
 #include <set>
 #include <thread>
 #include <vector>
@@ -232,6 +235,157 @@ static void test_route_remove_and_expire() {
     assert(removed.size() == 1 && removed[0] == a);
     assert(t.find(a) == nullptr);
     assert(t.size() == 0);
+}
+
+// 用独立的逐条比较核对缓存，覆盖乱序到达、同跳数、原最优变差、删除和刷新。
+static void test_route_cache() {
+    RouteTable t;
+    const NodeId dest = make_id(0x80);
+    std::map<NodeId, uint8_t> paths;
+    auto best = [&] {
+        std::pair<uint8_t, NodeId> result{kMaxHops, {}};
+        for (const auto& [nh, hops] : paths) result = std::min(result, std::pair{hops, nh});
+        return result;
+    };
+    std::mt19937 rng(42);
+    for (int i = 0; i < 2048; ++i) {
+        const auto nh = make_id(rng() % 32);
+        const auto before = best();
+        if (i % 257 == 256) {
+            assert(t.expire(std::chrono::milliseconds(-1)) == paths.size());
+            paths.clear();
+        } else if (rng() % 3 == 0) {
+            bool gone = false;
+            const bool erased = paths.erase(nh) != 0;
+            assert(t.remove_path(dest, nh, gone) == (before != best()));
+            assert(gone == (erased && paths.empty()));
+        } else {
+            uint8_t hops = rng() % (kMaxHops + 1);
+            if (hops < kMaxHops) paths[nh] = hops;
+            assert(t.learn(dest, nh, hops) == (before != best()));
+        }
+        auto* r = t.find(dest);
+        assert((r == nullptr) == paths.empty());
+        if (!r) continue;
+        assert(r->dest == dest && std::make_pair(r->hops, r->next_hop) == best());
+        auto snapshot = t.list_all();
+        size_t j = 0;
+        t.for_each_next_hop([&](const NodeId& hop) {
+            assert(snapshot.at(j).next_hop == hop && snapshot[j].hops == paths.at(hop));
+            if (hop == r->next_hop) assert(snapshot[j].updated == r->updated);
+            ++j;
+        });
+        assert(j == paths.size() && j == snapshot.size());
+    }
+
+    // 级联删除的参数可以引用缓存，第一条被清除后仍须正确处理其余目的。
+    const auto a = make_id(1), b = make_id(2), c = make_id(3), d = make_id(4);
+    RouteTable cascade;
+    cascade.learn(c, b, 2);
+    cascade.learn(c, a, 2);
+    cascade.learn(d, a, 1);
+    std::vector<NodeId> gone, changed;
+    assert(cascade.remove_via(cascade.find(c)->next_hop, &gone, &changed) == 2);
+    assert(gone == std::vector<NodeId>{d} && changed == std::vector<NodeId>{c});
+    assert(cascade.find(c)->next_hop == b && !cascade.find(d));
+    RouteTable copied = cascade;
+    assert(cascade.remove(c) && !cascade.find(c));
+    RouteTable moved = std::move(copied);
+    assert(moved.find(c)->next_hop == b && moved.list().size() == 1);
+    assert(!moved.remove(d) && moved.remove(c) && moved.size() == 0);
+
+    // 乱序学习触发哈希扩容，快照、通告、回填和过期报告仍按目的升序排列。
+    RouteTable many;
+    std::vector<NodeId> ordered;
+    for (unsigned i = 0; i < 64; ++i) {
+        auto id = make_id(32 + (i * 37) % 64);
+        many.learn(id, b, 4);
+        many.learn(id, a, 4);
+        ordered.push_back(make_id(32 + i));
+    }
+    auto snapshot = many.list();
+    auto ads = route_build_advertisement(c, a, {}, many, {});
+    assert(snapshot.size() == ordered.size() && ads.size() == ordered.size());
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        assert(snapshot[i].dest == ordered[i] && snapshot[i].next_hop == a);
+        assert(ads[i].dest == ordered[i] && ads[i].hops == kMaxHops);
+    }
+    gone.clear();
+    changed.clear();
+    assert(many.remove_via(a, &gone, &changed) == ordered.size());
+    assert(gone.empty() && changed == ordered);
+    assert(many.expire(std::chrono::milliseconds(-1), &gone) == ordered.size());
+    assert(gone == ordered && many.size() == 0);
+    for (const auto& id : ordered) assert(!many.find(id));
+}
+
+// 线性扫描有序路由簿，逐位核对独立的最长前缀索引。未命中时输出参数保持原值。
+static void check_lpm(const SubnetRouteTable& t, const SubnetEntry& query) {
+    SubnetKey expected{true, {}, 0};
+    for (const auto& [sk, origins] : t.all()) {
+        assert(!origins.empty());
+        if (sk.is_v6 != query.is_v6 || sk.prefix <= expected.prefix) continue;
+        int bit = 0;
+        while (bit < sk.prefix &&
+               !((sk.net[bit / 8] ^ query.net[bit / 8]) & (0x80 >> (bit % 8)))) ++bit;
+        if (bit == sk.prefix) expected = sk;
+    }
+    SubnetKey got{true, {}, 0};
+    uint32_t be;
+    std::memcpy(&be, query.net.data(), sizeof(be));
+    bool found = query.is_v6 ? t.match_v6(query.net, got) : t.match_v4(ntohl(be), got);
+    assert(found == (expected.prefix != 0) && got == expected);
+}
+
+static void test_subnet_index() {
+    const auto self = make_id(1), adv = make_id(2), origin = make_id(3);
+    SubnetRouteTable t;
+    auto specific = make_subnet(origin, 0x0a0000ff, 32, kMaxHops);
+    assert(t.apply(self, adv, make_subnet(origin, 0x0a000000, 8, 1)).changed);
+    assert(!t.apply(self, adv, specific).changed);  // 未学习即撤回
+    specific.hops = kMaxHops - 1;                    // 传播后超限
+    assert(!t.apply(self, adv, specific).changed && t.size() == 1);
+    check_lpm(t, specific);
+    assert(!t.apply(self, adv, make_subnet6(origin, 0xfd, 129, 1)).changed);
+
+    // 同一长度下的不同网段、非整字节前缀、两种地址族同键以及单主机前缀。
+    std::mt19937 rng(123);
+    const int lengths[] = {1, 7, 8, 9, 24, 24, 31, 32, 63, 64, 64, 65, 127, 128};
+    std::vector<SubnetEntry> samples;
+    for (int i = 0; i < 512; ++i) {
+        SubnetEntry e;
+        e.origin = make_id(10 + rng() % 4);
+        e.is_v6 = i % 2;
+        e.prefix = lengths[rng() % (e.is_v6 ? 14 : 8)];
+        for (auto& byte : e.net) byte = static_cast<uint8_t>(rng());
+        if (i < 2) {
+            e.net.fill(0);
+            e.prefix = 32;
+        }
+        auto via = make_id(20 + rng() % 4);
+        assert(t.apply(self, via, e).changed);
+        check_lpm(t, e);
+        if (i % 5 == 2) {
+            e.hops = kMaxHops;
+            assert(t.apply(self, via, e).changed);
+            check_lpm(t, e);
+        }
+        samples.push_back(e);
+    }
+    auto check_all = [&] {
+        for (auto probe : samples) {
+            check_lpm(t, probe);
+            probe.net[probe.is_v6 ? 15 : 3] ^= 1;
+            check_lpm(t, probe);
+        }
+    };
+    check_all();
+    assert(t.remove_via(make_id(20)) > 0);
+    check_all();
+    assert(t.remove_origin(make_id(10)) > 0);
+    check_all();
+    assert(t.expire(std::chrono::milliseconds(-1)) > 0 && t.size() == 0);
+    check_all();
 }
 
 static void test_route_update_sign() {
@@ -473,6 +627,8 @@ int main() {
     test_route_learn();
     test_route_backup_backfill();
     test_route_remove_and_expire();
+    test_route_cache();
+    test_subnet_index();
     test_route_update_sign();
     test_poison_reverse_advertisement();
     test_unreachable_withdrawal();

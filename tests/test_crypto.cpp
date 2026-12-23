@@ -1,5 +1,6 @@
 // M2 crypto 单元测试：身份密钥、握手导出相同会话密钥、AEAD 往返、篡改拒绝、防重放窗口。
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -165,6 +166,78 @@ static void test_data_aead() {
     // 截断必须失败
     assert(!parse_data_payload(payload.data(), kDataPrefixLen + kAeadTagLen - 1, b_rx, si,
                                hdr.data(), hdr.size(), counter, plain));
+}
+
+static void test_data_buffers() {
+    SessionKey key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = static_cast<uint8_t>(i);
+    constexpr uint32_t si = 0x12345678;
+    constexpr uint64_t seq = 0x1122334455667788ULL;
+    Header h{kMsgData};
+    h.dst[0] = 0x11;
+    h.src[15] = 0x22;
+    h.ttl = 7;
+
+    // 固定旧版输出，防止收发两端同步改错却仍能往返。
+    const uint8_t msg[] = {0, 1, 128, 255};
+    const uint8_t expected[] = {
+        0x12, 0x34, 0x56, 0x78, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x29, 0x15, 0xd9, 0xb1, 0x6f, 0x24, 0xf1, 0x67, 0x3a, 0x6f,
+        0x41, 0x6b, 0x19, 0xb4, 0xc5, 0x2d, 0x06, 0xea, 0x4d, 0xe6};
+    std::array<uint8_t, kDataOverhead + sizeof(msg)> wire;
+    assert(build_data_packet(h, key, si, seq, msg, wire) == wire.size());
+    assert(std::ranges::equal(std::span(wire).first(kHeaderLen), encode_header(h)));
+    assert(std::ranges::equal(std::span(wire).subspan(kHeaderLen), expected));
+
+    uint64_t counter = 0;
+    std::span<const uint8_t> plain;
+    auto aad = encode_header(h);
+    aad[kHeaderTtlOffset] = 0;
+    for (size_t n : {0, 1, 64, 1200, 2048}) {
+        std::vector<uint8_t> input(n, 0xab);
+        std::vector<uint8_t> storage(kDataOverhead + n + 2, 0x5a);
+        auto packet = std::span(storage).subspan(1, kDataOverhead + n);
+        auto body = packet.subspan(kDataBodyOffset, n);
+        std::ranges::copy(input, body.begin());
+        auto too_short = packet.first(packet.size() - 1);
+        assert(build_data_packet(h, key, si, n, body, too_short) == 0);
+        assert(std::ranges::equal(input, body));
+        assert(build_data_packet(h, key, si, n, body, packet) == packet.size());
+        assert(storage.front() == 0x5a && storage.back() == 0x5a);
+
+        // 新发送接口 -> 旧接收接口。
+        auto payload = packet.subspan(kHeaderLen);
+        std::vector<uint8_t> decoded;
+        assert(parse_data_payload(payload.data(), payload.size(), key, si, aad.data(),
+                                  aad.size(), counter, decoded));
+        assert(counter == n && decoded == input);
+
+        // 旧发送接口 -> 新接收接口；中继递减 TTL 后仍可原地解密。
+        auto legacy = build_data_payload(key, si, n, aad.data(), aad.size(), input.data(), n);
+        assert(std::ranges::equal(payload, legacy));
+        packet[kHeaderTtlOffset]--;
+        assert(decrypt_data_in_place(packet.first(kHeaderLen), legacy, key, si, counter, plain));
+        assert(plain.data() == legacy.data() + kDataPrefixLen);
+        assert(counter == n && std::ranges::equal(plain, input));
+    }
+
+    // 认证失败或长度不合法时，调用方看不到明文，counter 也不能用于推进防重放窗口。
+    auto reject = [&](std::span<uint8_t> packet, size_t header_len = kHeaderLen) {
+        plain = msg;
+        counter = 99;
+        assert(!decrypt_data_in_place(packet.first(header_len), packet.subspan(kHeaderLen),
+                                      key, si, counter, plain));
+        assert(plain.empty() && counter == 99);
+    };
+    reject(wire, kHeaderLen - 1);
+    reject(std::span(wire).first(kDataOverhead - 1));
+    reject(std::span(wire).first(wire.size() - 1));
+    for (size_t pos : {size_t{0}, size_t{1}, kHeaderLen, kHeaderLen + kSessionIndexLen,
+                       kDataBodyOffset, wire.size() - 1}) {
+        auto bad = wire;
+        bad[pos] ^= 1;
+        reject(bad);
+    }
 }
 
 static void test_replay_window() {
@@ -502,6 +575,7 @@ int main() {
     test_identity_persist();
     test_handshake_and_keys();
     test_data_aead();
+    test_data_buffers();
     test_replay_window();
     test_replay_window_edge();
     test_rekey();

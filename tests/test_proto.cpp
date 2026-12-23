@@ -44,6 +44,11 @@ static void test_header_roundtrip() {
     std::vector<uint8_t> payload = {1, 2, 3, 4, 5};
     auto pkt = encode_packet(h, payload);
     assert(pkt.size() == kHeaderLen + payload.size());
+    auto header = encode_header(h);
+    assert(header[0] == kMsgData && header[33] == 7);
+    assert(std::memcmp(header.data() + 1, h.dst.data(), 16) == 0);
+    assert(std::memcmp(header.data() + 17, h.src.data(), 16) == 0);
+    assert(std::memcmp(header.data(), pkt.data(), header.size()) == 0);
 
     Header h2;
     assert(decode_header(pkt.data(), pkt.size(), h2));

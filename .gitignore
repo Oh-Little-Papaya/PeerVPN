@@ -2,3 +2,5 @@ build/
 docker/rootfs/
 third_party/libsodium/
 build-fuzz/
+peervpn.conf
+peervpn.conf.??????

@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <string_view>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -194,6 +196,8 @@ std::vector<uint8_t> hs_signed_body(const X25519Pk& eph_pk, const Ed25519Pk& ed_
                                     const NodeId& initiator_id, const NodeId& responder_id,
                                     const uint8_t* extra, size_t extra_len) {
     std::vector<uint8_t> m;
+    m.reserve(eph_pk.size() + ed_pk.size() + nonce.size() + extra_len +
+              initiator_id.size() + responder_id.size());
     m.insert(m.end(), eph_pk.begin(), eph_pk.end());
     m.insert(m.end(), ed_pk.begin(), ed_pk.end());
     m.insert(m.end(), nonce.begin(), nonce.end());
@@ -529,7 +533,9 @@ bool control_split(const uint8_t* payload, size_t len, uint32_t& ts, Ed25519Sig&
 std::vector<uint8_t> control_signed_body(uint8_t msg_type, const NodeId& dst, const NodeId& src,
                                          uint32_t ts, const uint8_t* body, size_t body_len) {
     std::vector<uint8_t> m;
-    m.reserve(1 + 16 + 16 + 4 + body_len);
+    constexpr size_t kPrefixLen = 1 + 16 + 16 + 4;
+    if (body_len > m.max_size() - kPrefixLen) throw std::length_error("control packet too large");
+    m.reserve(kPrefixLen + body_len);
     m.push_back(msg_type);
     m.insert(m.end(), dst.begin(), dst.end());
     m.insert(m.end(), src.begin(), src.end());
@@ -555,27 +561,33 @@ const char* ctrl_auth_str(CtrlAuth r) {
 
 // ---------- 控制消息签名查重缓存（改进 22）----------
 
+SeenSigCache::SeenSigCache(size_t cap)
+    : cap_(std::max(size_t{1}, cap)), slots_(new Slot[cap_]), buckets_(cap_, cap_) {}
+
+size_t SeenSigCache::bucket(const Ed25519Sig& sig) const {
+    std::string_view bytes(reinterpret_cast<const char*>(sig.data()), sig.size());
+    return std::hash<std::string_view>{}(bytes) % cap_;
+}
+
+void SeenSigCache::evict() {
+    auto& oldest = slots_[head_];
+    auto* link = &buckets_[bucket(oldest.sig)];
+    while (*link != head_) link = &slots_[*link].next;
+    *link = oldest.next;
+    head_ = (head_ + 1) % cap_;
+    --size_;
+}
+
 bool SeenSigCache::seen_or_insert(const Ed25519Sig& sig, uint32_t now) {
-    // 从队首清过期条目（插入时间单调不减，队首最旧）；map 中时间被覆盖过的陈旧
-    // 队列项（同签名过期后重新记录）只弹队列、不动 map
-    while (!order_.empty()) {
-        auto& [ts, s] = order_.front();
-        if (now < ts + kSeenSigTtl) break;
-        auto it = seen_.find(s);
-        if (it != seen_.end() && it->second == ts) seen_.erase(it);
-        order_.pop_front();
-    }
-    auto it = seen_.find(sig);
-    if (it != seen_.end()) return true;  // 窗口内重放
-    // 容量淘汰：过期条目已在上面清过，仍满则淘汰最旧
-    while (seen_.size() >= cap_ && !order_.empty()) {
-        auto& [ts, s] = order_.front();
-        auto e = seen_.find(s);
-        if (e != seen_.end() && e->second == ts) seen_.erase(e);
-        order_.pop_front();
-    }
-    seen_[sig] = now;
-    order_.emplace_back(now, sig);
+    while (size_ && uint64_t(now) >= uint64_t(slots_[head_].time) + kSeenSigTtl) evict();
+    auto& first = buckets_[bucket(sig)];
+    for (size_t i = first; i != cap_; i = slots_[i].next)
+        if (slots_[i].sig == sig) return true;
+    // 先查重再淘汰，满池时重放不能挤掉最老的有效条目。
+    if (size_ == cap_) evict();
+    size_t slot = (head_ + size_++) % cap_;
+    slots_[slot] = {sig, now, first};
+    first = slot;
     return false;
 }
 
@@ -725,52 +737,105 @@ bool verify_echo_payload(const uint8_t* payload, size_t len, const SessionKey& k
 
 // ---------- DATA 加解密 ----------
 
-std::vector<uint8_t> build_data_payload(const SessionKey& tx_key, uint32_t session_index,
-                                        uint64_t counter, const uint8_t* aad, size_t aad_len,
-                                        const uint8_t* plain, size_t plain_len) {
+namespace {
+static_assert(kAeadTagLen == crypto_aead_chacha20poly1305_IETF_ABYTES);
+constexpr size_t kPayloadOverhead = kDataPrefixLen + kAeadTagLen;
+
+bool encrypt_payload(const SessionKey& key, uint32_t session_index, uint64_t counter,
+                     std::span<const uint8_t> aad, std::span<const uint8_t> plain, uint8_t* out) {
     ensure_sodium();
-    std::vector<uint8_t> out;
-    out.reserve(kDataPrefixLen + plain_len + kAeadTagLen);
-    put_be32(out, session_index);
-    put_be64(out, counter);
+    uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES];
+    aead_nonce(counter, nonce);
+    const uint32_t si = htonl(session_index);
+    std::memcpy(out, &si, kSessionIndexLen);
+    std::memcpy(out + kSessionIndexLen, nonce + 4, kDataCounterLen);
+
+    unsigned long long clen = 0;
+    return crypto_aead_chacha20poly1305_ietf_encrypt(
+               out + kDataPrefixLen, &clen, plain.data(), plain.size(), aad.data(), aad.size(),
+               nullptr, nonce, key.data()) == 0 && clen == plain.size() + kAeadTagLen;
+}
+
+bool valid_data_payload(std::span<const uint8_t> payload, uint32_t expect_session_index) {
+    if (payload.size() < kPayloadOverhead) return false;
+    uint32_t si;
+    std::memcpy(&si, payload.data(), kSessionIndexLen);
+    return ntohl(si) == expect_session_index;
+}
+
+// 仅在 valid_data_payload 校验过长度和会话后调用。
+bool decrypt_payload(std::span<const uint8_t> payload, const SessionKey& key,
+                     std::span<const uint8_t> aad, uint64_t& counter_out, uint8_t* out) {
+    ensure_sodium();
+    uint64_t counter = 0;
+    for (size_t i = 0; i < kDataCounterLen; i++)
+        counter = (counter << 8) | payload[kSessionIndexLen + i];
 
     uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES];
     aead_nonce(counter, nonce);
-    size_t ct_off = out.size();
-    out.resize(ct_off + plain_len + crypto_aead_chacha20poly1305_IETF_ABYTES);
-    unsigned long long clen = 0;
-    crypto_aead_chacha20poly1305_ietf_encrypt(out.data() + ct_off, &clen, plain, plain_len, aad,
-                                              aad_len, nullptr, nonce, tx_key.data());
-    out.resize(ct_off + clen);
+    auto ct = payload.subspan(kDataPrefixLen);
+    unsigned long long plen = 0;
+    if (crypto_aead_chacha20poly1305_ietf_decrypt(out, &plen, nullptr, ct.data(), ct.size(),
+                                                  aad.data(), aad.size(), nonce, key.data()) != 0 ||
+        plen != ct.size() - kAeadTagLen)
+        return false;
+    counter_out = counter;
+    return true;
+}
+} // namespace
+
+size_t build_data_packet(const Header& h, const SessionKey& tx_key, uint32_t session_index,
+                         uint64_t counter, std::span<const uint8_t> plain, std::span<uint8_t> packet) {
+    if (h.type != kMsgData || packet.size() < kDataOverhead ||
+        plain.size() > packet.size() - kDataOverhead ||
+        plain.size() > crypto_aead_chacha20poly1305_IETF_MESSAGEBYTES_MAX)
+        return 0;
+    auto aad = encode_header(h);
+    std::memcpy(packet.data(), aad.data(), aad.size());
+    aad[kHeaderTtlOffset] = 0;
+    if (!encrypt_payload(tx_key, session_index, counter, aad, plain, packet.data() + kHeaderLen))
+        return 0;
+    return kDataOverhead + plain.size();
+}
+
+bool decrypt_data_in_place(std::span<const uint8_t> raw_header, std::span<uint8_t> payload,
+                           const SessionKey& rx_key, uint32_t expect_session_index,
+                           uint64_t& counter_out, std::span<const uint8_t>& plain_out) {
+    plain_out = {};
+    if (raw_header.size() != kHeaderLen || raw_header[0] != kMsgData ||
+        !valid_data_payload(payload, expect_session_index))
+        return false;
+    std::array<uint8_t, kHeaderLen> aad;
+    std::memcpy(aad.data(), raw_header.data(), aad.size());
+    aad[kHeaderTtlOffset] = 0;
+    auto plain = payload.subspan(kDataPrefixLen, payload.size() - kPayloadOverhead);
+    if (!decrypt_payload(payload, rx_key, aad, counter_out, plain.data())) return false;
+    plain_out = plain;
+    return true;
+}
+
+std::vector<uint8_t> build_data_payload(const SessionKey& tx_key, uint32_t session_index,
+                                        uint64_t counter, const uint8_t* aad, size_t aad_len,
+                                        const uint8_t* plain, size_t plain_len) {
+    if (plain_len > crypto_aead_chacha20poly1305_IETF_MESSAGEBYTES_MAX ||
+        plain_len > SIZE_MAX - kPayloadOverhead)
+        return {};
+    std::vector<uint8_t> out(kPayloadOverhead + plain_len);
+    if (!encrypt_payload(tx_key, session_index, counter, {aad, aad_len}, {plain, plain_len},
+                         out.data()))
+        return {};
     return out;
 }
 
 bool parse_data_payload(const uint8_t* payload, size_t len, const SessionKey& rx_key,
                         uint32_t expect_session_index, const uint8_t* aad, size_t aad_len,
                         uint64_t& counter_out, std::vector<uint8_t>& plain_out) {
-    ensure_sodium();
-    if (len < kDataPrefixLen + kAeadTagLen) return false;
-    uint32_t si = (static_cast<uint32_t>(payload[0]) << 24) |
-                  (static_cast<uint32_t>(payload[1]) << 16) |
-                  (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
-    if (si != expect_session_index) return false;
-    uint64_t counter = 0;
-    for (size_t i = 0; i < 8; i++)
-        counter = (counter << 8) | payload[kSessionIndexLen + i];
-
-    uint8_t nonce[crypto_aead_chacha20poly1305_IETF_NPUBBYTES];
-    aead_nonce(counter, nonce);
-    const uint8_t* ct = payload + kDataPrefixLen;
-    size_t ct_len = len - kDataPrefixLen;
-    plain_out.resize(ct_len - kAeadTagLen);
-    unsigned long long plen = 0;
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(plain_out.data(), &plen, nullptr, ct, ct_len,
-                                                  aad, aad_len, nonce, rx_key.data()) != 0) {
+    if (!valid_data_payload({payload, len}, expect_session_index)) return false;
+    plain_out.resize(len - kPayloadOverhead);
+    if (!decrypt_payload({payload, len}, rx_key, {aad, aad_len}, counter_out, plain_out.data())) {
         plain_out.clear();
         return false;
     }
-    plain_out.resize(plen);
-    counter_out = counter;
     return true;
 }
 

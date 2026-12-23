@@ -9,9 +9,11 @@
 #include <map>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <unordered_map>
 #include <vector>
 
 #include "crypto.h"
+#include "node_hash.h"
 #include "proto.h"
 
 namespace pvpn {
@@ -91,7 +93,14 @@ struct Peer {
 
 class PeerTable {
 public:
-    void upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr, const Ed25519Pk& pk);
+    PeerTable() = default;
+    PeerTable(const PeerTable&) = delete;
+    PeerTable& operator=(const PeerTable&) = delete;
+    Peer& upsert(const NodeId& id, uint32_t vip, const sockaddr_storage& addr, const Ed25519Pk& pk);
+    // 索引字段统一由表更新，漫游和候选地址刷新走相同的索引维护逻辑。
+    void update_vip(Peer& peer, uint32_t vip);
+    void update_addr(Peer& peer, const sockaddr_storage& addr);
+    void update_candidates(Peer& peer, std::vector<sockaddr_storage> candidates);
     Peer* find_by_id(const NodeId& id);
     const Peer* find_by_id(const NodeId& id) const;
     Peer* find_by_vip(uint32_t vip);
@@ -108,11 +117,28 @@ public:
     }
     // 删除 last_seen 早于 timeout 的 peer，返回删除数量
     size_t expire(std::chrono::seconds timeout);
-    std::vector<Peer> list() const;
+    const auto& entries() const { return peers_; }
     size_t size() const { return peers_.size(); }
 
 private:
+    struct Endpoint {
+        explicit Endpoint(const sockaddr_storage& addr);
+        NodeId ip;
+        uint16_t port;
+        sa_family_t family;
+        bool operator==(const Endpoint&) const = default;
+    };
+    struct EndpointHash {
+        size_t operator()(const Endpoint& key) const noexcept {
+            return NodeHash{}(key.ip) ^ (size_t(key.port) << 1) ^ key.family;
+        }
+    };
+    void index_candidates(Peer& peer, bool add);
+    // 主表保持节点地址稳定、遍历顺序确定。辅助索引只引用节点，不复制会话。
     std::map<NodeId, Peer> peers_;
+    std::unordered_map<NodeId, Peer*, NodeHash> by_id_;
+    std::unordered_multimap<uint32_t, Peer*> by_vip_;
+    std::unordered_multimap<Endpoint, Peer*, EndpointHash> by_addr_;
 };
 
 // 改进 4：中继源端认证——src 必须已注册，且其注册 UDP 地址 == 包来源地址

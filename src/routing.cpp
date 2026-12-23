@@ -1,79 +1,92 @@
 #include "routing.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
+#include <iterator>
 
 namespace pvpn {
 
-const Route* RouteTable::best_of(const std::map<NodeId, Route>& paths) {
-    const Route* best = nullptr;
-    for (const auto& [nh, r] : paths) {
-        (void)nh;
-        if (best == nullptr || r.hops < best->hops) best = &r;
-    }
-    return best;
+Route RouteTable::select_best(const NodeId& dest, const Paths& paths) {
+    // paths 按下一跳升序，min_element 保留同跳数中第一个。
+    auto it = std::min_element(paths.begin(), paths.end(), [](const auto& a, const auto& b) {
+        return a.second.hops < b.second.hops;
+    });
+    return {dest, it->first, it->second.hops, it->second.updated};
 }
 
 bool RouteTable::learn(const NodeId& dest, const NodeId& next_hop, uint8_t hops) {
-    if (hops >= kMaxHops) return false;  // >= 上限即不可达，不学（改进 8 收紧，原为 >）
+    if (hops >= kMaxHops) return false;
     auto now = std::chrono::steady_clock::now();
     auto& paths = routes_[dest];
-    // 记录更新前的最优，更新后对比判断"最优路由是否变化"（触发式通告依据）
-    const Route* old_best = best_of(paths);
-    Route before{};
-    bool had_best = old_best != nullptr;
-    if (had_best) before = *old_best;
-    // 改进 11：各下一跳的记录分别保存、权威更新（同一下一跳跳数变差也接受）；
-    // 更差的其他下一跳不再拒绝，作为备用路径保留（最优消失时回填）
-    paths[next_hop] = Route{dest, next_hop, hops, now};
-    const Route* nb = best_of(paths);
-    return !had_best || nb->next_hop != before.next_hop || nb->hops != before.hops;
+    paths[next_hop] = {hops, now};
+    auto [it, inserted] = best_.try_emplace(dest);
+    auto& best = it->second;
+    if (inserted || hops < best.hops || (hops == best.hops && next_hop < best.next_hop)) {
+        best = {dest, next_hop, hops, now};
+        return true;
+    }
+    if (next_hop != best.next_hop) return false;
+    if (hops == best.hops) {
+        best.updated = now;  // 同一路径刷新，不触发通告
+        return false;
+    }
+    best = select_best(dest, paths);  // 当前最优跳数变差，可能由备用路径接替
+    return true;
 }
 
 const Route* RouteTable::find(const NodeId& dest) const {
-    auto it = routes_.find(dest);
-    if (it == routes_.end()) return nullptr;
-    return best_of(it->second);
+    auto it = best_.find(dest);
+    return it == best_.end() ? nullptr : &it->second;
 }
 
 bool RouteTable::remove(const NodeId& dest) {
-    return routes_.erase(dest) > 0;
+    if (!routes_.erase(dest)) return false;
+    best_.erase(dest);
+    return true;
 }
 
 bool RouteTable::remove_path(const NodeId& dest, const NodeId& next_hop, bool& dest_gone) {
     dest_gone = false;
     auto it = routes_.find(dest);
     if (it == routes_.end()) return false;
-    const Route* old_best = best_of(it->second);
-    bool was_best = old_best != nullptr && old_best->next_hop == next_hop;
-    if (it->second.erase(next_hop) == 0) return false;
-    if (it->second.empty()) {
+    auto& paths = it->second;
+    if (!paths.erase(next_hop)) return false;
+    auto best = best_.find(dest);
+    if (best->second.next_hop != next_hop) return false;
+    if (paths.empty()) {
+        best_.erase(best);
         routes_.erase(it);
         dest_gone = true;
-        return true;
+    } else {
+        best->second = select_best(dest, paths);
     }
-    return was_best;  // 最优被删 => 次优回填（改进 11），最优路由变化
+    return true;
 }
 
 size_t RouteTable::remove_via(const NodeId& next_hop, std::vector<NodeId>* fully_removed,
                               std::vector<NodeId>* changed) {
     size_t n = 0;
+    const auto hop = next_hop;  // 调用方可能传入 find() 返回的记录中的 next_hop
     for (auto it = routes_.begin(); it != routes_.end();) {
         auto& paths = it->second;
-        const Route* old_best = best_of(paths);
-        bool was_best = old_best != nullptr && old_best->next_hop == next_hop;
-        if (paths.erase(next_hop) == 0) {
+        if (!paths.erase(hop)) {
             ++it;
             continue;
         }
         n++;
         if (paths.empty()) {
-            if (fully_removed != nullptr) fully_removed->push_back(it->first);
+            if (fully_removed) fully_removed->push_back(it->first);
+            best_.erase(it->first);
             it = routes_.erase(it);
-        } else {
-            if (was_best && changed != nullptr) changed->push_back(it->first);
-            ++it;
+            continue;
         }
+        auto& best = best_.at(it->first);
+        if (best.next_hop == hop) {
+            best = select_best(it->first, paths);
+            if (changed) changed->push_back(it->first);
+        }
+        ++it;
     }
     return n;
 }
@@ -84,11 +97,6 @@ size_t RouteTable::expire(std::chrono::milliseconds timeout, std::vector<NodeId>
     size_t n = 0;
     for (auto it = routes_.begin(); it != routes_.end();) {
         auto& paths = it->second;
-        const Route* old_best = best_of(paths);
-        Route before{};
-        bool had_best = old_best != nullptr;
-        if (had_best) before = *old_best;
-        // 各路径记录按自身刷新时间分别过期（改进 11）
         for (auto pit = paths.begin(); pit != paths.end();) {
             if (now - pit->second.updated > timeout) {
                 pit = paths.erase(pit);
@@ -98,15 +106,17 @@ size_t RouteTable::expire(std::chrono::milliseconds timeout, std::vector<NodeId>
             }
         }
         if (paths.empty()) {
-            if (removed != nullptr) removed->push_back(it->first);
+            if (removed) removed->push_back(it->first);
+            best_.erase(it->first);
             it = routes_.erase(it);
-        } else {
-            const Route* nb = best_of(paths);
-            if (changed != nullptr &&
-                (!had_best || nb->next_hop != before.next_hop || nb->hops != before.hops))
-                changed->push_back(it->first);
-            ++it;
+            continue;
         }
+        auto& best = best_.at(it->first);
+        if (now - best.updated > timeout) {
+            best = select_best(it->first, paths);
+            if (changed) changed->push_back(it->first);
+        }
+        ++it;
     }
     return n;
 }
@@ -114,23 +124,16 @@ size_t RouteTable::expire(std::chrono::milliseconds timeout, std::vector<NodeId>
 std::vector<Route> RouteTable::list() const {
     std::vector<Route> out;
     out.reserve(routes_.size());
-    for (const auto& [dest, paths] : routes_) {
-        (void)dest;
-        const Route* best = best_of(paths);
-        if (best != nullptr) out.push_back(*best);
-    }
+    for_each_best([&](const Route& r) { out.push_back(r); });
     return out;
 }
 
 std::vector<Route> RouteTable::list_all() const {
     std::vector<Route> out;
-    for (const auto& [dest, paths] : routes_) {
-        (void)dest;
-        for (const auto& [nh, r] : paths) {
-            (void)nh;
-            out.push_back(r);
-        }
-    }
+    out.reserve(routes_.size());
+    for (const auto& [dest, paths] : routes_)
+        for (const auto& [hop, path] : paths)
+            out.push_back({dest, hop, path.hops, path.updated});
     return out;
 }
 
@@ -166,6 +169,7 @@ std::vector<RouteEntry> route_build_advertisement(const NodeId& self, const Node
                                                   const RouteTable& routes,
                                                   const std::set<NodeId>& poisoned) {
     std::vector<RouteEntry> entries;
+    entries.reserve(one_hop.size() + routes.size() + poisoned.size());
     // 一跳可达的 peer 记 1 跳（X 自身与本节点省略）
     for (const auto& id : one_hop) {
         if (id == x || id == self) continue;
@@ -173,13 +177,13 @@ std::vector<RouteEntry> route_build_advertisement(const NodeId& self, const Node
     }
     // 学到的多跳路由（最优条目）；毒化逆转：下一跳为 X 的以 kMaxHops（不可达）回告，
     // X 便永远不会把经本节点的路径当作去往这些目的的可行路由（防计数到无穷大）
-    for (const auto& r : routes.list()) {
-        if (r.dest == x || r.dest == self) continue;
+    routes.for_each_best([&](const Route& r) {
+        if (r.dest == x || r.dest == self) return;
         if (r.next_hop == x)
             entries.push_back({r.dest, kMaxHops});
         else
             entries.push_back({r.dest, r.hops});
-    }
+    });
     // 触发更新：失效目的在持有窗口内向所有 peer 发不可达通告（不等 60s 过期自然消失）
     for (const auto& d : poisoned) {
         if (d == x || d == self) continue;
@@ -280,29 +284,37 @@ bool subnet_key_of(const SubnetEntry& e, SubnetKey& out) {
     return true;
 }
 
+// 只有一个网段的最后一条记录消失时才删除索引，长度为空则不再参与匹配。
+SubnetRouteTable::Routes::iterator SubnetRouteTable::erase_if_empty(Routes::iterator it) {
+    if (!it->second.empty()) return std::next(it);
+    const auto& sk = it->first;
+    auto& groups = sk.is_v6 ? v6_ : v4_;
+    auto group = groups.find(sk.prefix);
+    group->second.erase(sk.net);
+    if (group->second.empty()) groups.erase(group);
+    return routes_.erase(it);
+}
+
 SubnetApply SubnetRouteTable::apply(const NodeId& self, const NodeId& adv, const SubnetEntry& e) {
-    SubnetApply res;
-    if (e.origin == self) return res;  // 自己宣告的网段不学
     SubnetKey sk;
-    if (!subnet_key_of(e, sk)) return res;
-    auto& origins = routes_[sk];
+    if (e.origin == self || !subnet_key_of(e, sk)) return {};
     if (e.hops >= kMaxHops) {
-        // 撤回（不可达宣告）：只删经通告者 adv 学到的记录（改进 11 语义，防误伤其他路径）
+        // 撤回只作用于该通告者。未知网段不得生成占位条目，避免遮挡实际可达的短前缀。
+        auto sit = routes_.find(sk);
+        if (sit == routes_.end()) return {};
+        auto& origins = sit->second;
         auto it = origins.find(e.origin);
-        if (it == origins.end()) return res;
-        if (!it->second.remove_via(adv)) return res;
-        res.changed = true;
-        if (it->second.empty()) {
-            origins.erase(it);
-            res.origin_gone = true;
-            if (origins.empty()) routes_.erase(sk);
-        }
-        return res;
+        if (it == origins.end() || !it->second.remove_via(adv)) return {};
+        if (!it->second.empty()) return {true, false};
+        origins.erase(it);
+        erase_if_empty(sit);
+        return {true, true};
     }
-    if (e.hops + 1 >= kMaxHops) return res;  // 跳数随传播 +1 后超限，不学
-    origins[e.origin].update(adv, e.hops + 1);
-    res.changed = true;
-    return res;
+    if (e.hops + 1 >= kMaxHops) return {};
+    auto [it, inserted] = routes_.try_emplace(sk);
+    if (inserted) (sk.is_v6 ? v6_ : v4_)[sk.prefix].insert(sk.net);
+    it->second[e.origin].update(adv, e.hops + 1);
+    return {true, false};
 }
 
 size_t SubnetRouteTable::expire(std::chrono::milliseconds timeout,
@@ -320,10 +332,7 @@ size_t SubnetRouteTable::expire(std::chrono::milliseconds timeout,
                 ++oit;
             }
         }
-        if (origins.empty())
-            sit = routes_.erase(sit);
-        else
-            ++sit;
+        sit = erase_if_empty(sit);
     }
     return n;
 }
@@ -344,10 +353,7 @@ size_t SubnetRouteTable::remove_via(const NodeId& adv,
             }
             ++oit;
         }
-        if (origins.empty())
-            sit = routes_.erase(sit);
-        else
-            ++sit;
+        sit = erase_if_empty(sit);
     }
     return n;
 }
@@ -361,10 +367,7 @@ size_t SubnetRouteTable::remove_origin(const NodeId& origin, std::vector<SubnetK
             n++;
             if (affected != nullptr) affected->push_back(sit->first);
         }
-        if (origins.empty())
-            sit = routes_.erase(sit);
-        else
-            ++sit;
+        sit = erase_if_empty(sit);
     }
     return n;
 }
@@ -403,34 +406,27 @@ NodeId SubnetRouteTable::best_origin(const SubnetKey& s,
 }
 
 bool SubnetRouteTable::match_v4(uint32_t ip_host_order, SubnetKey& out) const {
-    bool found = false;
-    for (const auto& [sk, origins] : routes_) {
-        (void)origins;
-        if (sk.is_v6) continue;
-        uint32_t be;
-        std::memcpy(&be, sk.net.data(), 4);
-        uint32_t net = ntohl(be);
-        if ((ip_host_order & (~0u << (32 - sk.prefix))) != net) continue;
-        if (!found || sk.prefix > out.prefix) {  // 最长前缀匹配
-            out = sk;
-            found = true;
+    std::array<uint8_t, 16> net{};
+    for (const auto& [prefix, networks] : v4_) {
+        const auto be = htonl(ip_host_order & (~0u << (32 - prefix)));
+        std::memcpy(net.data(), &be, sizeof(be));
+        if (networks.contains(net)) {
+            out = {false, net, prefix};
+            return true;
         }
     }
-    return found;
+    return false;
 }
 
 bool SubnetRouteTable::match_v6(const std::array<uint8_t, 16>& ip, SubnetKey& out) const {
-    bool found = false;
-    for (const auto& [sk, origins] : routes_) {
-        (void)origins;
-        if (!sk.is_v6) continue;
-        if (!ip6_in_pool(ip, sk.net, sk.prefix)) continue;
-        if (!found || sk.prefix > out.prefix) {  // 最长前缀匹配
-            out = sk;
-            found = true;
+    for (const auto& [prefix, networks] : v6_) {
+        const auto net = ip6_mask_prefix(ip, prefix);
+        if (networks.contains(net)) {
+            out = {true, net, prefix};
+            return true;
         }
     }
-    return found;
+    return false;
 }
 
 } // namespace pvpn

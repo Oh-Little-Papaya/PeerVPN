@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <poll.h>
 #include <cstring>
 #include <unistd.h>
 
@@ -18,19 +20,27 @@ constexpr size_t kChunk = kUdpBatchMax;  // 每轮收发与批量上限一致的
 constexpr size_t kPayload = 1200;        // 模拟常见 MTU 尺寸的 DATA 包
 
 // 接收侧榨干直到收满 want 个包（old_style=true 用逐包 udp_recv，否则批量 UdpBatchBuf）；
-// 返回实际耗时（秒）。loopback 上不会丢包，EAGAIN 时自旋等待。
+// 返回实际耗时（秒）。接收缓冲不足可能丢包，超时后明确失败。
 template <bool old_style>
 double drain(int fd, UdpBatchBuf& batch, size_t want) {
     auto t0 = std::chrono::steady_clock::now();
     uint8_t buf[65536];
     size_t got = 0;
     while (got < want) {
+        const auto before = got;
         if (old_style) {
             sockaddr_storage from{};
             ssize_t n = udp_recv(fd, buf, sizeof(buf), from);
             if (n > 0) got++;
         } else {
             got += batch.recv(fd);
+        }
+        if (got == before) {
+            pollfd event{fd, POLLIN, 0};
+            if (poll(&event, 1, 1000) != 1 || !(event.revents & POLLIN)) {
+                std::fprintf(stderr, "UDP loopback: received %zu/%zu packets\n", got, want);
+                std::exit(EXIT_FAILURE);
+            }
         }
     }
     auto t1 = std::chrono::steady_clock::now();
@@ -41,26 +51,33 @@ double drain(int fd, UdpBatchBuf& batch, size_t want) {
 template <bool old_style>
 std::pair<double, double> run(int tx_fd, int rx_fd, const sockaddr_storage& dst,
                               const std::vector<uint8_t>& pkt) {
-    UdpSendQueue q;
+    UdpSendQueue q(tx_fd);
     UdpBatchBuf batch;
+    if (!old_style) batch.enable_gro(rx_fd);
     double t_send = 0, t_recv = 0;
     for (size_t done = 0; done < kPackets; done += kChunk) {
         auto t0 = std::chrono::steady_clock::now();
         if (old_style) {
-            for (size_t i = 0; i < kChunk; i++) udp_send(tx_fd, pkt.data(), pkt.size(), dst);
+            for (size_t i = 0; i < kChunk; i++) {
+                if (udp_send(tx_fd, pkt.data(), pkt.size(), dst) != ssize_t(pkt.size()))
+                    std::exit(EXIT_FAILURE);
+            }
         } else {
             for (size_t i = 0; i < kChunk; i++) q.push(pkt.data(), pkt.size(), dst);
-            q.flush(tx_fd);
+            if (q.flush() != 0) std::exit(EXIT_FAILURE);
         }
         auto t1 = std::chrono::steady_clock::now();
         t_send += std::chrono::duration<double>(t1 - t0).count();
         t_recv += drain<old_style>(rx_fd, batch, kChunk);
     }
+    if (!old_style)
+        std::printf("GSO packets=%llu GRO packets=%llu\n",
+                    (unsigned long long)q.gso_packets(), (unsigned long long)batch.gro_packets());
     return {t_send, t_recv};
 }
 
 void report(const char* name, double t_send, double t_recv, size_t send_syscalls) {
-    std::printf("%-14s 发送 %.3fs（%.0f pps，send 系统调用 %zu 次）  接收 %.3fs（%.0f pps）\n",
+    std::printf("%-14s 发送 %.3fs（%.0f pps，发送轮次 %zu 次）  接收 %.3fs（%.0f pps）\n",
                 name, t_send, kPackets / t_send, send_syscalls, t_recv, kPackets / t_recv);
 }
 } // namespace
@@ -88,7 +105,7 @@ int main() {
     auto [os, orr] = run<true>(tx_fd, rx_fd, dst, pkt);
     report("逐包 sendto", os, orr, kPackets);
     auto [ns, nr] = run<false>(tx_fd, rx_fd, dst, pkt);
-    report("批量 mmsg", ns, nr, kPackets / kChunk);
+    report("mmsg+卸载", ns, nr, kPackets / kChunk);
 
     std::printf("加速比：发送 %.2fx，接收 %.2fx\n", os / ns, orr / nr);
     close(rx_fd);

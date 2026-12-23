@@ -7,9 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_compile_options(-Wall -Wextra)
 
-# 批次 8 项 13：未指定 CMAKE_BUILD_TYPE 时默认 -O2。数据面热点（edge/proto 的逐包处理）
-# 全在本仓库代码，-O0 下用户态逐包开销被放大数倍（e2e 基准：overlay 吞吐约 2x 差距）。
-# 不直接默认 Release：其附带 -DNDEBUG 会让单测的 assert 全部失效。
+# 未指定编译模式时，默认优化数据路径。
 if(NOT CMAKE_BUILD_TYPE)
     add_compile_options(-O2)
 endif()
@@ -29,126 +27,44 @@ if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIBRARY)
 endif()
 message(STATUS "libsodium: include=${SODIUM_INCLUDE_DIR} lib=${SODIUM_LIBRARY}")
 
-add_executable(peervpn
-    src/main.cpp
-    src/config.cpp
-    src/configfile.cpp
-    src/acl.cpp
-    src/status.cpp
-    src/tun.cpp
-    src/transport.cpp
-    src/proto.cpp
-    src/crypto.cpp
-    src/supernode.cpp
-    src/edge.cpp
-    src/peer.cpp
-    src/routing.cpp
-    src/binding.cpp
+# 各二进制共享同一个核心库，协议、加密和事件循环只编译一次。
+find_package(Threads REQUIRED)
+add_library(peervpn_core STATIC
+    src/acl.cpp src/batch.cpp src/binding.cpp src/config.cpp src/configfile.cpp
+    src/crypto.cpp src/network_rules.cpp src/peer.cpp src/proto.cpp src/routing.cpp
+    src/status.cpp src/supernode.cpp src/transport.cpp src/tun.cpp
+    src/edge.cpp src/edge_data.cpp src/edge_discovery.cpp src/edge_gateway.cpp
+    src/edge_probes.cpp src/edge_punch.cpp src/edge_routing.cpp
+    src/edge_session.cpp src/edge_status.cpp
 )
-target_include_directories(peervpn PRIVATE ${SODIUM_INCLUDE_DIR})
-target_link_libraries(peervpn PRIVATE ${SODIUM_LIBRARY})
+target_include_directories(peervpn_core PUBLIC ${SODIUM_INCLUDE_DIR})
+target_link_libraries(peervpn_core PUBLIC ${SODIUM_LIBRARY} Threads::Threads)
 
-add_executable(test_proto
-    tests/test_proto.cpp
-    src/proto.cpp
-)
+add_executable(peervpn src/main.cpp)
+target_link_libraries(peervpn PRIVATE peervpn_core)
+install(TARGETS peervpn RUNTIME DESTINATION bin)
 
-add_executable(test_crypto
-    tests/test_crypto.cpp
-    src/crypto.cpp
-    src/proto.cpp
-)
-target_include_directories(test_crypto PRIVATE ${SODIUM_INCLUDE_DIR})
-target_link_libraries(test_crypto PRIVATE ${SODIUM_LIBRARY})
+include(CTest)
+if(BUILD_TESTING)
+    foreach(name IN ITEMS acl batch binding config crypto ctrlsec edge ip_packet network_rules peer proto routing transport tunnel)
+        add_executable(test_${name} tests/test_${name}.cpp)
+        target_link_libraries(test_${name} PRIVATE peervpn_core)
+        # Release 构建也要执行测试中的 assert。
+        target_compile_options(test_${name} PRIVATE -UNDEBUG)
+        add_test(NAME ${name} COMMAND test_${name})
+    endforeach()
+    set_tests_properties(tunnel PROPERTIES TIMEOUT 45)
+    foreach(role IN ITEMS init edge supernode status)
+        add_test(NAME help_${role} COMMAND peervpn ${role} --help)
+    endforeach()
+endif()
 
-add_executable(test_routing
-    tests/test_routing.cpp
-    src/routing.cpp
-    src/crypto.cpp
-    src/proto.cpp
-)
-target_include_directories(test_routing PRIVATE ${SODIUM_INCLUDE_DIR})
-target_link_libraries(test_routing PRIVATE ${SODIUM_LIBRARY})
+foreach(name IN ITEMS batch data mmsg tables)
+    add_executable(bench_${name} tests/bench_${name}.cpp)
+    target_link_libraries(bench_${name} PRIVATE peervpn_core)
+endforeach()
 
-add_executable(test_ctrlsec
-    tests/test_ctrlsec.cpp
-    src/crypto.cpp
-    src/proto.cpp
-    src/peer.cpp
-    src/transport.cpp
-)
-target_include_directories(test_ctrlsec PRIVATE ${SODIUM_INCLUDE_DIR})
-target_link_libraries(test_ctrlsec PRIVATE ${SODIUM_LIBRARY})
-
-add_executable(test_peer
-    tests/test_peer.cpp
-    src/peer.cpp
-    src/proto.cpp
-    src/transport.cpp
-)
-target_include_directories(test_peer PRIVATE ${SODIUM_INCLUDE_DIR})
-
-add_executable(test_edge
-    tests/test_edge.cpp
-    src/peer.cpp
-    src/routing.cpp
-    src/proto.cpp
-    src/transport.cpp
-)
-target_include_directories(test_edge PRIVATE ${SODIUM_INCLUDE_DIR})
-
-add_executable(test_binding
-    tests/test_binding.cpp
-    src/binding.cpp
-    src/proto.cpp
-)
-target_include_directories(test_binding PRIVATE ${SODIUM_INCLUDE_DIR})
-
-# 改进 19：配置文件解析器 + --config 集成（log.h 仅头文件，无需额外源文件）
-add_executable(test_config
-    tests/test_config.cpp
-    src/config.cpp
-    src/configfile.cpp
-    src/acl.cpp
-)
-target_include_directories(test_config PRIVATE ${SODIUM_INCLUDE_DIR})
-
-# 改进 24：ACL 规则解析与匹配
-add_executable(test_acl
-    tests/test_acl.cpp
-    src/acl.cpp
-)
-
-enable_testing()
-add_test(NAME proto COMMAND test_proto)
-add_test(NAME crypto COMMAND test_crypto)
-add_test(NAME routing COMMAND test_routing)
-add_test(NAME ctrlsec COMMAND test_ctrlsec)
-add_test(NAME peer COMMAND test_peer)
-add_test(NAME binding COMMAND test_binding)
-add_test(NAME edge COMMAND test_edge)
-add_test(NAME config COMMAND test_config)
-add_test(NAME acl COMMAND test_acl)
-
-# 改进 15 基准：批量收发 vs 逐包收发吞吐对比（不接入 ctest，手动运行）
-add_executable(bench_mmsg
-    tests/bench_mmsg.cpp
-    src/transport.cpp
-)
-
-# 批次 8 项 13 基准：DATA 数据面逐包开销拆解（加解密/分配/拷贝，不接入 ctest，手动运行）
-add_executable(bench_data
-    tests/bench_data.cpp
-    src/crypto.cpp
-    src/proto.cpp
-    src/transport.cpp
-)
-target_include_directories(bench_data PRIVATE ${SODIUM_INCLUDE_DIR})
-target_link_libraries(bench_data PRIVATE ${SODIUM_LIBRARY})
-
-# 批次 7 项 12：fuzz 目标（默认 OFF，不进默认构建——sanitizer 编译选项只作用于这些目标）。
-# 构建：cmake -B build-fuzz -DPVPN_FUZZ=ON && cmake --build build-fuzz
-# 运行：tests/fuzz/run_fuzz.sh [--seconds N]（AFL 风格驱动，见 tests/fuzz/fuzz_common.h）
+# 单独编译受 sanitizer 检查的源文件，避免把运行时依赖引入生产二进制。
 option(PVPN_FUZZ "build fuzz targets (ASan/UBSan + AFL-style drivers)" OFF)
 if(PVPN_FUZZ)
     set(FUZZ_SAN -fsanitize=address,undefined -fno-sanitize-recover=all)

@@ -147,6 +147,8 @@ private:
     size_t pos_ = 0;
 };
 
+// 固定长度外层头部，DATA 构建 AAD 时无需分配临时 vector。
+std::array<uint8_t, kHeaderLen> encode_header(const Header& h);
 // 外层头部 + payload -> 完整报文
 std::vector<uint8_t> encode_packet(const Header& h, const std::vector<uint8_t>& payload);
 // 只解外层头部，payload 起点为 data + kHeaderLen

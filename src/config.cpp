@@ -1,28 +1,68 @@
 #include "config.h"
 
-#include <cstring>
+#include <algorithm>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <sodium.h>
+#include <unistd.h>
 #include <stdexcept>
-#include <string>
+#include <variant>
 
-#include "acl.h"
+#include "batch.h"
 #include "configfile.h"
+#include "crypto.h"
 #include "log.h"
+#include "transport.h"
 
 namespace pvpn {
+namespace {
 
-static const char* kUsage = R"(usage:
-  peervpn supernode --listen 0.0.0.0:9000 --pool 10.0.0.0/24 [--pool-v6 fd00:10::/64] [--data-dir /var/lib/peervpn] [--psk <hex64>]
-  peervpn supernode --show-fingerprint [--data-dir /var/lib/peervpn]   打印 supernode 公钥指纹（64hex）后退出
-  peervpn edge --supernode <ip>:9000 [--supernode [2001:db8::1]:9000 ...] --tun pvpn0 [--name edge1] [--data-dir /var/lib/peervpn] [--relay-only]
-               [--sn-fingerprint <ip:port>=<hex64> ...] [--exit-node [--exit-probe <ip>]] [--use-exit | --exit-via <vip>]
-               [--route <cidr> ... [--no-route-snat]] [--no-symmetric-spray] [--psk <hex64>]
-  peervpn status [--socket <path>]   查询运行中节点的状态（默认 socket <data-dir>/peervpn.sock）
+using Strings = std::vector<std::string>;
+using Psk = std::optional<std::array<uint8_t, 32>>;
+using Field = std::variant<std::string Config::*, bool Config::*, unsigned Config::*, Strings Config::*, Psk Config::*>;
 
-通用选项：--config <file>（配置文件，命令行同名项覆盖之；访问控制见配置文件 [acl] 节，README 有示例）、--status-socket <path>（"off" 关闭）
-)";
+// 文件键、命令行参数和分角色帮助共用这张表。字段类型决定取值方式，
+// 例如 supernode 在文件中支持单值或数组，在命令行中允许重复。
+struct Option {
+    const char* key;
+    Field field;
+    const char* help;
+    std::optional<Role> role = {};
+    bool negatable = false;
 
-// 64 个 hex 字符 -> 32B PSK
-static bool parse_psk(const std::string& hex, std::array<uint8_t, 32>& out) {
+    std::string flag(bool negative = false) const {
+        std::string name = key;
+        std::replace(name.begin(), name.end(), '_', '-');
+        return (negative ? "--no-" : "--") + name;
+    }
+};
+
+constexpr Option options[] = {
+    {"data_dir", &Config::data_dir, "<目录>  保存身份和状态，默认 /var/lib/peervpn"},
+    {"psk", &Config::psk, "<64位十六进制>  两端使用相同的准入密钥"},
+    {"status_socket", &Config::status_socket, "<路径|off>  默认 <data-dir>/peervpn.sock"},
+    {"listen", &Config::listen, "<地址:端口>  默认 0.0.0.0:9000", Role::Supernode},
+    {"pool", &Config::pool, "<网段>  默认 10.0.0.0/24", Role::Supernode},
+    {"pool_v6", &Config::pool_v6, "<IPv6 网段>  启用 IPv6 虚拟地址", Role::Supernode},
+    {"show_fingerprint", &Config::show_fingerprint, " 打印公钥指纹后退出", Role::Supernode},
+    {"supernode", &Config::supernodes, "<地址>  可重复，默认端口 9000", Role::Edge},
+    {"sn_fingerprint", &Config::sn_fingerprints, "<地址=指纹>  可重复", Role::Edge},
+    {"workers", &Config::workers, "<1-8>  数据处理线程及 TUN 队列数，默认 1", Role::Edge},
+    {"tun", &Config::tun_name, "<网卡名>  默认 pvpn0", Role::Edge},
+    {"name", &Config::name, "<名称>  日志中的节点名", Role::Edge},
+    {"relay_only", &Config::relay_only, " 强制中继", Role::Edge},
+    {"symmetric_spray", &Config::symmetric_spray, " 对称 NAT 多套接字打洞，默认开启", Role::Edge, true},
+    {"exit_node", &Config::exit_node, " 将本机作为出口", Role::Edge},
+    {"exit_probe", &Config::exit_probe, "<IP>  出口自测，默认 114.114.114.114", Role::Edge},
+    {"use_exit", &Config::use_exit, " 自动选择出口", Role::Edge},
+    {"exit_via", &Config::exit_via, "<虚拟 IP>  指定出口", Role::Edge},
+    {"route", &Config::routes, "<网段>  宣告本地子网，可重复", Role::Edge},
+    {"route_snat", &Config::route_snat, " 子网转发地址转换，默认开启", Role::Edge, true},
+};
+
+bool parse_hex(std::string_view hex, std::array<uint8_t, 32>& out) {
     if (hex.size() != 64) return false;
     auto nib = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -38,229 +78,235 @@ static bool parse_psk(const std::string& hex, std::array<uint8_t, 32>& out) {
     return true;
 }
 
-// 改进 21：--sn-fingerprint 的基础格式校验 "<addr>=<64hex>"（指纹部分复用 64hex 校验；
-// addr 的合法性及其与 --supernode 的对应关系在 edge 启动时校验）
-static bool parse_fingerprint_spec(const std::string& spec) {
-    auto eq = spec.rfind('=');
-    if (eq == std::string::npos || eq == 0) return false;
-    std::array<uint8_t, 32> fp{};
-    return parse_psk(spec.substr(eq + 1), fp);
+// IPv6 不带方括号时整个字面量是地址。显式端口使用 [IPv6]:port 消歧。
+std::string supernode_addr(std::string address, const std::string& label) {
+    if (address.find(':') == address.npos || address.ends_with(']')) {
+        address += ":9000";
+    } else if (address.front() != '[' && address.find(':') != address.rfind(':')) {
+        address = "[" + address + "]:9000";
+    }
+    sockaddr_storage parsed{};
+    if (!parse_addr(address, parsed) || addr_port(parsed) == 0)
+        throw std::invalid_argument(label + " expects IP, IPv4:port or [IPv6]:port");
+    return address;
 }
 
-// 改进 19：把配置文件条目应用到 Config（[edge]/[supernode] 节只对本角色生效，顶层为公共项；
-// 未知 key 告警忽略，畸形内容在 parse_config_file 已抛错）
-static void apply_config_file(Config& cfg, const std::string& path) {
-    ConfFile cf = parse_config_file(path);
-    const char* role_sec = cfg.role == Role::Edge ? "edge" : "supernode";
+// 只校验最终选中的地址。文件中的地址列表可被角色节或命令行整体覆盖。
+void normalize_edge_addresses(Config& cfg) {
+    if (cfg.supernodes.empty())
+        throw std::invalid_argument("edge 缺少服务器 IP。示例  peervpn edge 192.0.2.1");
+    for (auto& addr : cfg.supernodes) addr = supernode_addr(addr, "--supernode");
+    for (auto& spec : cfg.sn_fingerprints) {
+        auto eq = spec.rfind('=');
+        std::array<uint8_t, 32> fp{};
+        if (eq == 0 || eq == spec.npos || !parse_hex(spec.substr(eq + 1), fp))
+            throw std::invalid_argument("invalid sn_fingerprint: --sn-fingerprint <addr>=<64hex>");
+        spec = supernode_addr(spec.substr(0, eq), "--sn-fingerprint") + spec.substr(eq);
+    }
+}
+
+void apply_option(Config& cfg, const Option& opt, const ConfValue& v, const std::string& label) {
+    if (auto list = std::get_if<Strings Config::*>(&opt.field)) {
+        if (!v.is_array && *list != &Config::supernodes)
+            throw std::invalid_argument(label + " expects an array of strings");
+        cfg.*(*list) = v.is_array ? v.arr : Strings{v.str};
+        return;
+    }
+    if (v.is_array) throw std::invalid_argument(label + " expects a scalar value");
+    if (auto str = std::get_if<std::string Config::*>(&opt.field)) {
+        cfg.*(*str) = v.str;
+    } else if (auto field = std::get_if<unsigned Config::*>(&opt.field)) {
+        unsigned n;
+        auto end = v.str.data() + v.str.size();
+        auto [ptr, ec] = std::from_chars(v.str.data(), end, n);
+        if (ec != std::errc{} || ptr != end || n < 1 || n > CryptoBatch::kMaxWorkers)
+            throw std::invalid_argument(label + " expects 1..8");
+        cfg.*(*field) = n;
+    } else if (auto flag = std::get_if<bool Config::*>(&opt.field)) {
+        if (v.str != "true" && v.str != "false")
+            throw std::invalid_argument(label + " expects true/false");
+        cfg.*(*flag) = v.str == "true";
+    } else {
+        std::array<uint8_t, 32> key{};
+        if (!parse_hex(v.str, key))  // 不在错误信息中回显密钥
+            throw std::invalid_argument(label + " expects 64 hex chars");
+        cfg.*std::get<Psk Config::*>(opt.field) = key;
+    }
+}
+
+void apply_acl(Acl& acl, const std::string& key, const ConfValue& v, const std::string& label) {
+    if (key == "default") {
+        if (v.is_array || !acl_parse_default(v.str, acl.default_accept))
+            throw std::invalid_argument(label + " expects accept/deny");
+    } else if (key == "allow") {
+        if (!v.is_array) throw std::invalid_argument(label + " expects an array of strings");
+        for (const auto& r : v.arr) {
+            AclRule rule;
+            if (!acl_parse_rule(r, rule))
+                throw std::invalid_argument(label + " invalid acl allow rule: " + r);
+            acl.rules.push_back(rule);
+        }
+    } else {
+        log(LogLevel::Warn, "%s: unknown key, ignored", label.c_str());
+    }
+}
+
+void apply_config_file(Config& cfg, const std::string& path) {
+    auto cf = parse_config_file(path);
+    if (cfg.role == Role::Edge && cf.has_section("acl")) {
+        cfg.acl.configured = true;
+        cfg.acl.default_accept = false;
+    }
+    const char* role = cfg.role == Role::Edge ? "edge" : "supernode";
     cf.for_each([&](const std::string& sec, const std::string& key, const ConfValue& v) {
-        // 改进 24：[acl] 节（仅 edge 生效；supernode 中继不解密 DATA，无执行点）。
-        // 规则合法性在加载时即校验（启动期快速报错，与 psk 一致）
+        auto label = path + ":" + std::to_string(v.line) + ": " +
+                     (sec.empty() ? "" : sec + ".") + key;
         if (sec == "acl") {
-            if (cfg.role != Role::Edge) return;
-            cfg.acl_configured = true;
-            if (key == "allow") {
-                if (!v.is_array)
-                    throw std::invalid_argument("config key 'acl.allow' expects an array of strings");
-                for (const auto& r : v.arr) {
-                    AclRule rule;
-                    if (!acl_parse_rule(r, rule))
-                        throw std::invalid_argument("invalid acl allow rule: " + r);
-                }
-                cfg.acl_rules = v.arr;
-            } else if (key == "default") {
-                if (v.is_array)
-                    throw std::invalid_argument("config key 'acl.default' expects a scalar value");
-                bool accept = false;
-                if (!acl_parse_default(v.str, accept))
-                    throw std::invalid_argument("invalid acl default (expect accept/deny): " + v.str);
-                cfg.acl_default = v.str;
-            } else {
-                log(LogLevel::Warn, "config: unknown key '%s' (section [acl]), ignored",
-                    key.c_str());
-            }
+            if (cfg.role == Role::Edge) apply_acl(cfg.acl, key, v, label);
             return;
         }
-        if (!sec.empty() && sec != role_sec) return;  // 其他角色的节不生效
-        auto scalar = [&]() -> const std::string& {
-            if (v.is_array)
-                throw std::invalid_argument("config key '" + key + "' expects a scalar value");
-            return v.str;
-        };
-        auto boolean = [&]() -> bool {
-            const std::string& s = scalar();
-            if (s == "true") return true;
-            if (s == "false") return false;
-            throw std::invalid_argument("config key '" + key + "' expects true/false");
-        };
-        if (key == "listen") {
-            cfg.listen = scalar();
-        } else if (key == "pool") {
-            cfg.pool = scalar();
-        } else if (key == "pool_v6") {
-            cfg.pool_v6 = scalar();
-        } else if (key == "supernode") {
-            if (!v.is_array)
-                throw std::invalid_argument("config key 'supernode' expects an array of strings");
-            cfg.supernodes = v.arr;
-        } else if (key == "sn_fingerprint") {
-            if (!v.is_array)
-                throw std::invalid_argument(
-                    "config key 'sn_fingerprint' expects an array of strings");
-            for (const auto& s : v.arr) {
-                if (!parse_fingerprint_spec(s))
-                    throw std::invalid_argument(
-                        "invalid config sn_fingerprint (expect <addr>=<64hex>): " + s);
-            }
-            cfg.sn_fingerprints = v.arr;
-        } else if (key == "show_fingerprint") {
-            cfg.show_fingerprint = boolean();
-        } else if (key == "tun") {
-            cfg.tun_name = scalar();
-        } else if (key == "name") {
-            cfg.name = scalar();
-        } else if (key == "data_dir") {
-            cfg.data_dir = scalar();
-        } else if (key == "relay_only") {
-            cfg.relay_only = boolean();
-        } else if (key == "exit_node") {
-            cfg.exit_node = boolean();
-        } else if (key == "use_exit") {
-            cfg.use_exit = boolean();
-        } else if (key == "exit_via") {
-            cfg.exit_via = scalar();
-            if (!cfg.exit_via.empty()) cfg.use_exit = true;  // 与 CLI 一致：手动指定隐含使用出口
-        } else if (key == "exit_probe") {
-            cfg.exit_probe = scalar();
-        } else if (key == "route") {
-            if (!v.is_array)
-                throw std::invalid_argument("config key 'route' expects an array of strings");
-            cfg.routes = v.arr;
-        } else if (key == "route_snat") {
-            cfg.route_snat = boolean();
-        } else if (key == "symmetric_spray") {
-            cfg.symmetric_spray = boolean();
-        } else if (key == "psk") {
-            std::array<uint8_t, 32> key_bin{};
-            if (!parse_psk(scalar(), key_bin))
-                throw std::invalid_argument("invalid config psk (expect 64 hex chars)");
-            cfg.psk = key_bin;
-        } else if (key == "status_socket") {
-            cfg.status_socket = scalar();
-        } else {
-            log(LogLevel::Warn, "config: unknown key '%s' (section [%s]), ignored", key.c_str(),
-                sec.c_str());
+        if (!sec.empty() && sec != role) {
+            if (sec != "edge" && sec != "supernode")
+                log(LogLevel::Warn, "%s: unknown section, ignored", label.c_str());
+            return;
         }
+        for (const auto& opt : options)
+            if (key == opt.key) return apply_option(cfg, opt, v, label);
+        log(LogLevel::Warn, "%s: unknown key, ignored", label.c_str());
     });
     log(LogLevel::Info, "config file loaded: %s", path.c_str());
 }
 
+} // namespace
+
+// init 仅生成普通配置。两种角色均复用 --config，不引入特殊的运行模式。
+void init_network(const std::string& address, const std::string& data_dir,
+                  const std::string& path) {
+    const auto server = supernode_addr(address, "init");
+    sockaddr_storage addr{};
+    parse_addr(server, addr);  // supernode_addr 已校验地址和端口
+    const auto listen = std::string(addr_is_v6(addr) ? "[::]:" : "0.0.0.0:") +
+                        std::to_string(addr_port(addr));
+    // 先在同目录以 0600 完整写入，再原子发布。中断时不会留下允许开放注册的空配置。
+    auto tmp = path + ".XXXXXX";
+    int fd = mkstemp(tmp.data());
+    if (fd < 0) throw std::runtime_error("无法在当前目录创建配置文件");
+    try {
+        auto identity = load_or_create_identity(data_dir);
+        secure_zero(identity.sk.data(), identity.sk.size());
+        std::array<uint8_t, 32> key{};
+        char hex[65];
+        randombytes_buf(key.data(), key.size());
+        sodium_bin2hex(hex, sizeof(hex), key.data(), key.size());
+        secure_zero(key.data(), key.size());
+        const auto pin = pubkey_hex(identity.pk);
+        int n = dprintf(fd, "psk = \"%s\"\n\n[supernode]\nlisten = \"%s\"\n\n[edge]\n"
+                        "supernode = [\"%s\"]\nsn_fingerprint = [\"%s=%s\"]\n",
+                        hex, listen.c_str(), server.c_str(), server.c_str(), pin.c_str());
+        secure_zero(hex, sizeof(hex));
+        if (n < 0 || fsync(fd) != 0)
+            throw std::runtime_error("写入配置失败 " + path);
+    } catch (...) {
+        close(fd);
+        unlink(tmp.c_str());
+        throw;
+    }
+    bool saved = close(fd) == 0 && link(tmp.c_str(), path.c_str()) == 0;
+    unlink(tmp.c_str());
+    if (!saved) throw std::runtime_error("无法新建 " + path + "，请检查权限或已有文件");
+}
+
+std::string usage(std::string_view command) {
+    if (command == "init")
+        return "用法  peervpn init <服务器 IP>\n在服务器生成 peervpn.conf，默认 UDP 9000。已有文件不会覆盖。\n";
+    if (command == "status") return "用法  peervpn status [--socket <路径>]\n";
+    if (command != "supernode" && command != "edge") {
+        return "用法  peervpn <命令> [选项]\n\n"
+               "  peervpn init 192.0.2.1  在服务器生成共享配置，换成实际 IP\n"
+               "  peervpn supernode       在服务器启动，默认 UDP 9000\n"
+               "  peervpn edge 192.0.2.1  在每台设备加入网络，换成服务器 IP\n"
+               "  peervpn status          查看本机虚拟 IP 和连接状态\n\n"
+               "公网部署请在两端加 --config peervpn.conf，设备端可省略 IP。用 peervpn <命令> --help 查看选项。\n";
+    }
+    Role role = command == "edge" ? Role::Edge : Role::Supernode;
+    std::string out = role == Role::Edge
+        ? "用法  peervpn edge <服务器 IP> [选项]\n"
+          "      peervpn edge --config <文件>\n"
+          "端口默认 9000。指定端口用 192.0.2.1:9001 或 [2001:db8::1]:9001。\n\n"
+        : "用法  peervpn supernode [选项]\n\n";
+    auto print_options = [&](std::optional<Role> group) {
+        for (const auto& opt : options) {
+            if (opt.role != group) continue;
+            out += "  " + opt.flag();
+            if (opt.negatable) out += " / " + opt.flag(true);
+            out += " " + std::string(opt.help) + "\n";
+        }
+    };
+    print_options(role);
+    out += "\n  --config <文件>  命令行覆盖文件中的同名项，列表整体替换\n";
+    print_options({});
+    return out;
+}
+
 Config parse_args(int argc, char** argv) {
-    if (argc < 2) throw std::invalid_argument(kUsage);
-
+    if (argc < 2) throw std::invalid_argument(usage());
     Config cfg;
-    std::string role = argv[1];
-    if (role == "supernode") {
-        cfg.role = Role::Supernode;
-    } else if (role == "edge") {
-        cfg.role = Role::Edge;
-    } else {
-        throw std::invalid_argument(kUsage);
-    }
+    std::string command = argv[1];
+    if (command == "supernode") cfg.role = Role::Supernode;
+    else if (command == "edge") cfg.role = Role::Edge;
+    else throw std::invalid_argument("unknown command: " + command.substr(0, command.find('=')) + "\n" + usage());
 
-    // 改进 19：第一遍找 --config 先应用配置文件（命令行参数随后覆盖同名项）。
-    // --supernode / --sn-fingerprint / --route 是数组：CLI 指定过时整体替换配置文件里的列表
-    std::string conf_path;
-    bool cli_has_supernode = false;
-    bool cli_has_sn_fingerprint = false;
-    bool cli_has_route = false;
+    // 只扫描一次 argv。CLI 列表仅累积本次提供的值，稍后整体覆盖配置文件。
+    std::string path;
+    std::map<const Option*, ConfValue> overrides;
     for (int i = 2; i < argc; i++) {
-        if (std::string(argv[i]) == "--config" && i + 1 < argc) conf_path = argv[i + 1];
-        if (std::string(argv[i]) == "--supernode") cli_has_supernode = true;
-        if (std::string(argv[i]) == "--sn-fingerprint") cli_has_sn_fingerprint = true;
-        if (std::string(argv[i]) == "--route") cli_has_route = true;
-    }
-    if (!conf_path.empty()) {
-        apply_config_file(cfg, conf_path);
-        if (cli_has_supernode) cfg.supernodes.clear();
-        if (cli_has_sn_fingerprint) cfg.sn_fingerprints.clear();
-        if (cli_has_route) cfg.routes.clear();
-    }
-
-    for (int i = 2; i < argc; i++) {
-        std::string a = argv[i];
-        auto next = [&](const char* opt) -> std::string {
-            if (i + 1 >= argc)
-                throw std::invalid_argument(std::string("missing value for ") + opt + "\n" + kUsage);
+        std::string_view arg = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 == argc || std::string_view(argv[i + 1]).starts_with("--"))
+                throw std::invalid_argument("missing value for " + std::string(arg));
             return argv[++i];
         };
-        if (a == "--config") {
-            next("--config");  // 已在第一遍处理，这里消费掉值
-        } else if (a == "--status-socket") {
-            cfg.status_socket = next("--status-socket");
-        } else if (a == "--listen") {
-            cfg.listen = next("--listen");
-        } else if (a == "--pool") {
-            cfg.pool = next("--pool");
-        } else if (a == "--pool-v6") {
-            cfg.pool_v6 = next("--pool-v6");
-        } else if (a == "--supernode") {
-            cfg.supernodes.push_back(next("--supernode"));
-        } else if (a == "--sn-fingerprint") {
-            std::string v = next("--sn-fingerprint");
-            if (!parse_fingerprint_spec(v))
-                throw std::invalid_argument(
-                    "invalid --sn-fingerprint (expect <addr>=<64hex>): " + v);
-            cfg.sn_fingerprints.push_back(v);
-        } else if (a == "--show-fingerprint") {
-            cfg.show_fingerprint = true;
-        } else if (a == "--tun") {
-            cfg.tun_name = next("--tun");
-        } else if (a == "--name") {
-            cfg.name = next("--name");
-        } else if (a == "--data-dir") {
-            cfg.data_dir = next("--data-dir");
-        } else if (a == "--relay-only") {
-            cfg.relay_only = true;
-        } else if (a == "--exit-node") {
-            cfg.exit_node = true;
-        } else if (a == "--exit-probe") {
-            cfg.exit_probe = next("--exit-probe");
-        } else if (a == "--use-exit") {
-            cfg.use_exit = true;
-        } else if (a == "--exit-via") {
-            cfg.exit_via = next("--exit-via");
-            cfg.use_exit = true;  // 手动指定隐含使用出口
-        } else if (a == "--route") {
-            cfg.routes.push_back(next("--route"));  // 改进 23：子网路由宣告（可重复）
-        } else if (a == "--route-snat") {
-            cfg.route_snat = true;
-        } else if (a == "--no-route-snat") {
-            cfg.route_snat = false;
-        } else if (a == "--symmetric-spray") {
-            cfg.symmetric_spray = true;  // 改进 25：多 socket 喷扫（默认开，显式覆盖配置文件）
-        } else if (a == "--no-symmetric-spray") {
-            cfg.symmetric_spray = false;
-        } else if (a == "--psk") {
-            std::array<uint8_t, 32> key{};
-            std::string v = next("--psk");
-            if (!parse_psk(v, key))
-                throw std::invalid_argument("invalid --psk (expect 64 hex chars): " + v);
-            cfg.psk = key;
+        if (arg == "--config") {
+            path = next();
+            if (path.empty()) throw std::invalid_argument("empty path for --config");
+            continue;
+        }
+        bool positional = cfg.role == Role::Edge && !arg.starts_with('-');
+        bool negative = arg.starts_with("--no-");
+        auto name = positional ? "--supernode" : arg;
+        const Option* match = nullptr;
+        for (const auto& opt : options) {
+            if ((!negative || opt.negatable) && opt.flag(negative) == name) {
+                match = &opt;
+                break;
+            }
+        }
+        if (cfg.role == Role::Supernode && arg == "--workers")
+            throw std::invalid_argument("--workers is an edge option");
+        if (!match)
+            throw std::invalid_argument("unknown argument: " + std::string(arg.substr(0, arg.find('='))) +
+                                        "\nSee peervpn " + command + " --help");
+        auto& v = overrides[match];
+        if (std::holds_alternative<bool Config::*>(match->field)) {
+            v.str = negative ? "false" : "true";
+        } else if (std::holds_alternative<Strings Config::*>(match->field)) {
+            v.is_array = true;
+            v.arr.push_back(positional ? std::string(arg) : next());
         } else {
-            throw std::invalid_argument("unknown argument: " + a + "\n" + kUsage);
+            v.str = next();
         }
     }
+    if (!path.empty()) apply_config_file(cfg, path);
+    for (const auto& [opt, v] : overrides) apply_option(cfg, *opt, v, opt->flag());
+    if (!cfg.exit_via.empty()) cfg.use_exit = true;
 
-    if (cfg.role == Role::Edge && cfg.supernodes.empty())
-        throw std::invalid_argument(std::string("edge requires --supernode\n") + kUsage);
-    // 改进 21：--show-fingerprint 只用于 supernode；--sn-fingerprint 只用于 edge
+    if (cfg.role == Role::Edge) normalize_edge_addresses(cfg);
     if (cfg.role != Role::Supernode && cfg.show_fingerprint)
-        throw std::invalid_argument(std::string("--show-fingerprint is a supernode option\n") + kUsage);
+        throw std::invalid_argument("--show-fingerprint is a supernode option");
     if (cfg.role == Role::Supernode && !cfg.sn_fingerprints.empty())
-        throw std::invalid_argument(std::string("--sn-fingerprint is an edge option\n") + kUsage);
-    // 改进 23：--route 只用于 edge（cidr 合法性在 edge 启动时校验）
+        throw std::invalid_argument("--sn-fingerprint is an edge option");
     if (cfg.role == Role::Supernode && !cfg.routes.empty())
-        throw std::invalid_argument(std::string("--route is an edge option\n") + kUsage);
+        throw std::invalid_argument("--route is an edge option");
     return cfg;
 }
 

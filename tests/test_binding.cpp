@@ -1,6 +1,6 @@
-// 绑定表持久化 + 地址分配策略单元测试（改进 13，覆盖 src/binding.cpp）
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -12,128 +12,136 @@ using namespace pvpn;
 
 static NodeId make_id(uint8_t b) {
     NodeId id{};
-    for (auto& x : id) x = b;
+    id.fill(b);
     return id;
 }
 
-// 小地址池：10.0.0.0/29（可用 .1-.6，.1 是 supernode 自身）
+// 10.0.0.0/29，可用 .1-.6，.1 由 supernode 保留。
 static constexpr uint32_t kBase = 0x0a000000;
-static constexpr uint32_t kLast = 0x0a000006;
-static constexpr uint32_t kSelf = 0x0a000001;
+static constexpr uint32_t kLast = kBase + 6;
+static constexpr uint32_t kSelf = kBase + 1;
+static constexpr uint32_t kForeign = kBase + 0x180;
 
-static std::string make_tmpdir() {
-    char tmpl[] = "/tmp/pvpn-test-binding-XXXXXX";
-    const char* dir = mkdtemp(tmpl);
-    assert(dir != nullptr);
-    return dir;
-}
-
-// 保存 -> 加载回环；不存在/畸形行的处理
-static void test_save_load_roundtrip() {
-    std::string dir = make_tmpdir();
-    std::string path = dir + "/bindings";
-
-    std::map<NodeId, uint32_t> b;
-    // 文件不存在：load 返回 false 且不是错误
-    assert(!bindings_load(path, b));
-    assert(b.empty());
-
-    b[make_id(0x11)] = kBase + 2;
-    b[make_id(0x22)] = kBase + 3;
-    bindings_save(path, b);
-    // 原子重写：临时文件不应残留
-    assert(access((path + ".tmp").c_str(), F_OK) != 0);
-
-    std::map<NodeId, uint32_t> loaded;
-    assert(bindings_load(path, loaded));
-    assert(loaded == b);
-
-    // 重复加载不覆盖已有键（模拟启动时内存已有绑定）
-    std::map<NodeId, uint32_t> again{{make_id(0x11), kBase + 5}};
-    assert(bindings_load(path, again));
-    assert(again[make_id(0x11)] == kBase + 5);  // 已存在键保留
-    assert(again[make_id(0x22)] == kBase + 3);
-
-    // 畸形行跳过，合法行照常加载
-    {
-        std::ofstream out(path, std::ios::trunc);
-        out << "garbage line without space-but-hex?\n";
-        out << "zzzz nothex 10.0.0.4\n";
-        out << node_id_hex(make_id(0x33)) << " 999.1.1.1\n";   // 非法 IP
-        out << node_id_hex(make_id(0x44)) << " 10.0.0.4\n";    // 合法
-    }
-    std::map<NodeId, uint32_t> mixed;
-    assert(bindings_load(path, mixed));
-    assert(mixed.size() == 1);
-    assert(mixed[make_id(0x44)] == kBase + 4);
-}
-
-// 分配策略：顺序分配、WANT_IP、冲突处理、池满
-static void test_allocate() {
-    std::map<NodeId, uint32_t> b;
-    bool changed = false;
-
-    // 顺序分配跳过 self_vip
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x01), std::nullopt, changed) == kBase + 2);
-    assert(changed);
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x02), std::nullopt, changed) == kBase + 3);
-
-    // 已有绑定是权威：同节点带冲突 WANT_IP 重注册，仍返回原绑定（改进 13：持久化绑定为准）
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x01), kBase + 6, changed) == kBase + 2);
-    assert(!changed);  // 绑定未变，无需持久化
-
-    // WANT_IP 在池内且空闲 => 满足（edge 重启续用旧 IP）
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x03), kBase + 5, changed) == kBase + 5);
-
-    // WANT_IP 已被别人绑定 => 不顺延该地址，顺序扫描下一个空闲
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x04), kBase + 5, changed) == kBase + 4);
-
-    // WANT_IP 不在本池（多 SN：经其他 SN 分配）=> 只记录不分配
-    uint32_t foreign = 0x0a000180;  // 10.0.1.128
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x05), foreign, changed) == foreign);
-    assert(changed);
-    // 已记录池外绑定的节点再带新的池外 WANT_IP => 纠偏更新记录
-    uint32_t foreign2 = 0x0a000181;
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x05), foreign2, changed) == foreign2);
-    assert(changed);
-    assert(b[make_id(0x05)] == foreign2);
-
-    // 池内最后一个空闲地址 .6
-    assert(allocate_vip(b, kBase, kLast, kSelf, make_id(0x06), std::nullopt, changed) == kBase + 6);
-    // 池满（.2-.6 已分完；池外绑定不占池地址）抛异常
-    bool threw = false;
+static void expect_full(BindingTable& table) {
+    auto size = table.size();
+    bool changed = true;
     try {
-        allocate_vip(b, kBase, kLast, kSelf, make_id(0x07), std::nullopt, changed);
-    } catch (const std::runtime_error&) {
-        threw = true;
+        table.allocate(make_id(0xff), std::nullopt, changed);
+        assert(false && "expected pool exhaustion");
+    } catch (const std::runtime_error& e) {
+        assert(std::string(e.what()) == "address pool exhausted");
     }
-    assert(threw);
+    assert(!changed && table.size() == size);
 }
 
-// 持久化绑定参与分配：加载后新节点拿不到已被绑定的 IP（改进 13 重启语义）
-static void test_persisted_binding_blocks_reuse() {
-    std::string dir = make_tmpdir();
-    std::string path = dir + "/bindings";
-
-    std::map<NodeId, uint32_t> b;
+static void test_allocate() {
+    BindingTable b(kBase, kLast, kSelf);
     bool changed = false;
-    uint32_t vip_a = allocate_vip(b, kBase, kLast, kSelf, make_id(0x0a), std::nullopt, changed);
-    bindings_save(path, b);
+    assert(b.allocate(make_id(1), std::nullopt, changed) == kBase + 2 && changed);
+    assert(b.allocate(make_id(2), kSelf, changed) == kBase + 3 && changed);
 
-    // 模拟 supernode 重启：内存清空，只从文件恢复
-    std::map<NodeId, uint32_t> b2;
-    assert(bindings_load(path, b2));
-    uint32_t vip_b = allocate_vip(b2, kBase, kLast, kSelf, make_id(0x0b), std::nullopt, changed);
-    assert(vip_b != vip_a);          // 新节点拿不到已绑定的 IP
-    assert(vip_b == kBase + 3);
-    // 老节点带 WANT_IP 回来，持久化绑定让它拿回同一 IP
-    assert(allocate_vip(b2, kBase, kLast, kSelf, make_id(0x0a), vip_a, changed) == vip_a);
+    // 池内冲突时老节点保留原绑定，新节点取最小空闲地址。
+    assert(b.allocate(make_id(1), kLast, changed) == kBase + 2 && !changed);
+    assert(b.allocate(make_id(3), kBase + 5, changed) == kBase + 5 && changed);
+    assert(b.allocate(make_id(4), kBase + 5, changed) == kBase + 4 && changed);
+
+    // 多 SN 允许更新外部分配的地址，池外地址不挤占本池容量。
+    assert(b.allocate(make_id(5), kForeign, changed) == kForeign && changed);
+    assert(b.allocate(make_id(5), kForeign + 1, changed) == kForeign + 1 && changed);
+    assert(b.allocate(make_id(5), kLast, changed) == kForeign + 1 && !changed);
+    assert(b.allocate(make_id(6), std::nullopt, changed) == kLast && changed);
+    expect_full(b);
+
+    // 满池后两个节点先后迁出。最早的空洞优先，重复更新不应再次释放。
+    assert(b.allocate(make_id(4), kForeign, changed) == kForeign && changed);
+    assert(b.allocate(make_id(1), kForeign + 2, changed) == kForeign + 2 && changed);
+    assert(b.allocate(make_id(1), kForeign + 2, changed) == kForeign + 2 && !changed);
+    assert(b.allocate(make_id(7), std::nullopt, changed) == kBase + 2);
+    assert(b.allocate(make_id(8), std::nullopt, changed) == kBase + 4);
+    expect_full(b);
+}
+
+static void test_save_load_roundtrip(const std::string& path) {
+    BindingTable b(kBase, kLast, kSelf);
+    bool changed = false;
+    assert(!b.load(path) && b.size() == 0);
+    assert(b.allocate(make_id(0x22), kBase + 3, changed) == kBase + 3);
+    assert(b.allocate(make_id(0x11), kBase + 2, changed) == kBase + 2);
+    b.save(path);
+    assert(access((path + ".tmp").c_str(), F_OK) != 0);
+    {
+        std::ifstream in(path);
+        std::string line;
+        assert(std::getline(in, line) && line == node_id_hex(make_id(0x11)) + " 10.0.0.2");
+        assert(std::getline(in, line) && line == node_id_hex(make_id(0x22)) + " 10.0.0.3");
+        assert(!std::getline(in, line));
+    }
+
+    BindingTable loaded(kBase, kLast, kSelf);
+    assert(loaded.load(path) && loaded.size() == 2);
+    assert(loaded.allocate(make_id(0x33), std::nullopt, changed) == kBase + 4);
+    assert(loaded.allocate(make_id(0x11), kBase + 5, changed) == kBase + 2 && !changed);
+
+    // 追加加载时现有记录优先，跳过的行不能产生占用。
+    BindingTable again(kBase, kLast, kSelf);
+    assert(again.allocate(make_id(0x11), kBase + 5, changed) == kBase + 5);
+    assert(again.load(path) && again.load(path) && again.size() == 2);
+    assert(again.allocate(make_id(0x11), std::nullopt, changed) == kBase + 5 && !changed);
+    assert(again.allocate(make_id(0x22), std::nullopt, changed) == kBase + 3 && !changed);
+    assert(again.allocate(make_id(0x33), std::nullopt, changed) == kBase + 2);
+}
+
+static void test_duplicate_vips(const std::string& path) {
+    {
+        std::ofstream out(path);
+        out << "garbage\nzzzz nothex 10.0.0.4\n";
+        out << node_id_hex(make_id(9)) << " 999.1.1.1\n";
+        out << node_id_hex(make_id(1)) << " 10.0.0.2\n";
+        out << node_id_hex(make_id(2)) << " 10.0.0.2\n";
+        out << node_id_hex(make_id(2)) << " 10.0.0.3\n";
+    }
+    BindingTable b(kBase, kLast, kSelf);
+    assert(b.load(path) && b.load(path) && b.size() == 2);
+    bool changed = false;
+    // 只有重复地址的最后一个占用者迁出，地址才能被重新分配。
+    assert(b.allocate(make_id(1), kForeign, changed) == kForeign);
+    assert(b.allocate(make_id(3), kBase + 2, changed) == kBase + 3);
+    assert(b.allocate(make_id(2), kForeign, changed) == kForeign);
+    assert(b.allocate(make_id(4), std::nullopt, changed) == kBase + 2);
+}
+
+static void test_boundaries() {
+    bool changed = false;
+    BindingTable tiny(kBase, kBase + 2, kSelf);  // /30 只剩一个可分配地址
+    assert(tiny.allocate(make_id(1), kSelf, changed) == kBase + 2);
+    expect_full(tiny);
+    assert(tiny.allocate(make_id(2), kBase, changed) == kBase);  // 按原规则记为池外
+    assert(tiny.allocate(make_id(3), kBase + 3, changed) == kBase + 3);
+    expect_full(tiny);
+
+    // 上界可达 UINT32_MAX，游标不得回绕。保留地址也可以不在首位。
+    BindingTable high(UINT32_MAX - 3, UINT32_MAX, UINT32_MAX - 1);
+    assert(high.allocate(make_id(1), std::nullopt, changed) == UINT32_MAX - 2);
+    assert(high.allocate(make_id(2), std::nullopt, changed) == UINT32_MAX);
+    expect_full(high);
+    assert(high.allocate(make_id(2), kForeign, changed) == kForeign);
+    assert(high.allocate(make_id(3), std::nullopt, changed) == UINT32_MAX);
+    expect_full(high);
+
+    BindingTable sparse(0, UINT32_MAX, 1);
+    assert(sparse.allocate(make_id(1), UINT32_MAX, changed) == UINT32_MAX);
+    assert(sparse.allocate(make_id(2), std::nullopt, changed) == 2);
 }
 
 int main() {
-    test_save_load_roundtrip();
+    char dir[] = "/tmp/pvpn-test-binding-XXXXXX";
+    assert(mkdtemp(dir));
+    std::string path = std::string(dir) + "/bindings";
     test_allocate();
-    test_persisted_binding_blocks_reuse();
-    std::printf("all binding tests passed\n");
-    return 0;
+    test_save_load_roundtrip(path);
+    test_duplicate_vips(path);
+    test_boundaries();
+    assert(unlink(path.c_str()) == 0);
+    assert(rmdir(dir) == 0);
+    std::puts("all binding tests passed");
 }

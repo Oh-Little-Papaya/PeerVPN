@@ -12,8 +12,14 @@
 set -u
 cd "$(dirname "$0")/.."
 
-SCENARIOS="m1 m2 m3 m4 m5 m6 m7_multisn m7_failover m8 m9 m10 m11 m12 m13 m14 s1 s2 s3 s4 s5 s6 s7"
-ALL="unit $SCENARIOS"
+# 直接从脚本名发现测试，新场景不需要再手动登记。
+SCENARIOS=()
+for file in docker/test_*.sh; do
+    [[ -f $file ]] || { echo "FAIL: no Docker tests found"; exit 1; }
+    name=${file#docker/test_}
+    SCENARIOS+=("${name%.sh}")
+done
+ALL=(unit "${SCENARIOS[@]}")
 FAST=0
 ONLY=()
 
@@ -28,8 +34,8 @@ while [ $# -gt 0 ]; do
             ONLY+=($(echo "$1" | tr ',' ' ')); shift ;;
         --list)
             echo "可用测试："
-            echo "  unit          干净构建 + ctest（proto/crypto/routing）"
-            for t in $SCENARIOS; do
+            echo "  unit          构建 + 全量 ctest"
+            for t in "${SCENARIOS[@]}"; do
                 printf "  %-13s docker/test_%s.sh\n" "$t" "$t"
             done
             exit 0 ;;
@@ -44,7 +50,7 @@ done
 # 校验测试名
 for t in ${ONLY[@]+"${ONLY[@]}"}; do
     ok=0
-    for v in $ALL; do [ "$t" = "$v" ] && ok=1; done
+    for v in "${ALL[@]}"; do [ "$t" = "$v" ] && ok=1; done
     [ "$ok" = 1 ] || { echo "FAIL: unknown test '$t'（--list 查看可用测试）"; exit 2; }
 done
 
@@ -107,7 +113,7 @@ elif [ ! -x build/peervpn ]; then
     cmake -B build >/dev/null && cmake --build build >/dev/null || { echo "FAIL: build"; exit 1; }
 fi
 
-for s in $SCENARIOS; do
+for s in "${SCENARIOS[@]}"; do
     if should_run "$s"; then
         run_one "$s" bash "docker/test_$s.sh"
     fi

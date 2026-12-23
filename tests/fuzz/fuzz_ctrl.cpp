@@ -40,7 +40,7 @@ static void fn(const uint8_t* d, size_t n) {
     };
     for (const auto& k : cases) {
         for (int with_psk = 0; with_psk < 2; with_psk++) {
-            SeenSigCache seen;
+            SeenSigCache seen(1);  // 每个实例只验证一条消息，无需分配生产环境的整个池
             uint32_t ts_out = 0;
             control_verify(k.domain, k.type, c.zero, c.edge.id, *k.signer,
                            with_psk ? c.psk.data() : nullptr, d, n, c.now, ts_out, &seen);

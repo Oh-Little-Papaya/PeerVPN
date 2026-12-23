@@ -67,6 +67,7 @@ ConfFile parse_config_file(const std::string& path) {
             if (s.back() != ']' || s.size() < 3) throw fail("malformed section header");
             section = trim(s.substr(1, s.size() - 2));
             if (!valid_name(section)) throw fail("invalid section name: " + section);
+            cf.add_section(section);
             continue;
         }
         auto eq = s.find('=');
@@ -76,6 +77,7 @@ ConfFile parse_config_file(const std::string& path) {
         std::string val = trim(s.substr(eq + 1));
         if (val.empty()) throw fail("missing value for key: " + key);
         ConfValue v;
+        v.line = lineno;
         if (val.size() >= 2 && val.front() == '[' && val.back() == ']') {
             // 字符串数组：元素必须带双引号，逗号分隔（[] 为空数组）
             v.is_array = true;
@@ -104,6 +106,7 @@ ConfFile parse_config_file(const std::string& path) {
         }
         cf.set(section, key, std::move(v));
     }
+    if (in.bad()) throw fail("cannot read config file");
     return cf;
 }
 
